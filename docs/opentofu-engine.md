@@ -527,6 +527,23 @@ segments and receipts. Per cloud: configuration, authentication, resource mappin
 - AWS decisions (access, runtimes, database network): [OpenTofu engine on AWS](opentofu-engine-aws.md).
 - Azure decisions (access, shared testing resources, runtimes, costs, teardown): [OpenTofu engine on Azure](opentofu-engine-azure.md).
 
+### Which workload is running?
+
+Health, logs and masked setting reads resolve the saved workload address in
+the selected environment. A worker can run as a service, a job or a native
+worker pool. AWS and Azure retain the full provider ID and native resource
+type. Google uses separate service, job and worker pool names. During an
+interrupted conversion the infrastructure engine keeps the earlier service
+for recovery. A read cannot choose between two active identities.
+
+For Cloud Run, `hv_inspect` checks the [worker pool list](https://docs.cloud.google.com/run/docs/reference/rest/v2/projects.locations.workerPools/list)
+against the saved identities. A failed list or a replacement makes coverage
+unknown. `hv_secrets` checks the [exact pool](https://docs.cloud.google.com/run/docs/reference/rest/v2/projects.locations.workerPools/get)
+and its owner before displaying setting names. A worker pool entry in
+`hv_logs` deployment results describes its current status. It does not include
+revision history. Neither healthy status nor setting names prove an external
+provider accepted a token.
+
 ## User interaction
 
 The [common user journey](development/user-journey.md) owns the product contract

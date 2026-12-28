@@ -4,7 +4,7 @@ import { serviceWorkloadKind } from '../entities/service.entity.js';
 import type { Environment } from '../entities/environment.entity.js';
 import { UNCONFIGURED_HOSTING_PROVIDER, type Project } from '../entities/project.entity.js';
 import type { Service } from '../entities/service.entity.js';
-import { parseHostingBindings } from '../ports/hosting.port.js';
+import { hostingWorkloadTarget, parseHostingBindings } from '../ports/hosting.port.js';
 import { ownedEdgeEndpoint } from '../plan/domain-handoff.js';
 import { adapterFactory } from './adapter.factory.js';
 
@@ -146,8 +146,7 @@ export async function collectProjectDeploymentHealth(params: {
 
     const services = [] as ProjectDeploymentHealth['environments'][number]['services'];
     for (const service of desiredServiceNames) {
-      const binding = bindings.services?.[service] as { serviceId?: string; workerPoolName?: string; jobName?: string } | undefined;
-      const serviceId = binding?.serviceId ?? binding?.workerPoolName ?? binding?.jobName;
+      const serviceId = hostingWorkloadTarget(bindings.services?.[service])?.resource;
       if (!serviceId) {
         services.push({
           service,

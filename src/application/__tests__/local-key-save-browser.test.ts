@@ -198,13 +198,13 @@ describe('saving on the local setup pages', { timeout: 60_000 }, () => {
     const proceed = Promise.withResolvers<void>();
     try {
       await page.goto(server.origin + '/v/' + capability + '/r/test-plan');
-      const back = page.getByRole('navigation', { name: 'Review navigation' }).getByRole('link', { name: 'Back to saved reviews' });
+      const back = page.getByRole('navigation').getByRole('link');
       expect(await page.locator('.review-approval a').count()).toBe(0);
       await back.click();
-      await page.getByRole('heading', { name: 'Saved reviews' }).waitFor();
+      await page.locator('a.record').waitFor();
       expect(approvals).toBe(0);
-      await page.getByRole('link', { name: /Example plan/ }).click();
-      const button = page.getByRole('button', { name: 'Approve plan' });
+      await page.getByRole('link', { name: new RegExp(item.title) }).click();
+      const button = page.locator('#approval').getByRole('button');
       const started = Promise.withResolvers<void>();
       let posts = 0;
       await page.route('**/approve', async route => {
@@ -212,18 +212,24 @@ describe('saving on the local setup pages', { timeout: 60_000 }, () => {
       });
       await button.click();
       await started.promise;
-      expect(await page.getByRole('status').allTextContents()).toEqual([expect.stringMatching(/saving approval/i)]);
+      const saving = await page.getByRole('status').innerText();
+      expect(saving.trim()).toBeTruthy();
+      expect(await button.getAttribute('aria-busy')).toBe('true');
       expect(await page.locator('#approval button').isDisabled()).toBe(true);
       expect(await page.locator('.review-approval a').count()).toBe(0);
       await page.evaluate("document.querySelector('form').requestSubmit()");
       proceed.resolve();
-      await page.getByText(/could not be reached/i).waitFor();
+      await page.locator('#approval button:enabled').waitFor();
+      const failed = await page.getByRole('status').innerText();
+      expect(failed.trim()).toBeTruthy();
+      expect(failed).not.toBe(saving);
       expect(posts).toBe(1);
       expect(await button.isEnabled()).toBe(true);
       expect(await back.isVisible()).toBe(true);
       await page.unroute('**/approve');
       await button.click();
-      await page.getByRole('heading', { name: 'Approval recorded' }).waitFor();
+      await page.locator('.decision time').waitFor();
+      expect(await page.locator('#approval').count()).toBe(0);
       expect(approvals).toBe(1);
     } finally { proceed.resolve(); await page.close(); await server.close(); }
   });

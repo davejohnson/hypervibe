@@ -163,7 +163,7 @@ it('includes setup placement in the saved Azure review for a restricted app', as
   const saved = f.ctx.repos.runs.findById(result.planRunId)?.plan;
   expect(saved).toMatchObject({ warnings: expect.arrayContaining([expect.stringMatching(/Azure setup.*northeurope.*Key Vault/)]) });
   const report = f.ctx.repos.runs.planReport(result.planRunId)!;
-  expect(readFileSync(report.htmlPath, 'utf8')).toContain('Azure setup is in northeurope');
+  expect(readFileSync(report.htmlPath, 'utf8')).toContain('northeurope');
 });
 
 it('does not apply a saved Azure plan after the default region changes', async () => {

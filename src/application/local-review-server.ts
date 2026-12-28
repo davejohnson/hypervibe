@@ -1,7 +1,7 @@
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { localReviewBuild } from './local-review-build.js';
 import { startLocalWebServer } from './local-web-server.js';
-import { renderReviewDetail, renderReviewIndex } from '../presentation/local-review.js';
+import { hydrateReviewReport, renderReviewDetail, renderReviewIndex } from '../presentation/local-review.js';
 import { planReportPolicy, renderPlanReportHtml } from '../presentation/plan-report-html.js';
 import { LocalReviewCatalog, resolveLocalReview, type ReviewArtifact } from '../adapters/storage/local-review-catalog.js';
 
@@ -68,10 +68,11 @@ export async function startLocalReviewServer(options: ReviewServerOptions): Prom
       if (!item) { ctx.sendStatus(404); return; }
       const routePath = home + 'r/' + id;
       if (action === 'report') {
-        if (!item.report) { ctx.sendStatus(404); return; }
+        const hydrated = hydrateReviewReport(item);
+        if (!hydrated) { ctx.sendStatus(404); return; }
         // Existing full-report links still open as standalone read-only documents.
         ctx.sendHtml(
-          renderPlanReportHtml(item.report, { localReview: true }),
+          renderPlanReportHtml(hydrated, { localReview: true }),
           `sandbox allow-scripts allow-popups allow-popups-to-escape-sandbox; frame-ancestors 'self'; ${planReportPolicy}`,
           200,
           { 'X-Frame-Options': 'SAMEORIGIN' },

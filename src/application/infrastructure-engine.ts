@@ -1,4 +1,6 @@
 import { chooseCloudSqlVersion } from '../domain/spec/database-defaults.js';
+import { hostingWorkloadTarget, parseHostingBindings, type WorkloadAddress } from '../domain/ports/hosting.port.js';
+import { workerPoolEvidence } from '../adapters/providers/gcp/gcp-workload-owner.js';
 import { continuousWorkerWarnings } from './environment-costs.js';
 import { chooseMemorystoreVersion } from '../domain/spec/cache-defaults.js';
 import { actionCreates } from '../adapters/engine/opentofu/plan-mapping.js';
@@ -446,8 +448,8 @@ export async function resolveEngineContext(
 }
 
 export function serviceResourceName(context: EngineContext, environmentName: string, serviceName: string): string {
-  const binding = (context.environment.platformBindings as { services?: Record<string, { serviceId?: string; jobName?: string; workerPoolName?: string }> }).services?.[serviceName];
-  const bound = binding?.serviceId ?? binding?.jobName ?? binding?.workerPoolName;
+  const binding = (context.environment.platformBindings as { services?: Record<string, WorkloadAddress> }).services?.[serviceName];
+  const bound = hostingWorkloadTarget(binding, 'recovery')?.resource;
   return bound ?? resourceName(serviceName, { maxLength: 49, scope: [context.gcpProjectId, environmentName] });
 }
 
@@ -2249,14 +2251,11 @@ export async function verifyGcpDnsSource(ctx: CommandContext, project: Project, 
 
 /** Bound Cloud Run workloads: services record serviceId, scheduled jobs jobName, workers workerPoolName. */
 export function boundWorkloads(environment: Environment): Array<{ name: string; kind: WorkloadKind; resource: string }> {
-  const bound = (environment.platformBindings as { services?: Record<string, { serviceId?: string; jobName?: string; workerPoolName?: string }> }).services ?? {};
-  const workloads: Array<{ name: string; kind: WorkloadKind; resource: string }> = [];
-  for (const [name, binding] of Object.entries(bound)) {
-    if (binding.serviceId) workloads.push({ name, kind: 'services', resource: binding.serviceId });
-    else if (binding.jobName) workloads.push({ name, kind: 'jobs', resource: binding.jobName });
-    else if (binding.workerPoolName) workloads.push({ name, kind: 'workerPools', resource: binding.workerPoolName });
-  }
-  return workloads;
+  const bound = (environment.platformBindings as { services?: Record<string, WorkloadAddress> }).services ?? {};
+  return Object.entries(bound).flatMap(([name, binding]) => {
+    const target = hostingWorkloadTarget(binding, 'recovery');
+    return target ? [{ name, ...target }] : [];
+  });
 }
 
 /**
@@ -3605,7 +3604,7 @@ export async function engineWorkerStatus(ctx: CommandContext, project: Project, 
   const context = await resolveEngineContext(ctx, project, spec, environmentName);
   if ('blocked' in context) return { blocked: context.blocked };
   const token = await context.adapter.engineAccessToken();
-  const bound = (context.environment.platformBindings as { services?: Record<string, { serviceId?: string; workerPoolName?: string }> }).services ?? {};
+  const bound = parseHostingBindings(context.environment).services ?? {};
   const workers: EngineWorkerStatus[] = [];
   const warnings: string[] = await gcpSecretScopeNotes(ctx, project, spec, environmentName, { gcpProjectId: context.gcpProjectId,
     runtimeServiceAccountEmail: context.runtimeServiceAccountEmail,
@@ -3614,8 +3613,9 @@ export async function engineWorkerStatus(ctx: CommandContext, project: Project, 
   for (const [name, service] of Object.entries(environmentSpec.services)) {
     if (service.workloadKind !== 'worker') continue;
     const status: EngineWorkerStatus = { service: name, mode: configuredWorkerMode(service) };
+    const target = hostingWorkloadTarget(bound[name]);
     if (isQueueOnDemandWorker(service)) {
-      const resource = bound[name]?.serviceId;
+      const resource = target?.kind === 'services' ? target.resource : undefined;
       if (resource) {
         const fallbackSchedule = await readFallbackScheduleState(token, context, resource);
         status.queue = { wakeQueue: workerWakeQueueName(resource), fallbackSchedule };
@@ -3628,13 +3628,15 @@ export async function engineWorkerStatus(ctx: CommandContext, project: Project, 
       workers.push(status);
       continue;
     }
-    const resource = bound[name]?.workerPoolName;
-    if (resource) {
+    const resource = target?.kind === 'workerPools' ? target.resource : undefined;
+    const saved = bound[name];
+    if (resource && saved) {
       const pool = await cloudRunGet(token, context.gcpProjectId, context.region, resource, 'workerPools');
-      if (pool.state === 'present') {
+      const fullName = `projects/${context.gcpProjectId}/locations/${context.region}/workerPools/${resource}`;
+      if (pool.state === 'present' && workerPoolEvidence(saved, pool.value, fullName, name).current) {
         const scaling = pool.value.scaling;
         if (Number.isSafeInteger(scaling?.manualInstanceCount) && scaling.manualInstanceCount >= 0) status.instances = scaling.manualInstanceCount;
-      }
+      } else warnings.push(`Cloud Run could not verify the current worker pool and instance count for ${name}.`);
       if (service.onDemand) {
         const response = await latestWakerExecution(token, context, resource);
         const latest = response.ok ? ((await response.json()) as { executions?: Array<{ state?: string; startTime?: string; result?: string }> }).executions?.[0] : undefined;

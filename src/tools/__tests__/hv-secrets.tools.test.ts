@@ -210,6 +210,57 @@ describe('secret reads', () => {
     await client.close();
   });
 
+  it('reads masked settings from the exact deployed worker pool and refuses a replacement', async () => {
+    const project = new ProjectRepository().create({ name: 'pool-read', defaultPlatform: 'cloudrun' });
+    new ServiceRepository().create({ projectId: project.id, name: 'worker' });
+    const saved = new EnvironmentRepository().create({ projectId: project.id, name: 'production',
+      platformBindings: { provider: 'cloudrun', projectId: 'gcp-project', environmentId: 'us-west1',
+        services: { worker: { workerPoolName: 'worker-abc', resourceUid: 'original', environmentLabel: 'production-id' } } } });
+    const adapter = new CloudRunAdapter();
+    await adapter.connectProjectOperator('gcp-project', 'us-west1', 'deploy@gcp-project.iam.gserviceaccount.com',
+      'runtime@gcp-project.iam.gserviceaccount.com', async () => ({ token: 'test', expiresAt: Date.now() + 300_000 }));
+    vi.spyOn(adapterFactory, 'getProviderAdapter').mockResolvedValue({ success: true, adapter });
+    const name = 'projects/gcp-project/locations/us-west1/workerPools/worker-abc';
+    const calls: string[] = [];
+    let uid = 'original';
+    vi.stubGlobal('fetch', async (input: string | URL | Request, init?: RequestInit) => {
+      calls.push((init?.method ?? 'GET') + ' ' + String(input));
+      return Response.json({ name, uid,
+        labels: { 'managed-by': 'hypervibe', 'hv-environment': 'production-id', 'hv-service': 'worker' },
+        template: { containers: [{ env: [
+          { name: 'OPENAI_IDENTITY_PROVIDER_ID', value: 'private-identifier' },
+          { name: 'DATABASE_URL', valueSource: { secretKeyRef: { secret: 'private-reference', version: '2' } } },
+        ] }] },
+      });
+    });
+    const client = await makeClient();
+    try {
+      const target = { project: project.name, env: saved.name };
+      const explicit = await client.call('hv_secrets', { ...target, service: 'worker' });
+      expect(explicit).toMatchObject({ ok: true, data: { service: 'worker', unresolvedKeys: ['DATABASE_URL'],
+        vars: { OPENAI_IDENTITY_PROVIDER_ID: '[redacted]', DATABASE_URL: '[redacted]' } } });
+      expect(JSON.stringify(explicit)).not.toContain('private-');
+      expect(await client.call('hv_secrets', target)).toMatchObject({ ok: true, data: { service: 'worker' } });
+      uid = 'replacement';
+      const refused = await client.call('hv_secrets', target);
+      expect(refused).toMatchObject({ ok: false });
+      expect(JSON.stringify(refused)).not.toContain('private-');
+      expect(calls).toEqual(Array(3).fill('GET https://run.googleapis.com/v2/' + name));
+      new EnvironmentRepository().updatePlatformBindings(saved.id, {
+        services: { worker: { workerPoolName: 'worker-abc', serviceId: 'previous' } },
+      });
+      for (const request of [target, { ...target, service: 'worker' }]) {
+        expect(await client.call('hv_secrets', request)).toMatchObject({ ok: false, error: {
+          message: expect.stringMatching(/multiple deployment identities/i),
+        } });
+      }
+      expect(calls).toHaveLength(3);
+    } finally {
+      vi.unstubAllGlobals();
+      await client.close();
+    }
+  });
+
   it('defaults masked reads to a deployed service in the requested environment and respects explicit services', async () => {
     const project = new ProjectRepository().create({ name: 'split-app', defaultPlatform: 'cloudrun' });
     const environments = new EnvironmentRepository();

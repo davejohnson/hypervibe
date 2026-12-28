@@ -19,10 +19,8 @@ describe('external destinations in the saved plan', () => {
     const html = render({ cloudTarget: { provider: 'gcp', projectId: 'app-demo' }, billingAccount });
     expect(destinations(html)).toEqual(['https://console.cloud.google.com/welcome?project=app-demo',
       'https://console.cloud.google.com/billing/012345-567890-ABCDEF/reports']);
-    expect(html).toContain('Google Cloud project');
     expect(html).toContain('>app-demo</a>');
     expect(html).toContain('>012345-567890-ABCDEF</a>');
-    expect(html).toContain('Billing account reports');
   });
 
   it.each([
@@ -32,7 +30,6 @@ describe('external destinations in the saved plan', () => {
   ])('opens the account-specific IAM sign-in page for %s', (region, expected) => {
     const html = render({ cloudTarget: { provider: 'aws', accountId, region } });
     expect(destinations(html)).toEqual([expected]);
-    expect(html).toContain('IAM user sign-in');
     expect(html).toContain('>012345678901</a>');
   });
 

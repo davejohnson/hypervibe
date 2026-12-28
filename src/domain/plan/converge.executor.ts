@@ -24,6 +24,7 @@ import { RunRepository } from '../../adapters/db/repositories/run.repository.js'
 import type { Run, RunReceipt } from '../entities/run.entity.js';
 import type { ObservedState } from '../ports/observe.port.js';
 import { engineSegmentOf, type EngineActionSegment, type EngineSegmentResult } from '../ports/infrastructure-engine.port.js';
+import { engineGroupActionType, structuredEngineOperations } from './engine-operations.js';
 import { validBucketBackupActions } from './bucket-backup-plan.contract.js';
 import { handoffReviewSchema, handoffSteps } from './domain-handoff.js';
 import { resolvePlanActionAuthority } from './action-authority.js';
@@ -465,6 +466,16 @@ export const planRunDocumentSchema = z.object({
     return;
   }
   if (document.scope === 'dns-engine') {
+    const matchesDnsSegment = (action: PlanAction, member: EngineActionSegment, descriptorSegment: unknown): boolean => {
+      if (member.operations !== undefined) {
+        const ops = structuredEngineOperations(member);
+        if (!ops || engineGroupActionType(ops) !== action.type) return false;
+        if (ops.some(entry => entry.operation === 'import') !== (action.metadata?.engineAdopt === true)) return false;
+      }
+      if (member.updatedOnImport !== undefined && member.operations === undefined) return false;
+      const { addresses: _addresses, operations: _operations, updatedOnImport: _updatedOnImport, ...reviewed } = member;
+      return isDeepStrictEqual(reviewed, descriptorSegment);
+    };
     const entries = dnsPlanEntries(document.dns);
     if (!entries.length || document.overrides || document.inputRequired?.length || document.sourceCommitSha || document.integrationFingerprints) {
       ctx.addIssue({ code: 'custom', message: 'DNS plans contain only the exact saved DNS engine segment and its source identity.' });
@@ -494,9 +505,8 @@ export const planRunDocumentSchema = z.object({
           if (action.resource.kind !== 'domain' || action.resource.provider !== `dns-${descriptor.zone.provider}`) return true;
           if (action.type === 'noop') return Boolean(action.metadata?.engineSegment);
           const member = engineSegmentOf(action);
-          if (!member) return true;
-          const { addresses: _addresses, ...reviewed } = member;
-          return !isDeepStrictEqual(reviewed, descriptor.segment);
+          if (!member || !matchesDnsSegment(action, member, descriptor.segment)) return true;
+          return false;
         })) ctx.addIssue({ code: 'custom', message: 'DNS plans contain only the exact saved DNS engine segment and its source identity.' });
       return;
     }
@@ -557,8 +567,7 @@ export const planRunDocumentSchema = z.object({
           invalid = true;
           break;
         }
-        const { addresses: _addresses, ...reviewed } = member;
-        if (!isDeepStrictEqual(reviewed, entry.descriptor.segment)) { invalid = true; break; }
+        if (!matchesDnsSegment(action, member, entry.descriptor.segment)) { invalid = true; break; }
         segmented.add(index!);
         matched.add(index!);
       }
@@ -1077,9 +1086,14 @@ function planSpecIsCurrent({ run, document }: { run: Run; document: PlanRunDocum
   const { source, descriptor } = dns;
   if (descriptor.owner !== 'hosting-domain' || source?.remove !== false || source.retarget || source.adoptTrafficOnly
     || currentSpec.environments[document.environmentName]?.domain !== descriptor.domain
-    || document.actions.some(action => !action.verified || action.billable || action.dataBearing
-      || action.metadata?.operation !== 'dnsEngine' || action.metadata.engineAdopt || engineSegmentOf(action)?.operations
-      || action.type !== 'noop' && (!action.requiresConfirm || !['update', 'create'].includes(action.type)))) return false;
+    || document.actions.some(action => {
+      const segment = engineSegmentOf(action);
+      const ops = segment?.operations !== undefined ? structuredEngineOperations(segment) : undefined;
+      const unsafeMixedOps = segment?.operations !== undefined && (!ops || ops.some(entry => entry.operation !== 'create' && entry.operation !== 'update'));
+      return !action.verified || action.billable || action.dataBearing
+        || action.metadata?.operation !== 'dnsEngine' || action.metadata.engineAdopt || unsafeMixedOps
+        || action.type !== 'noop' && (!action.requiresConfirm || !['update', 'create'].includes(action.type));
+    })) return false;
 
   if (!isDeepStrictEqual(store.getRevision(run.projectId, currentRevision), currentSpec)) return false;
   const required = hostedDnsInputs(currentSpec, document.environmentName);

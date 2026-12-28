@@ -141,6 +141,10 @@ detail:
 
 ## 5. Evolve the architecture as usage and metrics grow
 
+Check the applied workload identity before interpreting worker metrics. A
+Cloud Run worker can use a service or a worker pool. If inspection is partial,
+resolve the missing evidence before suggesting replacement or scaling.
+
 Revisit architecture when real signals appear—observed through `hv_status`,
 `hv_health`, `hv_logs`, `hypervibe diagram --env <name> --live`, or spend
 reports—rather than guessing up front:

@@ -2,7 +2,9 @@
 // The person approving a plan needs the outcome in everyday words. This module turns the commonest records
 // into such words, drops the ones that only restate the action, and decides which warnings ask something
 // of the reader. Keep the original record for the agent and the audit log.
+import { ABSENT, ADDED, CHANGED, EXISTING, googleSignIn } from '../domain/plan/access-review.js';
 import { gcpInfrastructureNotes } from '../domain/plan/gcp-infrastructure-notes.js';
+import type { ReviewedFieldChange } from '../domain/plan/plan-report-fields.js';
 
 export const secretGrantReason = /^On projects\/\S+, (?:grant|remove) Secret Accessor (?:to|from) serviceAccount:([a-z][a-z0-9-]{5,29})@\S+$/;
 
@@ -94,17 +96,20 @@ export function needsAttention(warning: string): boolean {
   return !workingNotes.some(pattern => pattern.test(warning));
 }
 
-export const addedAccessChange = 'Change access from resource absent to access rule added, details not reviewed.';
+export function isAddedAccessRule(change: ReviewedFieldChange): boolean {
+  return change.kind === 'access' && change.from === ABSENT && change.to === ADDED;
+}
 
-/** A setting change the review could name but not read, told as what it means for the reader. */
-export function plainChange(change: string): string {
-  if (change === 'Change access from existing access rule to Google sign-in required.') return 'Visitors will need to sign in with an approved Google account.';
-  if (change === 'Change access from existing access rule to Google sign-in turned off.') return 'Google will no longer check visitors before they reach the app.';
-  if (change === 'Change access from resource absent to Google sign-in service.') return 'Google’s sign-in service receives this permission.';
-  if (change === 'Change access from resource absent to permission to invoke this service.') return 'The account can send requests to this service.';
-  if (change === 'Change access from existing access rule to access rule changed, details not reviewed.') return 'Changes an access rule. The permission details are incomplete.';
-  if (change === addedAccessChange) return 'Adds an access rule. The permission details are incomplete.';
-  return change;
+/** A setting change the review could name or read, told as what it means for the reader. */
+export function plainFieldChange(change: ReviewedFieldChange): string {
+  if (change.kind !== 'access') return change.description;
+  if (change.from === EXISTING && change.to === googleSignIn.enabled) return 'Visitors will need to sign in with an approved Google account.';
+  if (change.from === EXISTING && change.to === googleSignIn.disabled) return 'Google will no longer check visitors before they reach the app.';
+  if (change.from === ABSENT && change.to === googleSignIn.agent) return 'Google’s sign-in service receives this permission.';
+  if (change.from === ABSENT && change.to === 'permission to invoke this service') return 'The account can send requests to this service.';
+  if (change.from === EXISTING && change.to === CHANGED) return 'Changes an access rule. The permission details are incomplete.';
+  if (isAddedAccessRule(change)) return 'Adds an access rule. The permission details are incomplete.';
+  return change.description;
 }
 
 /** A plan saved by an earlier build keeps the words of its day. The page shows them in today's. */

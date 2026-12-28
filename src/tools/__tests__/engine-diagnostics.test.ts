@@ -1,4 +1,5 @@
 import { registerCoreTools } from '../core.tools.js';
+import { boundHostingServices } from '../../domain/services/hosting-env.service.js';
 import { CommandRegistry } from '../../application/commands.js';
 import { createToolContext } from '../../application/context.js';
 import { registerHvObservabilityTools } from '../hv-observability.tools.js';
@@ -56,6 +57,26 @@ function awsTransport(route?: (request: { host: string; path: string; body: any;
   });
   return requests;
 }
+it.each(['aws', 'azure'] as const)('uses the same native worker and job inventory for selection and diagnostics on %s', async provider => {
+  const { project, environment } = fixture(provider);
+  const services = provider === 'aws'
+    ? { worker: { serviceId: webArn, resourceType: 'ecs-service', region: 'eu-west-1' },
+        daily: { serviceId: `arn:aws:ecs:eu-west-1:${account}:task-definition/tick:7`, resourceType: 'ecs-task', region: 'eu-west-1' } }
+    : { worker: { serviceId: appId, resourceType: 'container-app', region: 'northeurope' },
+        daily: { serviceId: appId.replace('/containerApps/', '/jobs/'), resourceType: 'container-job', region: 'northeurope' } };
+  environment.platformBindings.services = { ...services, unbound: {}, ambiguous: { ...services.worker, workerPoolName: 'unrelated' } };
+  const selected = boundHostingServices(environment);
+  expect([...selected.keys()]).toEqual(['worker', 'daily']);
+  expect(selected.get('daily')?.serviceId).toBe(services.daily.serviceId);
+  const calls = vi.fn(() => { throw new Error('No credentials should be requested'); });
+  vi.stubGlobal('fetch', calls);
+  vi.spyOn(NodeHttpHandler.prototype, 'handle').mockImplementation(calls);
+  const health = await collectProjectDeploymentHealth({ project, environments: [environment],
+    desiredServiceNamesByEnvironment: { staging: ['unbound', 'ambiguous'] } });
+  expect(health.environments[0]?.services).toMatchObject([{ service: 'ambiguous', state: 'unknown' }, { service: 'unbound', state: 'unknown' }]);
+  expect(calls).not.toHaveBeenCalled();
+});
+
 it('reads exact AWS environment logs through serialized clients, follows empty pages, and distinguishes a failed rollout from a running web service', async () => {
   const { project, environment } = fixture('aws'); const requests = awsTransport();
   const result = await fetchProviderLogs('aws', project, environment, 'web', 1);

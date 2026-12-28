@@ -64,8 +64,8 @@ describe('loopback review service', () => {
     const evidence = await result.text();
     expect(evidence).toContain('class="local-mast"');
     expect(evidence).toContain('class="task-panel"');
-    expect(evidence).toContain('The file could not be read.');
-    expect(evidence).toContain('Approved · Failed');
+    expect(evidence).toContain(historical.details[0]);
+    expect(evidence).toContain('class="state failed"');
     expect(evidence).not.toContain('<script>privateInput()');
     expect(evidence).not.toContain('name="csrf"');
     const savedForm = await form();
@@ -74,8 +74,9 @@ describe('loopback review service', () => {
     expect((await submit(savedForm, running.origin)).status).toBe(204);
     expect(approve).toHaveBeenCalledOnce();
     const after = await (await fetch(running.origin + path)).text();
-    expect(after).toContain('Approval recorded');
-    expect(after.indexOf('Approval recorded')).toBeLessThan(after.indexOf('id="resource-map"'));
+    expect(after).toContain('<div class="decision">');
+    expect(after).toContain('datetime="2026-11-20T03:00:00.000Z"');
+    expect(after.indexOf('class="decision"')).toBeLessThan(after.indexOf('id="resource-map"'));
     expect(after).not.toContain('name="csrf"');
   });
   it('puts the approval before the report and renders the interactive plan in the same document', async () => {
@@ -86,8 +87,8 @@ describe('loopback review service', () => {
     expect(html.match(/<main>/g)).toHaveLength(1);
     for (const marker of ['id="resource-map"', 'id="action-type"', 'class="action-row"']) {
       expect(html).toContain(marker);
-      expect(html.indexOf('>Approve plan</button>')).toBeGreaterThan(-1);
-      expect(html.indexOf('>Approve plan</button>')).toBeLessThan(html.indexOf(marker));
+      expect(html.indexOf('<button type="submit"')).toBeGreaterThan(-1);
+      expect(html.indexOf('<button type="submit"')).toBeLessThan(html.indexOf(marker));
     }
     expect(html).toContain('Storage &lt;em&gt;example&lt;/em&gt;');
     const policy = page.headers.get('content-security-policy')!;
@@ -97,12 +98,35 @@ describe('loopback review service', () => {
       expect(directive).toContain("'sha256-" + createHash('sha256').update(content!).digest('base64') + "'");
     }
   });
-  it('keeps existing full-report links interactive and read-only', async () => {
+  it('keeps existing full-report links interactive, hydrated and read-only', async () => {
+    const key = 'iap_' + 'a'.repeat(24);
+    const address = 'google_iap_web_cloud_run_service_iam_member.' + key;
+    const actionId = 'project-setup:' + address;
+    plan = {
+      ...plan,
+      report: {
+        ...plan.report!,
+        target: 'example-staging',
+        actions: [{
+          id: actionId, kind: 'project', name: 'Browser access for builder@example.org to web-a1b2c3 through Google sign-in',
+          provider: 'gcp', type: 'create', fields: [address + '.access'],
+          fieldChanges: ['Change access from resource absent to access rule added, details not reviewed.'],
+          dependsOn: [], billable: false, dataBearing: false, requiresConfirm: false, verified: true,
+          addresses: [address], reason: 'OpenTofu will create ' + address + '.',
+        }, ...plan.report!.actions],
+      },
+      setupAccess: new Map([[actionId, {
+        kind: 'browser', account: 'builder@example.org', role: 'roles/iap.httpsResourceAccessor', target: 'web-a1b2c3', region: 'us-west1',
+      }]]),
+    };
     const report = await fetch(running.origin + path + '/report');
     expect(report.headers.get('content-security-policy')).toContain('sandbox allow-scripts allow-popups allow-popups-to-escape-sandbox;');
     const html = await report.text();
     expect(html).toContain('class="map-node"');
     expect(html).toContain('id="search"');
+    expect(html).toContain('builder@example.org');
+    expect(html).toContain('roles/iap.httpsResourceAccessor');
+    expect(html).not.toContain('permission details are incomplete');
     expect(html).toMatch(/href="https:\/\/console\.cloud\.google\.com[^"]*" target="_blank" rel="noopener noreferrer"/i);
   });
   it('requires the private link and allows only top-level cross-site navigation', async () => {

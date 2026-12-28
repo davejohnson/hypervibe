@@ -1,4 +1,5 @@
 import { googleHostingRegion, reviewRegions } from '../domain/services/scaling-availability.service.js';
+import { hostingWorkloadTarget, type WorkloadAddress } from '../domain/ports/hosting.port.js';
 import { infrastructurePlanCall } from './command-environment.js';
 import type { SafeNextCall } from './results.js';
 import { InvalidCloudRunCredentials } from '../adapters/providers/gcp/cloudrun.adapter.js';
@@ -769,20 +770,20 @@ function extensionGrantsCiInvoker(
 }
 
 /** What the release workflow updates: every bound service, scheduled job and worker pool. */
-export function ciReleaseTargets(environmentSpec: EnvironmentSpec, bindings: Record<string, { serviceId?: string; jobName?: string; workerPoolName?: string }> | undefined,
+export function ciReleaseTargets(environmentSpec: EnvironmentSpec, bindings: Record<string, WorkloadAddress> | undefined,
   target: { region: string; gcpProjectId: string; environmentName: string; imageRepository?: string; releaseIdentity?: string }) {
   return Object.entries(environmentSpec.services).flatMap(([name, service]) => {
-    const bound = bindings?.[name];
-    const resource = bound?.serviceId ?? bound?.jobName ?? bound?.workerPoolName;
-    const kind = bound?.serviceId ? 'services' as const : bound?.jobName ? 'jobs' as const : 'workerPools' as const;
+    const address = hostingWorkloadTarget(bindings?.[name]);
+    if (!address) return [];
+    const { kind, resource } = address;
     const authHealthIdentity = kind === 'services'
       && service.workloadKind !== 'worker'
       && service.public === false
       && Boolean(service.healthCheckPath)
-      && extensionGrantsCiInvoker(service, name, resource ?? name, target)
+      && extensionGrantsCiInvoker(service, name, resource, target)
       ? target.releaseIdentity
       : undefined;
-    return resource ? [{
+    return [{
       name, resource, kind,
       ...(kind === 'services' && service.workloadKind !== 'worker' ? {
         healthPath: service.healthCheckPath ?? '/',
@@ -791,7 +792,7 @@ export function ciReleaseTargets(environmentSpec: EnvironmentSpec, bindings: Rec
       } : {}),
       ...(kind !== 'jobs' && service.startCommand ? { startCommand: service.startCommand } : {}),
       image: `${target.region}-docker.pkg.dev/${target.gcpProjectId}/${target.imageRepository ?? GCP_ARTIFACT_REPOSITORY}/${target.environmentName}-${name}`.toLowerCase(),
-    }] : [];
+    }];
   });
 }
 
@@ -839,7 +840,7 @@ async function ensureCiRelease(ctx: CommandContext, params: Parameters<typeof ru
   const context = await resolveEngineContext(ctx, params.project, params.spec, params.environmentName);
   if ('blocked' in context) return { status: 'blocked', message: context.blocked };
   const environment = ctx.repos.environments.findById(context.environment.id) ?? context.environment;
-  const binding = (environment.platformBindings as { engine?: EngineBinding; services?: Record<string, { serviceId?: string; jobName?: string; workerPoolName?: string }> });
+  const binding = (environment.platformBindings as { engine?: EngineBinding; services?: Record<string, WorkloadAddress> });
   if (params.stopAfter === 'ci-workflow') {
     const spec = params.spec.environments[params.environmentName]!;
     const targets = ciReleaseTargets(spec, binding.services, { region: context.region, gcpProjectId: context.gcpProjectId, environmentName: params.environmentName });
@@ -906,7 +907,7 @@ async function ensureCiRelease(ctx: CommandContext, params: Parameters<typeof ru
 
 /** Reconstructs the exact workflow from the committed spec and the applied release identities. */
 export function gcpBoundRelease(spec: ProjectSpec, environmentName: string,
-  binding: { engine?: EngineBinding; services?: Record<string, { serviceId?: string; jobName?: string; workerPoolName?: string }> },
+  binding: { engine?: EngineBinding; services?: Record<string, WorkloadAddress> },
   context: { region: string; gcpProjectId: string }, ci: NonNullable<EngineBinding['ci']>) {
   const environmentSpec = spec.environments[environmentName]!;
   const runtime = spec.runtime as ProjectRuntime | undefined;

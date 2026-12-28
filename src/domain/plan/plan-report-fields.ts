@@ -1,4 +1,4 @@
-import { accessClasses, storedAccess } from './access-review.js';
+import { ABSENT, ADDED, CHANGED, EXISTING, UNREAD, accessClasses, accessFields, googleSignIn, storedAccess } from './access-review.js';
 import { redactSensitiveString } from '../../utils/redact-sensitive-string.js';
 
 type Field = Record<string, unknown>;
@@ -86,16 +86,16 @@ const container: Record<string, Setting> = {
   'resources.*.cpu_idle': ['whether the service keeps its CPU between requests'],
 };
 
-function settingFor(kind: string, field: string): Setting | undefined {
-  if (Object.hasOwn(native, kind) && Object.hasOwn(native[kind], field)) return native[kind][field];
+function settingFor(kind: string, field: string): { key: string; setting: Setting } | undefined {
+  if (Object.hasOwn(native, kind) && Object.hasOwn(native[kind], field)) return { key: field, setting: native[kind][field] };
   const path = field.replace(/\.\d+(?=\.|$)/g, '.*');
-  if (Object.hasOwn(engine, path)) return engine[path];
+  if (Object.hasOwn(engine, path)) return { key: path, setting: engine[path] };
   const prefix = containerPrefix.exec(path);
   if (!prefix) return;
   const leaf = path.slice(prefix[0].length);
-  if (Object.hasOwn(container, leaf)) return container[leaf];
+  if (Object.hasOwn(container, leaf)) return { key: leaf, setting: container[leaf] };
   if (/^(?:env|environment|secret)\.\*\.(?:name|value|secret_name|value_from|value_source\.\*\.secret_key_ref\.\*\.(?:secret|version))$/.test(leaf)) {
-    return ['the app’s environment variables'];
+    return { key: 'env', setting: ['the app’s environment variables'] };
   }
 }
 
@@ -109,22 +109,79 @@ function describeSetting([label, format]: Setting, item: Field): string {
   return 'Change ' + label + '.';
 }
 
-interface ReviewedField {
-  description: string;
-  /** OpenTofu emits both the changed path and a qualified copy with reviewed access labels. */
-  alsoDescribes?: string;
+export type ReviewedFieldChange =
+  | {
+      kind: 'access';
+      resourceType?: string;
+      attribute?: string;
+      from: string;
+      to: string;
+      description: string;
+      /** OpenTofu emits both the changed path and a qualified copy with reviewed access labels. */
+      alsoDescribes?: string;
+    }
+  | {
+      kind: 'service-access';
+      description: string;
+      alsoDescribes?: undefined;
+    }
+  | {
+      kind: 'env';
+      key: string;
+      removed: boolean;
+      description: string;
+      alsoDescribes?: undefined;
+    }
+  | {
+      kind: 'setting';
+      settingKey: string;
+      description: string;
+      alsoDescribes?: undefined;
+    }
+  | {
+      kind: 'other';
+      hasDescribedChanges: boolean;
+      description: string;
+      alsoDescribes?: undefined;
+    };
+
+export const UNDESCRIBED_OTHER_CHANGES = 'Other settings also change. This plan does not describe them individually.';
+export const UNDESCRIBED_ALL_CHANGES = 'This plan does not describe the changed settings individually.';
+
+export function otherFieldChange(hasDescribedChanges: boolean): ReviewedFieldChange {
+  return {
+    kind: 'other',
+    hasDescribedChanges,
+    description: hasDescribedChanges ? UNDESCRIBED_OTHER_CHANGES : UNDESCRIBED_ALL_CHANGES,
+  };
 }
 
+const plainAccessLabel = (label: string) => label === 'internal ingress only' ? 'internal traffic only'
+  : label === 'internet ingress enabled' ? 'accepting internet traffic' : label;
+
+const knownAccessDisplayToCanonical = new Map<string, string>([
+  ...['unknown', ABSENT, EXISTING, ADDED, CHANGED, UNREAD, ...Object.values(googleSignIn)].map(label => [label, label] as const),
+  ...Object.values(accessFields).flatMap(fields => Object.values(fields).flatMap(labels => Object.values(labels)))
+    .map(label => [plainAccessLabel(label), label] as const),
+]);
+
+const knownAccessDisplayLabels = [...knownAccessDisplayToCanonical.keys()].sort((a, b) => b.length - a.length);
+
 /** Display only known settings. Old saved actions may contain unrestricted strings in either value. */
-export function reportField(kind: string, item: Field): ReviewedField | undefined {
+export function reportField(kind: string, item: Field): ReviewedFieldChange | undefined {
   const field = item.field;
   if (typeof field !== 'string' || field.length > 512) return;
   if (/^env:[A-Za-z_][A-Za-z0-9_]{0,127}$/.test(field)) {
     const remove = (item.from === 'present' && item.to === 'absent') || item.after === null;
-    return { description: (remove ? 'Remove the ' : 'Update the ') + redactSensitiveString(field.slice(4)) + ' environment variable.' };
+    const key = redactSensitiveString(field.slice(4));
+    return { kind: 'env', key, removed: remove, description: (remove ? 'Remove the ' : 'Update the ') + key + ' environment variable.' };
   }
-  const setting = settingFor(kind, field);
-  if (setting) return { description: describeSetting(setting, item) };
+  const matched = settingFor(kind, field);
+  if (matched) {
+    const description = describeSetting(matched.setting, item);
+    if (kind === 'service' && field === 'public') return { kind: 'service-access', description };
+    return { kind: 'setting', settingKey: matched.key, description };
+  }
 
   // Reuse the existing closed vocabulary for provider-reviewed access changes. Addresses
   // from unknown schemas and their values are ineligible for display.
@@ -132,10 +189,50 @@ export function reportField(kind: string, item: Field): ReviewedField | undefine
   if (!Object.hasOwn(accessClasses, providerType)) return;
   const [access] = storedAccess([item]);
   if (access?.from && access.to && access.from !== access.to) {
-    const plain = (label: string) => label === 'internal ingress only' ? 'internal traffic only'
-      : label === 'internet ingress enabled' ? 'accepting internet traffic' : label;
     const [type, , ...path] = field.split('.');
-    return { description: 'Change access from ' + plain(access.from) + ' to ' + plain(access.to) + '.',
-      alsoDescribes: [type, ...path].join('.') };
+    return {
+      kind: 'access',
+      resourceType: type,
+      attribute: path.join('.'),
+      from: access.from,
+      to: access.to,
+      description: 'Change access from ' + plainAccessLabel(access.from) + ' to ' + plainAccessLabel(access.to) + '.',
+      alsoDescribes: [type, ...path].join('.'),
+    };
   }
+}
+
+/** Reconstruct typed field changes from legacy persisted `fieldChanges: string[]` records. */
+export function parseLegacyFieldChange(description: string): ReviewedFieldChange {
+  if (description === UNDESCRIBED_ALL_CHANGES) return otherFieldChange(false);
+  if (description === UNDESCRIBED_OTHER_CHANGES) return otherFieldChange(true);
+  if (description === 'Change the address used to check the service’s health.') {
+    return { kind: 'setting', settingKey: 'healthCheckPath', description };
+  }
+  if (description.startsWith('Change service access from ')) return { kind: 'service-access', description };
+  if (description.startsWith('Change access from ') && description.endsWith('.')) {
+    const body = description.slice('Change access from '.length, -1);
+    for (const fromDisplay of knownAccessDisplayLabels) {
+      const prefix = fromDisplay + ' to ';
+      if (!body.startsWith(prefix)) continue;
+      const toDisplay = body.slice(prefix.length);
+      const from = knownAccessDisplayToCanonical.get(fromDisplay);
+      const to = knownAccessDisplayToCanonical.get(toDisplay);
+      if (from && to) return { kind: 'access', from, to, description };
+    }
+    const fallback = /^(.+?) to (.+)$/.exec(body);
+    if (fallback?.[1] && fallback[2]) {
+      return {
+        kind: 'access',
+        from: knownAccessDisplayToCanonical.get(fallback[1]) ?? fallback[1],
+        to: knownAccessDisplayToCanonical.get(fallback[2]) ?? fallback[2],
+        description,
+      };
+    }
+  }
+  const env = /^(Update|Remove) the ([A-Za-z_][A-Za-z0-9_]*) environment variable\.$/.exec(description);
+  if (env?.[1] && env[2]) {
+    return { kind: 'env', key: env[2], removed: env[1] === 'Remove', description };
+  }
+  return { kind: 'setting', settingKey: '', description };
 }
