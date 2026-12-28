@@ -19,10 +19,11 @@ import { HvError, type CommandEnvelope } from './results.js';
 
 export type CloudLoginReader = (target: ReportCloudTarget) => Promise<LocalCloudLogin>;
 
-function googleAccessTarget(ctx: CommandContext, project: string, environment: string) {
+export function googleAccessTarget(ctx: CommandContext, project: string, environment: string) {
   const owner = ctx.resolveProject({ project, readOnly: true });
   if (!owner) throw new HvError('NOT_FOUND', 'Check the project name.');
-  const hosting = new SpecStore().getForInspection(owner)?.spec.environments[environment]?.hosting;
+  const declared = new SpecStore().getForInspection(owner)?.spec.environments[environment];
+  const hosting = declared?.hosting;
   const selected = ctx.repos.environments.findByProjectAndName(owner.id, environment);
   const projectId = hosting?.gcpProjectId ?? recordedGcpProjectId(selected?.platformBindings);
   if (hosting?.provider !== 'cloudrun' || !projectId) {
@@ -30,7 +31,7 @@ function googleAccessTarget(ctx: CommandContext, project: string, environment: s
   }
   const conflict = gcpEnvironmentBindingConflict(selected?.platformBindings, projectId, hosting.region ?? 'us-central1');
   if (conflict) throw new HvError('VALIDATION', conflict);
-  return { owner, projectId };
+  return { owner, projectId, declared, selected };
 }
 
 /** A handoff must be checked with the project's selected person, never machine or deployment credentials. */

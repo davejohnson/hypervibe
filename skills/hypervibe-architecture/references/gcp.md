@@ -3,6 +3,16 @@
 Use this sheet when designing or evolving an app on Google Cloud
 (`hosting.provider: "cloudrun"`).
 
+## Private browser previews
+
+For an existing private web service in an organization-owned project, direct
+[Google sign-in on Cloud Run](https://docs.cloud.google.com/run/docs/securing/identity-aware-proxy-cloud-run)
+keeps the service address. Use `public: false` with `gcpIap: true` only after
+the project setup review. A separate access review grants the selected
+Google user permission to open that service. Keep the app's own authorization.
+Review service-to-service callers first because IAP changes caller identity.
+This path has offline provider validation only.
+
 ## Cost baseline and compute shapes (`us-central1` reference)
 
 Google Cloud offers the lowest zero-traffic floor for quiet apps because both

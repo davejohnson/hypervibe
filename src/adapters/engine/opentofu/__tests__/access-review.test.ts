@@ -35,6 +35,16 @@ describe('access review covers every resource type Hypervibe can generate', () =
 });
 
 describe('the first time something is opened counts as an access change', () => {
+  it('requires a review to toggle Google browser authentication or grant service access', () => {
+    for (const enabled of [true, false]) {
+      expect(review({ type: 'google_cloud_run_v2_service', actions: ['update'],
+        before: { iap_enabled: !enabled }, after: { iap_enabled: enabled } }).confirm).toBe(true);
+    }
+    const grant = review({ type: 'google_iap_web_cloud_run_service_iam_member', actions: ['create'],
+      after: { member: 'user:private@example.org', role: 'roles/iap.httpsResourceAccessor' } });
+    expect(grant.confirm).toBe(true);
+    expect(JSON.stringify(grant.diff)).not.toContain('private@example.org');
+  });
   it.each([
     ['azurerm_container_app', { ingress: [{ external_enabled: true }] }, 'internet ingress enabled'],
     ['google_storage_bucket_iam_member', { member: 'allUsers', role: 'roles/storage.objectViewer' }, 'anyone on the internet'],

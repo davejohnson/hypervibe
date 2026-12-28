@@ -114,6 +114,7 @@ export interface GcpCloudRunServiceInput {
   secretEnv?: Record<string, GcpSecretReference>;
   /** Grant allUsers run.invoker. Organization policy may forbid this. */
   public: boolean;
+  iap?: true;
   healthCheckPath?: string;
 }
 
@@ -134,6 +135,8 @@ export interface GcpCloudRunEngineInput {
    * instead of being reported as an unmanaged change.
    */
   retiredServices?: string[];
+  /** A previous Cloud Run web service may still own an IAP invoker grant. */
+  retainedWebServices?: string[];
   /**
    * Logical service names that currently (or previously) ran as queue-triggered
    * on-demand workers, so rolling back to a worker pool or tearing them down
@@ -474,6 +477,7 @@ function serviceResource(input: GcpCloudRunEngineInput, service: GcpCloudRunServ
     project: input.projectId,
     location: input.region,
     ingress: isWorker || isQueueWorker ? 'INGRESS_TRAFFIC_INTERNAL_ONLY' : 'INGRESS_TRAFFIC_ALL',
+    ...(service.iap && { iap_enabled: true }),
     // Hypervibe's approval gate governs deletion; provider-side protection would block approved teardown.
     deletion_protection: false,
     labels: { 'managed-by': 'hypervibe', 'hv-service': gcpWorkloadLabel(service.logicalName),
@@ -648,12 +652,20 @@ export function buildCloudRunConfiguration(given: GcpCloudRunEngineInput): Engin
   const taskQueues: Record<string, unknown> = {};
   const taskQueueIam: Record<string, unknown> = {};
   const retainedQueueWorkers = new Set(input.retainedQueueWorkers ?? []);
+  for (const name of new Set([...(input.retainedWebServices ?? []), ...input.services.filter(s => s.iap).map(s => s.logicalName)])) {
+    resources['google_cloud_run_v2_service_iam_member.' + engineKey(name) + '_iap'] = {
+      actionId: 'iap-invoker:' + name, kind: 'service', name: 'Google sign-in for ' + name, requiresConfirm: true,
+    };
+  }
   const scopedIdentityKeys = input.serviceIdentityAddresses
     ? [...new Set([...input.services.map((entry) => engineKey(entry.logicalName)), ...(input.retiredServices ?? []).map(engineKey)])]
     : [...new Set(input.services.filter((entry) => entry.runtimeServiceAccountEmail !== input.runtimeServiceAccountEmail).map((entry) => engineKey(entry.logicalName)))];
   for (const service of input.services) {
     const key = engineKey(service.logicalName);
     if (seen.has(key)) throw new Error(`Duplicate engine address for service ${service.logicalName}.`);
+    if (service.iap && (service.workload !== 'web' || service.public !== false)) {
+      throw new Error('Google browser access requires a private web service.');
+    }
     seen.add(key);
     const mapping: EngineResourceMapping = {
       actionId: `service:${service.logicalName}`, kind: 'service', name: service.logicalName, billable: true,
@@ -786,6 +798,12 @@ export function buildCloudRunConfiguration(given: GcpCloudRunEngineInput): Engin
     }
     services[key] = serviceResource(input, service, connection);
     resources[`google_cloud_run_v2_service.${key}`] = mapping;
+    if (service.iap) {
+      iam[key + '_iap'] = {
+        project: input.projectId, location: input.region, name: '${google_cloud_run_v2_service.' + key + '.name}',
+        role: 'roles/run.invoker', member: 'serviceAccount:service-${data.google_project.iap.number}@gcp-sa-iap.iam.gserviceaccount.com',
+      };
+    }
     if (service.public && service.workload === 'web') {
       iam[`${key}_public`] = {
         project: input.projectId,
@@ -1072,6 +1090,7 @@ export function buildCloudRunConfiguration(given: GcpCloudRunEngineInput): Engin
         },
       } : {},
       'cloudrun.tf.json': Object.keys(services).length ? {
+        ...(input.services.some(s => s.iap) && { data: { google_project: { iap: { project_id: input.projectId } } } }),
         resource: {
           google_cloud_run_v2_service: services,
           ...(Object.keys(iam).length ? { google_cloud_run_v2_service_iam_member: iam } : {}),

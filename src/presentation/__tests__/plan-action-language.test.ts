@@ -34,7 +34,7 @@ describe('explaining plan actions to an app builder', () => {
     expect(local).toContain('<h3>Check before you approve</h3>');
     expect(explanation).not.toContain('A second plan then covers');
     expect(local.slice(local.indexOf('id="approval"'))).toContain('A second plan then covers the bucket &quot;media&quot;');
-    expect(text(local)).toContain('permission to carry out this plan');
+    expect(text(local)).toContain('Your approval covers the entire plan. Your agent can apply it immediately.');
   });
   it('puts the effect on visitors before approval only when the plan deletes the public web service', () => {
     const cloudAction = (name: string, address: string) => step('destroy', 'service', name, {

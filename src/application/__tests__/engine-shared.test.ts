@@ -85,12 +85,18 @@ describe('shared engine plan recording', () => {
     expect(loaded.document.actions.map((item) => item.id)).toEqual(actions.map((item) => item.id));
   });
 
+  function confirmedActions(html: string) {
+    return [...html.matchAll(/<li id="action-\d+"[^>]*>/g)]
+      .map(([row]) => row).filter(row => row.includes('data-requires-confirmation="true"'))
+      .map(row => /data-action="([^"]+)"/.exec(row)?.[1]);
+  }
+
   it('confirms every action of a teardown', () => {
     const result = record('all');
     expect(result.confirmActions).toEqual(['secret:A', 'service:web', 'service:worker']);
     const saved = createCommandContext().repos.runs.findById(result.planRunId)!;
     expect(saved.plan).toMatchObject({ reviewConfirmActions: result.confirmActions });
-    expect(readFileSync(runPlanReportPath(saved.id), 'utf8')).toContain('data-badge="confirm"');
+    expect(confirmedActions(readFileSync(runPlanReportPath(saved.id), 'utf8'))).toEqual(result.confirmActions);
   });
 
   it('exports the site from the reviewed revision for a plan without DNS changes, including on regeneration', () => {
@@ -174,10 +180,8 @@ describe('shared engine plan recording', () => {
       const links = [...html.matchAll(/href="(https:[^"]+)"/g)].map(match => match[1]!);
       expect(links.some(link => link.includes(target))).toBe(true);
       if (provider === 'azure') expect(links.some(link => link.includes(target) && link.includes('test-group'))).toBe(true);
-      const confirmed = [...html.matchAll(/<li id="action-\d+"[\s\S]*?<\/details><\/li>/g)]
-        .map(([row]) => row).filter(row => row.includes('Needs your OK'))
-        .map(row => /data-action="([^"]+)"/.exec(row)?.[1]);
-      expect(confirmed).toEqual(expected);
+      expect(confirmedActions(html)).toEqual(expected);
+      expect(html).not.toContain('Needs your OK');
     }
     expectReview();
     // Also export the previous version's stored document without a frozen report confirmation list.

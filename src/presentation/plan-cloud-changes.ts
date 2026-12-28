@@ -1,8 +1,20 @@
-import { engineKey, secretEngineKey } from '../adapters/providers/gcp/tofu/gcp-engine.backend.js';
+import { engineKey, secretEngineKey, storageEngineKey } from '../adapters/providers/gcp/tofu/gcp-engine.backend.js';
 import type { PlanReportAction } from '../domain/plan/plan-report.js';
 import { secretReader } from './plan-report-map.js';
 
 type Subjects = Readonly<Record<string, string>>;
+
+/** A bucket grant names its intended service. The exact IAM member may be missing from the saved review. */
+export function bucketGrantTitle(action: PlanReportAction, actions: PlanReportAction[] = []) {
+  if (action.provider !== 'gcp' || action.kind !== 'storage' || action.type !== 'create'
+    || action.id !== 'storage:' + action.name || !action.fieldChanges?.includes('Change access from resource absent to permission to read and write objects.')
+    || !/^OpenTofu will create google_storage_bucket_iam_member\.\w+\.$/.test(action.reason ?? '')) return;
+  const prefix = 'OpenTofu will create google_storage_bucket_iam_member.' + storageEngineKey(action.name) + '_service_';
+  const targets = actions.filter(a => a.provider === 'gcp' && a.kind === 'service' && a.id === 'service:' + a.name
+    && /^[a-z][a-z0-9_-]*$/i.test(a.name) && action.reason === prefix + engineKey(a.name) + '.');
+  return action.verified && targets.length === 1
+    ? `Give the ${targets[0].name} access to files in “${action.name}”` : `Grant access to files in “${action.name}”`;
+}
 
 const googleDatabase = {
   'google_sql_database_instance.db': 'the PostgreSQL server',
@@ -54,6 +66,7 @@ function subjectsFor({ id, kind, name, provider, reason }: PlanReportAction): Su
   if (provider === 'gcp') return {
     ['google_cloud_run_v2_service.' + key]: 'the service that runs the app',
     ['google_cloud_run_v2_service_iam_member.' + key + '_public']: 'the rule for who can call the app service',
+    ['google_cloud_run_v2_service_iam_member.' + key + '_iap']: 'permission for Google to forward signed-in browser requests',
     ['google_cloud_run_v2_service_iam_member.' + key + '_invoker']: 'permission for the wake queue to invoke the worker service',
     ['google_cloud_run_v2_worker_pool.' + key]: 'the pool of background workers',
     ['google_cloud_tasks_queue.' + key + '_wake']: 'the Cloud Tasks wake queue for the worker',

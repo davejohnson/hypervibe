@@ -168,6 +168,39 @@ separate credential files. When an explicit Google credential file does
 not identify its user, use the login action for the intended project.
 Keep credentials and local paths out of chat and the repository.
 
+## Private Google Cloud browser access
+
+For an existing private Cloud Run web service in a Google organization, use
+[Identity-Aware Proxy](https://docs.cloud.google.com/run/docs/securing/identity-aware-proxy-cloud-run)
+when the user wants to open its existing address in a browser. Use the original
+Hypervibe project setup and the selected Google login for this app. The login
+must belong to the organization. This workflow manages one direct user grant
+per service. Other Google permissions can still apply.
+
+Keep the same project, environment and service on each call. Check that the
+service is already private, has a named Google project and has no load balancer.
+Check for callers using service tokens first. Google sign-in can interrupt them.
+
+1. Preview `hv_connections` with `provider="cloudrun"`, `action="prepare"` and
+   `iapAccess="prepare"`. This enables the IAP API and its Google service
+   identity. It gives nobody browser access. Use the returned review link and
+   continue with its approved `gcpSetupPlanId`. Omit `confirm`.
+2. Keep `public: false` and set `gcpIap: true` on that web service through
+   `hv_spec`. Review and apply the environment plan. Google can now forward
+   authenticated requests to that service. The app's login stays in place.
+3. Repeat step 1 with `iapAccess="grant"`. Confirm the account and service on
+   the new review. Open the original address in a browser and have the person
+   sign in. Check app access and logged-out denial separately. A health check
+   alone cannot verify browser access.
+4. To undo the grant, repeat step 1 with `iapAccess="revoke"` using the same
+   account. Verify removal before removing `gcpIap` and applying the private
+   service plan, or before teardown. The shared API stays enabled.
+
+If Google cannot verify the service identity or account, stop and recheck the
+original project and login. Never make the service public to work around a
+failed sign-in. Provider configuration has been validated locally. Live access
+still needs verification.
+
 ## Externally issued credentials
 
 Use the exact credential kind, role, scope, required permissions, setup links,

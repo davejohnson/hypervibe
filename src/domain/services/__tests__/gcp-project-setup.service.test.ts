@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { composeGcpProjectConfiguration, runGcpProjectSetup, type GcpProjectSetupParams } from '../gcp-project-setup.service.js';
+import { composeGcpProjectConfiguration, getGcpProjectSetupContribution, runGcpProjectSetup, type GcpProjectSetupParams } from '../gcp-project-setup.service.js';
 import { buildGcpBootstrapConfiguration, buildGcpPreparationConfiguration } from '../../../adapters/providers/gcp/tofu/gcp-setup.backend.js';
 import { buildCiReleaseConfiguration } from '../../../adapters/providers/gcp/tofu/gcp-ci.backend.js';
 import type { EngineConfiguration } from '../../ports/infrastructure-engine.port.js';
@@ -13,6 +13,7 @@ import type { EnginePlanResult } from '../../../adapters/engine/opentofu/engine.
 import { parseEnginePlan, translateEnginePlan } from '../../../adapters/engine/opentofu/plan-mapping.js';
 import { engineStatePaths, ensureEngineStateDirectories } from '../../../adapters/engine/opentofu/workspace.js';
 import { findSavedSetupReport } from '../../../adapters/storage/gcp-setup-report.js';
+import { browserTarget, iapMembership, iapPreparation } from '../../../adapters/providers/gcp/google-private-browser.js';
 
 let directory: string;
 beforeEach(() => { directory = fs.mkdtempSync(path.join(os.tmpdir(), 'hv-shared-setup-')); });
@@ -38,6 +39,50 @@ function engine() {
   return { plan, apply };
 }
 describe('one saved project setup plan', () => {
+  it('keeps partial IAP preparation out of service plans until Google confirms it', async () => {
+    const managed = engine();
+    const base = parameters('iap-api');
+    const configuration = iapPreparation(base.gcpProjectId, 'deploy@example-project.iam.gserviceaccount.com');
+    const read = () => getGcpProjectSetupContribution(base.projectId, base.gcpProjectId, 'iap-api', directory);
+    for (const verified of [false, true]) {
+      const params = { ...base, contribution: { id: 'iap-api', configuration }, verifyBrowserAccess: async () => verified };
+      const preview = await runGcpProjectSetup(params, { engine: managed });
+      if (!preview.success) throw new Error(preview.error);
+      const result = await runGcpProjectSetup({ ...params, authorization: { mode: 'explicit_confirm', planId: preview.planId } }, { engine: managed });
+      expect(result.success).toBe(verified);
+      expect(read()).toEqual(verified ? configuration : undefined);
+    }
+  });
+  it('retains the approved browser grant until Google confirms its removal, including failed and ambiguous removals', async () => {
+    const managed = engine();
+    const base = parameters('access');
+    const target = browserTarget({ projectId: base.gcpProjectId, provider: 'cloudrun', environmentId: 'us-west1',
+      services: { web: { serviceId: 'web-test', resourceUid: 'original', environmentLabel: 'test' } } }, base.gcpProjectId, 'us-west1', 'web');
+    const grant = iapMembership(target, 'person@example.org', false);
+    const retained = () => getGcpProjectSetupContribution(base.projectId, base.gcpProjectId, grant.id, directory);
+    const change = async (remove: boolean, verified: boolean) => {
+      const { id, configuration } = iapMembership(target, 'person@example.org', remove);
+      const params = { ...base, contribution: { id, configuration }, verifyBrowserAccess: async () => verified,
+        ...(remove && { allowDestroyAddresses: [grant.address] }) };
+      const plan = await runGcpProjectSetup(params, { engine: managed });
+      if (!plan.success) throw new Error(plan.error);
+      return runGcpProjectSetup({ ...params, authorization: { mode: 'explicit_confirm', planId: plan.planId } }, { engine: managed });
+    };
+    expect((await change(false, true)).success).toBe(true);
+    const generate = managed.plan.getMockImplementation();
+    if (!generate) throw new Error('Missing engine');
+    managed.plan.mockImplementation(async input => {
+      const plan = await generate(input);
+      return { ...plan, actions: plan.actions.map(action => ({ ...action, type: 'destroy' as const })) };
+    });
+    managed.apply.mockResolvedValueOnce({ outcomes: {}, diagnostics: [] });
+    expect((await change(true, false)).success).toBe(false);
+    expect(retained()).toEqual(grant.configuration);
+    expect((await change(true, false)).success).toBe(false);
+    expect(retained()).toEqual(grant.configuration);
+    expect((await change(true, true)).success).toBe(true);
+    expect(retained()?.resources).toEqual({});
+  });
   it('blocks a live setup owner without planning twice', async () => {
     const managed = engine();
     const original = managed.plan.getMockImplementation()!;

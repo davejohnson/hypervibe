@@ -26,6 +26,7 @@ import { buildCiReleaseConfiguration } from '../../../providers/gcp/tofu/gcp-ci.
 import { verifyProjectRenamePlan } from '../../../providers/gcp/tofu/project-display-name.js';
 import { buildGcpBootstrapConfiguration, buildGcpPreparationConfiguration, defaultGcpPreparationInput, gcpSetupBackend } from '../../../providers/gcp/tofu/gcp-setup.backend.js';
 import { composeGcpProjectConfiguration } from '../../../../domain/services/gcp-project-setup.service.js';
+import { browserTarget, iapMembership, iapPreparation } from '../../../providers/gcp/google-private-browser.js';
 import { engineProcessEnv, runTofu } from '../runner.js';
 import { materializeWorkingDirectory } from '../workspace.js';
 import { builtinBackend, useLiveEngine } from './live-engine.fixture.js';
@@ -177,6 +178,24 @@ describe.concurrent('OpenTofu engine (real binary, no cloud writes): generated c
       services: [{ logicalName: 'web', resourceName: 'web-prod', workload: 'web', public: true,
         runtimeServiceAccountEmail: 'runtime@demo-project.iam.gserviceaccount.com', initialImage: 'gcr.io/demo-project/app@sha256:' + 'a'.repeat(64) }] });
     expect(await engine.validate(gcpEngineBackend, configuration)).toEqual({ ok: true });
+  }, 300_000);
+
+  it('validates private browser access for a Cloud Run service against both pinned Google providers', async () => {
+    const projectId = 'demo-project';
+    const region = 'us-central1';
+    const target = browserTarget({ projectId, provider: 'cloudrun', environmentId: region, services: {
+      web: { serviceId: 'web-preview', resourceUid: 'uid', environmentLabel: 'test' },
+    } }, projectId, region, 'web');
+    const grant = iapMembership(target, 'person@example.org', false);
+    const setup = composeGcpProjectConfiguration({
+      api: iapPreparation(projectId, 'deploy@demo-project.iam.gserviceaccount.com'), [grant.id]: grant.configuration,
+    });
+    expect(await engine.validate(gcpSetupBackend, setup)).toEqual({ ok: true });
+    const app = buildCloudRunConfiguration({ projectId, region, services: [
+      { logicalName: 'web', resourceName: 'web-preview', workload: 'web', public: false, iap: true,
+        runtimeServiceAccountEmail: 'runtime@demo-project.iam.gserviceaccount.com', initialImage: 'gcr.io/demo-project/app@sha256:' + 'a'.repeat(64) },
+    ] });
+    expect(await engine.validate(gcpEngineBackend, app)).toEqual({ ok: true });
   }, 300_000);
 
   it('validates generated Cloud Run configuration against the pinned Google provider', async () => {
