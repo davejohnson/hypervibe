@@ -107,7 +107,7 @@ it('guides a queue owner to missing project setup without asking for queue acces
   } } }));
   expect(await planInfrastructureEngine(ctx, params)).toMatchObject({ blocked: [expect.stringContaining('queueAccess="lifecycle"')] });
   expect(await launchEnvironment(ctx, { ...params, stopAfter: 'prepare' })).toMatchObject({ status: 'needs_access', accessId: 'queues' });
-  expect(prepare.mock.lastCall?.[0]).toMatchObject({ queueAccess: 'lifecycle', confirm: false });
+  expect(prepare.mock.lastCall?.[0]).toMatchObject({ queueAccess: 'lifecycle', authorization: { mode: 'preview' } });
 });
 
 it('uses the owned native Google secret version when comparing a private runtime value', async () => {
