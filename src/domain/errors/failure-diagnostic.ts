@@ -65,7 +65,7 @@ const PROVIDER_CODE_PATTERN = /^[A-Za-z0-9_.:/-]{1,80}$/;
 const ADDRESS_OPERATION_PATTERN = /^[a-z][a-z0-9_-]{0,31}$/;
 /**
  * Bounded resource address syntax (OpenTofu / provider addresses like
- * `google_cloud_run_v2_service.web`, `module.net.aws_subnet.pub[0]`, or
+ * `google_cloud_run_v2_service.web`, `module.net.aws_s3_bucket.uploads[0]`, or
  * `google_project_iam_member.roles["sa"]`). Rejects spaces, newlines, `=`,
  * template expressions, and arbitrary prose/secrets.
  */
