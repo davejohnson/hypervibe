@@ -3,6 +3,7 @@ import { memorystoreVersionName } from '../../../../domain/spec/cache-defaults.j
 import { addGoogleRecoveryCopy, type GoogleRecoverySource } from './gcp-recovery-copy.js';
 import { budgetMapping, type SpendWarning } from '../../../../domain/services/spend-warning.js';
 import { createHash } from 'node:crypto';
+import { engineKey, secretEngineKey, storageEngineKey } from '../../../../domain/plan/engine-resource-keys.js';
 import { CLOUD_RUN_RESERVED_ENV, type GcpStorageEnv, type GcpS3StorageEnv } from '../../../../domain/services/gcp-runtime-env.js';
 import { WORKER_WAKE_URL_KEY, workerWakeUrlEnvName } from '../../../../domain/spec/worker-mode.js';
 import type {
@@ -199,9 +200,7 @@ export interface GcpCloudRunEngineInput {
   retiredReleaseJob?: boolean;
 }
 
-export function secretEngineKey(secretId: string): string {
-  return `secret_${createHash('sha256').update(secretId).digest('hex').slice(0, 24)}`;
-}
+export { engineKey, secretEngineKey, storageEngineKey };
 
 /** Preserve the original shared grant's address and receipt. Secret IDs cannot contain a colon. */
 export function runtimeGrantKey(secretId: string, accountId?: string): string {
@@ -258,10 +257,6 @@ export const STORAGE_AUTOCLASS_TERMINAL_CLASS = 'NEARLINE';
 
 /** Variables S3-SDK apps read, pointed at Cloud Storage's S3-compatible endpoint. */
 export { S3_COMPATIBLE_SECRET_KEYS } from '../../../../domain/services/gcp-runtime-env.js';
-
-export function storageEngineKey(name: string): string {
-  return `storage_${name.replace(/[^a-z0-9]/g, '_')}`;
-}
 
 export function domainEngineKey(domain: string, additional = false): string {
   if (additional) return `alias_${createHash('sha256').update(domain.toLowerCase()).digest('hex')}`;
@@ -333,12 +328,6 @@ export function wakerWorkflow(input: Pick<GcpCloudRunEngineInput, 'projectId' | 
 }
 
 const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
-
-export function engineKey(logicalName: string): string {
-  const key = logicalName.toLowerCase().replace(/[^a-z0-9_]/g, '_');
-  if (!/^[a-z_][a-z0-9_]*$/.test(key)) throw new Error(`Service name ${logicalName} cannot be used as an engine address.`);
-  return key;
-}
 
 export function gcpWorkloadLabel(logicalName: string): string {
   return engineKey(logicalName).replace(/_/g, '-');

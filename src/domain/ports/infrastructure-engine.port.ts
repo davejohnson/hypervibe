@@ -160,11 +160,13 @@ export interface EngineActionSegment {
   providerVersions: Record<string, string>;
   /** Engine addresses this PlanAction authorizes. */
   addresses: string[];
-  /** Per-address changes when a group both deletes and retains resources. */
+  /** Per-address engine operation for every address in `addresses`. */
   operations?: Record<string, EngineChangeAction>;
+  /** Imported addresses whose settings are also updated in the same plan. */
+  updatedOnImport?: string[];
 }
 
-export function engineSegmentOf(action: PlanAction): EngineActionSegment | undefined {
+export function engineSegmentOf(action: Pick<PlanAction, 'metadata'>): EngineActionSegment | undefined {
   const raw = action.metadata?.engineSegment;
   if (!raw || typeof raw !== 'object') return undefined;
   const segment = raw as Partial<EngineActionSegment>;

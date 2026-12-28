@@ -384,7 +384,7 @@ describe('one saved project setup plan', () => {
     });
     const result = await runGcpProjectSetup(parameters('monitoring'), { engine: managed });
     expect(result.success).toBe(false);
-    expect(result.error).toContain(grantAction === 'delete' ? 'update google_project.hypervibe' : 'change google_project.hypervibe');
+    expect(result.error).toContain('update google_project.hypervibe');
     expect(result.error).toContain('billing_account');
     expect(result.error).not.toMatch(/private|payer|iam_member/);
     expect(managed.apply).not.toHaveBeenCalled();

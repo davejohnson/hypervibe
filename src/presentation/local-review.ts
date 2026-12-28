@@ -1,4 +1,6 @@
 import type { ReviewArtifact } from '../adapters/storage/local-review-catalog.js';
+import type { PlanReport } from '../domain/plan/plan-report.js';
+import { hydratePlanReport, resolveActionReviewFacts } from '../domain/plan/plan-review-facts.js';
 import { lightToneFor, onlyPullRequestFiles, proposedActions, renderPlanActions, renderPlanFacts, renderPlanNotices, renderPlanOverview, renderPlanTarget, repositoryPullRequestReview } from './plan-report-html.js';
 import { describePlanAction } from './plan-action-copy.js';
 import { planReportBrowser } from './plan-report-browser.js';
@@ -201,15 +203,21 @@ export function reviewIndex(items: ReviewArtifact[], home: string): string {
   return renderReviewIndex(items, home).html;
 }
 
+/** Attach display-only setup access and structured review facts without altering the saved report. */
+export function hydrateReviewReport(item: Pick<ReviewArtifact, 'report' | 'setupAccess' | 'reviewFacts'>): PlanReport | undefined {
+  if (!item.report) return undefined;
+  return hydratePlanReport(item.report, { setupAccess: item.setupAccess, reviewFacts: item.reviewFacts });
+}
+
 export function renderReviewDetail(item: ReviewArtifact, home: string, path: string, related: ReviewArtifact[], csrf?: string): RenderedLocalPage {
-  const report = item.report && item.setupAccess ? { ...item.report, actions: item.report.actions.map(action =>
-    ({ ...action, setupAccess: item.setupAccess?.get(action.id) })) } : item.report;
+  const report = hydrateReviewReport(item);
   const pending = report ? proposedActions(report) : [];
   const sole = pending.length === 1 ? pending[0] : undefined;
-  const single = item.kind === 'plan' && report && sole && !sole.repositoryFiles?.length
+  const soleFiles = sole ? resolveActionReviewFacts(sole).repositoryFiles : undefined;
+  const single = item.kind === 'plan' && report && sole && !soleFiles?.length
     ? describePlanAction(sole, lightToneFor(report), report) : undefined;
   const rename = report?.setupPurpose === 'google-project-rename' && single && sole?.type === 'update';
-  const repositoryOnly = item.kind === 'plan' && sole?.kind === 'repo' && sole.provider === 'github' && sole.repositoryFiles?.length;
+  const repositoryOnly = item.kind === 'plan' && sole?.kind === 'repo' && sole.provider === 'github' && soleFiles?.length;
   const title = repositoryOnly ? 'Review changes to ' + sole.name : single?.title ?? item.title;
   const time = timeTag(item.createdAt);
   const saved = time ? `<dl class="review-meta"><div><dt>Saved</dt><dd>${time}</dd></div></dl>` : '';

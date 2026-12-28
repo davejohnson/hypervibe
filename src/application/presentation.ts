@@ -12,6 +12,7 @@ import {
   type CommandTableColumn,
 } from './results.js';
 import { actionForReport, reviewActionReason } from '../domain/plan/plan-report.js';
+import { extractActionReviewFacts } from '../domain/plan/plan-review-facts.js';
 import { describePlanAction, routinePlanActions } from '../presentation/plan-action-copy.js';
 import { providerName } from '../presentation/plan-report-map.js';
 
@@ -143,7 +144,9 @@ function reviewedPlanActions(values: unknown[], confirmActions: unknown) {
     ? new Set(confirmActions) : undefined;
   return values.map(value => {
     const raw = record(value);
-    const action = actionForReport(value, ids);
+    const parsed = actionForReport(value, ids);
+    const reviewFacts = parsed ? extractActionReviewFacts(value)?.facts : undefined;
+    const action = parsed && reviewFacts ? { ...parsed, reviewFacts } : parsed;
     const needsApproval = action?.requiresConfirm ?? (ids?.has(stringValue(raw?.id) ?? '') ?? raw?.requiresConfirm === true);
     return { raw, action, needsApproval };
   });

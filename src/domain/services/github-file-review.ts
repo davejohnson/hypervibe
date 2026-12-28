@@ -184,27 +184,97 @@ export function reviewGitHubFile(path: string, before: string | null | undefined
   return {field, from: 'Existing file', to: summary};
 }
 
-function displayFileComment(comment: string): string | undefined {
-  if (existingFileComments.has(comment)) return comment;
-  const pin = actionPins.find(pin => pin.comment === comment);
-  if (pin) return pin.display;
+export type GitHubFileChangeStatus = 'create' | 'remove' | 'noop' | 'unread' | 'update' | 'unavailable';
+
+export interface GitHubFileReview {
+  status: GitHubFileChangeStatus;
+  formattingOnly?: boolean;
+  changedSections: string[];
+  pinsDependencies: boolean;
+  updatesHypervibeHelper: boolean;
+  comments: string[];
+}
+
+interface ParsedFileComment {
+  display: string;
+  formattingOnly?: boolean;
+  sections?: string[];
+  pinsDependency?: boolean;
+  updatesHelper?: boolean;
+}
+
+function parseFileComment(comment: string): ParsedFileComment | undefined {
+  if (existingFileComments.has(comment)) {
+    return { display: comment, ...(comment === formattingChange ? { formattingOnly: true } : {}) };
+  }
+  const pin = actionPins.find(entry => entry.comment === comment);
+  if (pin) return { display: pin.display, pinsDependency: true };
   const sectionPrefix = ['Changes ', 'Also changes '].find(prefix => comment.startsWith(prefix));
-  if (sectionPrefix && comment.slice(sectionPrefix.length).split(', ').every(section => knownSections.has(section))) return comment;
+  if (sectionPrefix) {
+    const list = comment.slice(sectionPrefix.length).split(', ');
+    if (list.every(section => knownSections.has(section))) return { display: comment, sections: list };
+  }
   const versions = / from ([0-9.]{5,14}) to ([0-9.]{5,14})$/.exec(comment);
   if (!versions) return;
   const [, before, after] = versions;
   if (before === after || !stableVersion.test(before) || !stableVersion.test(after)) return;
-  const runner = runners.find(runner => comment === runnerChange(runner.name, before, after));
-  if (runner) return `Update the Hypervibe helper for ${runner.purpose} from ${before} to ${after}.`;
+  const runner = runners.find(entry => comment === runnerChange(entry.name, before, after));
+  if (runner) return { display: `Update the Hypervibe helper for ${runner.purpose} from ${before} to ${after}.`, updatesHelper: true };
+}
+
+function emptyFileReview(status: GitHubFileChangeStatus, comments: string[]): GitHubFileReview {
+  return { status, changedSections: [], pinsDependencies: false, updatesHypervibeHelper: false, comments };
+}
+
+/** Stored plans are also untrusted: only display the vocabulary and exact public dependencies this version recognizes. */
+export function reviewGitHubFileDetails(diff: unknown): GitHubFileReview | undefined {
+  if (!isRecord(diff) || typeof diff.field !== 'string' || !diff.field.startsWith('file:')) return undefined;
+  if (diff.from === 'unknown') return emptyFileReview('unread', [unreadFile]);
+  if (diff.from === 'Absent' && diff.to === newFile) return emptyFileReview('create', [newFile]);
+  if (diff.from === 'Absent' && diff.to === noChange) return emptyFileReview('noop', [noChange]);
+  if (diff.from === 'Managed file' && diff.to === removedFile) return emptyFileReview('remove', [removedFile]);
+  if (diff.from !== 'Existing file' || typeof diff.to !== 'string' || diff.to.length > maxWorkflowLength) {
+    return emptyFileReview('unavailable', [unavailable]);
+  }
+  const parsed = diff.to.split('\n').map(parseFileComment);
+  if (!parsed.every((entry): entry is ParsedFileComment => entry !== undefined)) {
+    return emptyFileReview('unavailable', [unavailable]);
+  }
+  const comments = parsed.map(entry => entry.display);
+  if (comments.length === 1 && comments[0] === noChange) return emptyFileReview('noop', comments);
+  const changedSections = [...new Set(parsed.flatMap(entry => entry.sections ?? []))];
+  return {
+    status: 'update',
+    ...(parsed.length === 1 && parsed[0]!.formattingOnly ? { formattingOnly: true } : {}),
+    changedSections,
+    pinsDependencies: parsed.some(entry => entry.pinsDependency === true),
+    updatesHypervibeHelper: parsed.some(entry => entry.updatesHelper === true),
+    comments,
+  };
+}
+
+/** Reconstruct structured workflow facts from legacy persisted `{ path, comments }` records. */
+export function legacyGitHubFileReview(comments: readonly string[]): GitHubFileReview {
+  if (comments.includes(newFile)) return emptyFileReview('create', [...comments]);
+  if (comments.includes(removedFile)) return emptyFileReview('remove', [...comments]);
+  if (comments.includes(unreadFile)) return emptyFileReview('unread', [...comments]);
+  if (comments.includes(noChange)) return emptyFileReview('noop', [...comments]);
+  if (comments.includes(unavailable)) return emptyFileReview('unavailable', [...comments]);
+  const sections = comments.flatMap(comment => {
+    const prefix = ['Changes ', 'Also changes '].find(candidate => comment.startsWith(candidate));
+    return prefix ? comment.slice(prefix.length).split(', ') : [];
+  });
+  return {
+    status: 'update',
+    ...(comments.length === 1 && comments[0] === formattingChange ? { formattingOnly: true } : {}),
+    changedSections: [...new Set(sections)],
+    pinsDependencies: comments.some(comment => comment.startsWith('Pin ') && comment.includes(' to revision ')),
+    updatesHypervibeHelper: comments.some(comment => comment.startsWith('Update the Hypervibe helper for ')),
+    comments: [...comments],
+  };
 }
 
 /** Stored plans are also untrusted: only display the vocabulary and exact public dependencies this version recognizes. */
 export function githubFileReviewComments(diff: unknown): string[] {
-  if (!isRecord(diff) || typeof diff.field !== 'string' || !diff.field.startsWith('file:')) return [];
-  if (diff.from === 'unknown') return [unreadFile];
-  if (diff.from === 'Absent' && (diff.to === newFile || diff.to === noChange)) return [diff.to];
-  if (diff.from === 'Managed file' && diff.to === removedFile) return [removedFile];
-  if (diff.from !== 'Existing file' || typeof diff.to !== 'string' || diff.to.length > maxWorkflowLength) return [unavailable];
-  const comments = diff.to.split('\n').map(displayFileComment);
-  return comments.every(comment => comment !== undefined) ? comments : [unavailable];
+  return reviewGitHubFileDetails(diff)?.comments ?? [];
 }

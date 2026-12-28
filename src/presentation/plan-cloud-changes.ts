@@ -1,18 +1,46 @@
-import { engineKey, secretEngineKey, storageEngineKey } from '../adapters/providers/gcp/tofu/gcp-engine.backend.js';
+import { ABSENT } from '../domain/plan/access-review.js';
+import {
+  PLAIN_ENGINE_ADDRESS,
+  engineGroupActionType,
+  type EnginePlannedOperation,
+  type MutatingEngineOperation,
+} from '../domain/plan/engine-operations.js';
+import { engineKey, secretEngineKey, storageEngineKey } from '../domain/plan/engine-resource-keys.js';
 import type { PlanReportAction } from '../domain/plan/plan-report.js';
+import { resolveActionReviewFacts } from '../domain/plan/plan-review-facts.js';
 import { secretReader } from './plan-report-map.js';
 
 type Subjects = Readonly<Record<string, string>>;
 
+function verifiedEngineOperations(action: PlanReportAction): readonly EnginePlannedOperation[] | undefined {
+  if (!action.verified) return undefined;
+  const operations = resolveActionReviewFacts(action).engineOperations;
+  if (!operations?.length) return undefined;
+  if (action.addresses.length && action.addresses.length !== operations.length) return undefined;
+  const seen = new Set<string>();
+  for (const [index, entry] of operations.entries()) {
+    if (!PLAIN_ENGINE_ADDRESS.test(entry.address) || seen.has(entry.address)) return undefined;
+    if (action.addresses.length && action.addresses[index] !== entry.address) return undefined;
+    seen.add(entry.address);
+  }
+  return operations;
+}
+
 /** A bucket grant names its intended service. The exact IAM member may be missing from the saved review. */
 export function bucketGrantTitle(action: PlanReportAction, actions: PlanReportAction[] = []) {
+  const facts = resolveActionReviewFacts(action);
+  const grantsObjectReadWrite = facts.fieldChanges.some(change =>
+    change.kind === 'access' && change.from === ABSENT && change.to === 'permission to read and write objects');
   if (action.provider !== 'gcp' || action.kind !== 'storage' || action.type !== 'create'
-    || action.id !== 'storage:' + action.name || !action.fieldChanges?.includes('Change access from resource absent to permission to read and write objects.')
-    || !/^OpenTofu will create google_storage_bucket_iam_member\.\w+\.$/.test(action.reason ?? '')) return;
-  const prefix = 'OpenTofu will create google_storage_bucket_iam_member.' + storageEngineKey(action.name) + '_service_';
+    || action.id !== 'storage:' + action.name || !grantsObjectReadWrite) return;
+  const operations = verifiedEngineOperations(action);
+  if (operations?.length !== 1 || operations[0]!.operation !== 'create') return;
+  const { address } = operations[0]!;
+  if (!/^google_storage_bucket_iam_member\.\w+$/.test(address)) return;
+  const prefix = 'google_storage_bucket_iam_member.' + storageEngineKey(action.name) + '_service_';
   const targets = actions.filter(a => a.provider === 'gcp' && a.kind === 'service' && a.id === 'service:' + a.name
-    && /^[a-z][a-z0-9_-]*$/i.test(a.name) && action.reason === prefix + engineKey(a.name) + '.');
-  return action.verified && targets.length === 1
+    && /^[a-z][a-z0-9_-]*$/i.test(a.name) && address === prefix + engineKey(a.name));
+  return targets.length === 1
     ? `Give the ${targets[0].name} access to files in “${action.name}”` : `Grant access to files in “${action.name}”`;
 }
 
@@ -95,7 +123,6 @@ function subjectsFor({ id, kind, name, provider, reason }: PlanReportAction): Su
   };
 }
 
-const adopt = 'adopt the explicitly selected existing';
 const verbs = { create: 'Create', update: 'Update', delete: 'Remove', replace: 'Replace' } as const;
 type Operation = keyof typeof verbs | 'adopt' | 'adopt-update';
 interface Component {
@@ -135,18 +162,16 @@ function componentEffect({ address, operation, deletionWarning }: Component, sub
   return verb + ' ' + subject + '.';
 }
 
-/** The command keeps the engine's generated operation list when it omits execution metadata.
- * Accept its exact grammar and agreement with any saved addresses. Only fixed labels reach the reader. */
+/** Describe engine component changes from structured operations (or the legacy compatibility parser). */
 export function describeCloudChanges(action: PlanReportAction): { components: Component[]; title?: string } | undefined {
-  const prefix = 'OpenTofu will ';
-  const reason = action.reason;
-  if (!action.verified || !reason?.startsWith(prefix) || !reason.endsWith('.') || reason.length > 8192) return;
+  const operations = verifiedEngineOperations(action);
+  if (!operations) return;
   if (action.provider === 'gcp' && action.kind === 'service') {
     const service = /^(?:iap-invoker|service):([a-z][a-z0-9_-]{0,127})$/i.exec(action.id)?.[1];
     if (service) {
       const key = engineKey(service);
-      const only = (verb: string, address: string) => reason === prefix + verb + ' ' + address + '.'
-        && (!action.addresses.length || (action.addresses.length === 1 && action.addresses[0] === address));
+      const only = (operation: MutatingEngineOperation, address: string) =>
+        operations.length === 1 && operations[0]!.operation === operation && operations[0]!.address === address;
       if (action.type === 'create' && action.id === 'iap-invoker:' + service && action.name === 'Google sign-in for ' + service
           && only('create', 'google_cloud_run_v2_service_iam_member.' + key + '_iap')) {
         return { title: 'Add permission for Google sign-in on “' + service + '”', components: [] };
@@ -162,22 +187,13 @@ export function describeCloudChanges(action: PlanReportAction): { components: Co
   const subjects = subjectsFor(action);
   if (!subjects) return;
 
-  const clauses = reason.slice(prefix.length, -1).split(', ');
-  if (action.addresses.length && action.addresses.length !== clauses.length) return;
-  const addresses = new Set<string>();
-  const operations = new Set<Operation>();
   const components: Component[] = [];
   let deletesWebService = false;
-  for (const [index, clause] of clauses.entries()) {
-    const match = /^(create|update|delete|replace|adopt the explicitly selected existing) ([a-z][a-z0-9_]*\.[a-z_][a-z0-9_]*)( and update its settings)?$/.exec(clause);
-    if (!match || (match[3] && match[1] !== adopt)) return;
-    const verb = match[1];
-    if (verb !== adopt && verb !== 'create' && verb !== 'update' && verb !== 'replace' && verb !== 'delete') return;
-    const operation = verb === adopt ? (match[3] ? 'adopt-update' : 'adopt') : verb;
-    const address = match[2];
-    if (addresses.has(address) || (action.addresses.length && action.addresses[index] !== address)) return;
-    addresses.add(address);
-    operations.add(operation);
+  for (const entry of operations) {
+    const { address } = entry;
+    const operation: Operation = entry.operation === 'import'
+      ? (entry.updateOnImport ? 'adopt-update' : 'adopt')
+      : entry.operation;
     const subject = Object.hasOwn(subjects, address) ? subjects[address] : undefined;
     // Older declarations used the same addresses with different deletion policies.
     const resource = address === 'google_sql_user.worker_waker' ? 'login' : address === 'google_sql_database.app' ? 'database' : undefined;
@@ -189,8 +205,6 @@ export function describeCloudChanges(action: PlanReportAction): { components: Co
 
   // translateEnginePlan ranks the whole group. A delete plus a create is a replacement
   // even when the two operations refer to different components.
-  const groupType = operations.has('delete') ? (operations.has('create') ? 'replace' : 'destroy')
-    : operations.has('replace') ? 'replace' : operations.has('create') ? 'create' : 'update';
-  if (action.type !== groupType || !components.some(component => component.subject)) return;
+  if (action.type !== engineGroupActionType(operations) || !components.some(component => component.subject)) return;
   return { components, ...(action.type === 'destroy' && deletesWebService && { title: `Delete the “${action.name}” web service` }) };
 }
