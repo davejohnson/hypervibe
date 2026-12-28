@@ -658,7 +658,7 @@ function serviceResource(
         memory: service.memory ?? '512Mi',
         ...(resolvedExtensions?.resourceLimits ?? {}),
       },
-      // CPU is released between requests unless the service must keep working in the background (or an extension requires GPU/always-allocated CPU).
+      // CPU is released between requests unless the service must keep working in the background or an extension sets cpuIdle.
       cpu_idle: resolvedExtensions?.cpuIdle ?? (!isWorker && !service.alwaysOn),
     }],
     ...(env.length ? { env } : {}),
