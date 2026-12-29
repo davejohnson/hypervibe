@@ -6,14 +6,29 @@ import type { CommandEnvelope, ErrorCode } from '../application/results.js';
 import type { Environment } from '../domain/entities/environment.entity.js';
 import type { Project } from '../domain/entities/project.entity.js';
 import type { PlanAction } from '../domain/plan/plan.types.js';
+import type {
+  CloudflareDnsObservationTransport,
+  CloudflareDomainRedirectsTransport,
+  CloudflareEmailRoutingTransport,
+  CloudflareRegistrarTransport,
+  CloudflareTurnstileTransport,
+  CloudflareWebDomainPostureResult,
+} from '../domain/registry/cloudflare-integration.registry.js';
 import type { AppStoreSubmissionClient } from '../domain/registry/ios-integration.registry.js';
-import type { ProviderCategory, ProviderIntegrationEvidence } from '../domain/registry/provider.registry.js';
+import type { EngineProviderRequirement } from '../domain/ports/infrastructure-engine.port.js';
+import type {
+  ProviderCapabilityMaturity,
+  ProviderCategory,
+  ProviderInspectionCapability,
+  ProviderIntegrationEvidence,
+  ProviderMetadata,
+} from '../domain/registry/provider.registry.js';
 import type { ConnectionGuidance } from '../domain/services/connection-guidance.js';
 import type { CredentialRole } from '../domain/services/connection-roles.js';
 import type { EnvironmentSpec, ServiceSpec } from '../domain/spec/spec.schema.js';
 
-export const HYPERVIBE_PLUGIN_API_VERSION = 3 as const;
-export const SUPPORTED_PLUGIN_API_VERSIONS = [1, 2, 3] as const;
+export const HYPERVIBE_PLUGIN_API_VERSION = 4 as const;
+export const SUPPORTED_PLUGIN_API_VERSIONS = [1, 2, 3, 4] as const;
 export type HypervibePluginApiVersion = (typeof SUPPORTED_PLUGIN_API_VERSIONS)[number];
 
 /**
@@ -135,6 +150,16 @@ export interface HypervibePluginProvider {
   category: ProviderCategory;
   credentialsSchema: z.ZodTypeAny;
   defaultScalarKey?: string;
+  /** Optional explicit local env mappings (API v4+); every envKey must be excluded from app deploy env files. */
+  localEnvInputs?: NonNullable<ProviderMetadata['credentials']>['localEnvInputs'];
+  /** Optional hosted monitoring credential metadata (API v4+). */
+  hostedMonitoring?: NonNullable<ProviderMetadata['credentials']>['hostedMonitoring'];
+  /** Optional DNS/provider lifecycle metadata (API v4+). */
+  lifecycle?: ProviderMetadata['lifecycle'];
+  /** Optional DNS lifecycle maturity status (API v4+). */
+  dnsMaturity?: ProviderCapabilityMaturity;
+  /** Optional bounded `hv_inspect` selector contract and read-only inspector (API v4+). */
+  inspection?: ProviderInspectionCapability;
   maturity?: Record<string, ProviderIntegrationEvidence>;
   factory: (credentials: unknown) => unknown;
   guidance: PluginConnectionGuidance;
@@ -358,6 +383,36 @@ export interface HypervibePluginIosIntegration {
   ): { client: AppStoreSubmissionClient } | { error: string; connectionMissing?: true };
 }
 
+/**
+ * Narrow Cloudflare transport integration (Plugin API v4).
+ * Core keeps all planners/executors, billable Registrar purchase safeguards,
+ * OpenTofu execution, and the authoritative `cloudflare/cloudflare` 5.19.1 lock pin.
+ */
+export interface HypervibePluginCloudflareIntegration {
+  provider: 'cloudflare';
+  packageName?: string;
+  /** Must match the host-owned authoritative cloudflare/cloudflare 5.19.1 lock pin when supplied. */
+  providerPin?: EngineProviderRequirement;
+  registrar?: (
+    ctx: PluginReadContext,
+    scopeHint?: string
+  ) =>
+    | { transport: CloudflareRegistrarTransport }
+    | { error: string; connectionMissing?: true; unreadable?: true };
+  dnsObservation?: CloudflareDnsObservationTransport;
+  turnstile?: CloudflareTurnstileTransport;
+  emailRouting?: CloudflareEmailRoutingTransport;
+  domainRedirects?: CloudflareDomainRedirectsTransport;
+  observeWebDomainPosture?: (
+    ctx: PluginReadContext,
+    params: {
+      hostname: string;
+      connectionScope?: string;
+      zoneScope?: { zoneId: string; zoneName?: string; accountId?: string };
+    }
+  ) => Promise<CloudflareWebDomainPostureResult | { error: string }>;
+}
+
 export interface HypervibePlugin {
   apiVersion: HypervibePluginApiVersion;
   name: string;
@@ -371,6 +426,8 @@ export interface HypervibePlugin {
   commands?: HypervibePluginCommand[];
   /** Narrow App Store Connect iOS lifecycle and submission adapter (requires apiVersion 3+). */
   iosIntegration?: HypervibePluginIosIntegration;
+  /** Narrow Cloudflare API/observation/Registrar transport (requires apiVersion 4+). */
+  cloudflareIntegration?: HypervibePluginCloudflareIntegration;
   /** Short operating guidance appended to hypervibe://guidance only when this plugin is loaded. */
   skill?: string;
 }

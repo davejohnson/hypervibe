@@ -4,6 +4,7 @@ export {
   definePlugin,
   type HypervibePlugin,
   type HypervibePluginApiVersion,
+  type HypervibePluginCloudflareIntegration,
   type HypervibePluginCommand,
   type HypervibePluginExport,
   type HypervibePluginIosIntegration,

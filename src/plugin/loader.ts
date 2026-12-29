@@ -364,12 +364,19 @@ export async function installPlugin(
 
   if (previousPlugin) unregisterPlugin(plugin.name);
   const diskEnabledCheck = () => isConfiguredPluginEnabled(plugin.name, dataDir);
+  const restorePrevious = () => {
+    if (!previousPlugin) return;
+    try {
+      const prevDiskCheck = previousEntry
+        ? () => isConfiguredPluginEnabled(previousPlugin.name, dataDir)
+        : undefined;
+      registerPlugin(previousPlugin, prevDiskCheck ? { isEnabledOnDisk: prevDiskCheck } : {});
+    } catch { /* best-effort restore */ }
+  };
   try {
     registerPlugin(plugin, { isEnabledOnDisk: diskEnabledCheck });
   } catch (error) {
-    if (previousPlugin) {
-      try { registerPlugin(previousPlugin); } catch { /* best-effort restore */ }
-    }
+    restorePrevious();
     if (stagedInstallDir) rmSync(stagedInstallDir, { recursive: true, force: true });
     throw error;
   }
@@ -388,9 +395,7 @@ export async function installPlugin(
     writePluginConfig({ schema: 1, plugins: [...filtered, record] }, dataDir);
   } catch (error) {
     unregisterPlugin(plugin.name);
-    if (previousPlugin) {
-      try { registerPlugin(previousPlugin); } catch { /* best-effort restore */ }
-    }
+    restorePrevious();
     if (stagedInstallDir) rmSync(stagedInstallDir, { recursive: true, force: true });
     throw error;
   }
@@ -448,6 +453,7 @@ export function getPluginInventory(dataDir = getDataDir()) {
         serviceExtensions: (plugin.serviceExtensions ?? []).map((e) => e.name),
         commands: (plugin.commands ?? []).map((c) => c.name),
         ...(plugin.iosIntegration ? { iosIntegration: plugin.iosIntegration.provider } : {}),
+        ...(plugin.cloudflareIntegration ? { cloudflareIntegration: plugin.cloudflareIntegration.provider } : {}),
       } : {}),
       ...(error ? { error } : {}),
     };

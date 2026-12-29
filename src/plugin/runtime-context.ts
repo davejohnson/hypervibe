@@ -4,6 +4,7 @@ import type { CommandContext } from '../application/context.js';
 import { servePastePage } from '../application/local-paste-page.js';
 import { requestingAgent } from '../application/requesting-agent.js';
 import { commandError, commandSuccess, describeError, HvError } from '../application/results.js';
+import { providerRegistry } from '../domain/registry/provider.registry.js';
 import { connectionSetupDetails, connectionSetupOptions, connectionVerificationMessage, formatConnectionGuidance } from '../domain/services/connection-guidance.js';
 import { saveConnection } from '../domain/services/connection-ops.service.js';
 import { SpecStore } from '../domain/spec/spec.store.js';
@@ -170,9 +171,31 @@ export function createPluginConnectContext(
 
     async saveVerifiedConnection(params) {
       assertAllowedProvider(params.provider);
+      const registered = providerRegistry.get(params.provider);
+      if (!registered) {
+        return { ok: false, error: `Provider "${params.provider}" is not registered.` };
+      }
+      const parsed = registered.metadata.credentialsSchema.safeParse(params.credentials);
+      if (!parsed.success) {
+        return { ok: false, error: `Invalid ${params.provider} credentials: ${parsed.error.issues[0]?.message ?? 'schema validation failed'}.` };
+      }
+      // Verify live with the provider adapter BEFORE persisting or overwriting any saved connection (OWASP A01/A07).
+      const adapter = registered.factory(parsed.data) as { verify?: () => Promise<{ success: boolean; error?: string }> };
+      if (!adapter || typeof adapter.verify !== 'function') {
+        return { ok: false, error: `Provider "${params.provider}" does not implement credential verification.` };
+      }
+      let check: { success: boolean; error?: string };
+      try {
+        check = await adapter.verify();
+      } catch (error) {
+        return { ok: false, error: describeError(error) };
+      }
+      if (!check.success) {
+        return { ok: false, error: check.error ?? `${params.provider} rejected the supplied credentials.` };
+      }
       const saved = await saveConnection(
         params.provider,
-        params.credentials,
+        parsed.data as Record<string, unknown>,
         params.scope,
         { credentialsSource: params.credentialsSource ?? 'plugin' }
       );
