@@ -9,6 +9,9 @@ on:
       - "src/adapters/secrets/**"
       - "src/adapters/storage/paths.ts"
       - "src/application/saved-sign-ins.ts"
+      - "src/domain/ports/service-volume.port.ts"
+      - "src/domain/registry/provider.registry.ts"
+      - "src/domain/services/service-volume*.ts"
       - "src/domain/spec/**"
       - "src/application/__tests__/fixtures/legacy-railway-app-*/**"
       - "tsconfig*.json"
@@ -39,11 +42,11 @@ jobs:
           cache: npm
       - run: npm ci --ignore-scripts --no-audit --no-fund
       - run: go -C go vet -tags=integration ./...
-      - name: Build the TypeScript readers and writers for compatibility checks
+      - name: Build the TypeScript runtime for compatibility checks
         run: |
           node node_modules/typescript/bin/tsc -p tsconfig.build.json --noCheck --declaration false --declarationMap false --sourceMap false --outDir .build/runtime-source
           cp package.json .build/package.json
-      - name: Run Go tests including synthetic credential round trips
+      - name: Run Go tests including credential round trips and volume plans
         run: go -C go test -race -count=1 -tags=integration ./...
       - name: Exercise the native executable through both interfaces
         run: |
