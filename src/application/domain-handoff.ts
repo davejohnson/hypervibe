@@ -17,7 +17,7 @@ import { parseEnvironmentMaintenanceBinding } from '../domain/services/environme
 import { forwardedDirectRoute } from '../domain/services/domain-handoff-guard.js';
 import type { ProjectSpec } from '../domain/spec/spec.schema.js';
 import type { CommandContext } from './context.js';
-import { edgeDomainDnsHoldings, observeEdgeDomainDns, prepareDnsEnginePlan, verifyHandoffDnsPayload, type DnsPlanDescriptor } from './dns-engine.js';
+import { edgeDomainDnsHoldings, hasAdoptedEdgeDomainDns, observeEdgeDomainDns, prepareDnsEnginePlan, verifyHandoffDnsPayload, type DnsPlanDescriptor } from './dns-engine.js';
 import { persistDnsPlanRun, type SavedDnsPlan } from './dns-hosting.js';
 
 interface Params { project: Project; spec: ProjectSpec; environmentName: string; specRevision: number }
@@ -71,7 +71,29 @@ async function inspect(ctx: CommandContext, params: Params, observation: 'owners
   if (completed && !desired) return stop('edgeDomain was removed from this environment while it still forwards the hostname. Run hv_plan scope="domain-handoff" again to review stopping the forwarding, or put edgeDomain back.');
   const cancelling = !desired && Boolean(incoming);
   const routeIntent = desired ?? (incoming && { hostname: incoming.hostname, service: incoming.targetService, fromEnvironment: incoming.sourceEnvironment });
-  if (!routeIntent) return stop('Set edgeDomain on the destination environment after the source hostname is forwarding there.');
+  if (!routeIntent) {
+    const forwardingSources = Object.entries(params.spec.environments)
+      .filter(([sourceName, sourceSpec]) => sourceName !== target.name
+        && Boolean(sourceSpec.domain)
+        && sourceSpec.domainTarget?.environment === target.name);
+    if (forwardingSources.length === 1) {
+      const [sourceName, sourceSpec] = forwardingSources[0]!;
+      const source = ctx.repos.environments.findByProjectAndName(params.project.id, sourceName);
+      if (source && !hasAdoptedEdgeDomainDns(source, sourceSpec.domain!)) {
+        const maintenance = parseEnvironmentMaintenanceBinding(source);
+        const activelyForwarding = sourceSpec.maintenance?.enabled === true
+          && sourceSpec.maintenance.mode === 'application'
+          && sourceSpec.maintenance.page === 'off'
+          && maintenance?.state === 'active'
+          && !maintenance.pendingEdge
+          && Boolean(maintenance.edge?.origin && maintenance.edge.targetFingerprint && maintenance.edge.hostname === sourceSpec.domain);
+        return stop(activelyForwarding
+          ? `Adopt the exact Cloudflare DNS records on "${sourceName}" with hv_plan env="${sourceName}" scope="domain-adoption" first, then set edgeDomain on "${target.name}".`
+          : `Adopt the exact Cloudflare DNS records on "${sourceName}" with hv_plan env="${sourceName}" scope="domain-adoption" first, finish forwarding "${sourceSpec.domain}" to "${target.name}", then set edgeDomain on "${target.name}".`);
+      }
+    }
+    return stop('Set edgeDomain on the destination environment after the source hostname is forwarding there.');
+  }
   const { hostname, service, fromEnvironment } = routeIntent;
   if (completed) {
     const review = handoffReviewSchema.parse(completed);

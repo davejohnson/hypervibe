@@ -284,13 +284,31 @@ export function dnsEngineState(environment: Environment, provider: string, owner
   return { provider: `dns-${provider}`, projectId: environment.projectId, environmentId: extraOwner(owner) ? `${environment.id}-${owner}` : environment.id, partition: 'environment' };
 }
 
+/** True when the source environment holds completed Cloudflare hosting-domain DNS ownership for this hostname. */
+export function hasAdoptedEdgeDomainDns(environment: Environment, hostname: string): boolean {
+  const saved = binding(environment, 'hosting-domain');
+  return Boolean(saved
+    && !saved.attempt
+    && saved.zone.provider === 'cloudflare'
+    && saved.zone.scope.accountId
+    && saved.zoneNativeId
+    && (saved.domain === hostname || saved.ownerDomains?.['hosting-domain'] === hostname)
+    && saved.ownedOwners?.includes('hosting-domain'));
+}
+
 /** A handoff changes one already-owned, proxied CNAME in place. Verification TXT can retire only after the hosting claim is gone. */
 export async function observeEdgeDomainDns(ctx: CommandContext, project: Project, environment: Environment, hostname: string,
   transferred: boolean, deps: DnsEngineDependencies = defaults, observation: 'ownership' | 'serving' | 'direct' = 'ownership') {
   const slot = transferred ? 'edge-domain' : 'hosting-domain';
   const saved = binding(environment, slot);
   if (!saved || saved.zone.provider !== 'cloudflare' || !saved.zone.scope.accountId || !saved.zoneNativeId
-    || saved.domain !== hostname && saved.ownerDomains?.['hosting-domain'] !== hostname) throw new DomainHandoffBlocked('Adopt the exact Cloudflare DNS records for the source domain first.');
+    || saved.domain !== hostname && saved.ownerDomains?.['hosting-domain'] !== hostname) {
+    throw new DomainHandoffBlocked(
+      transferred
+        ? 'Adopt the exact Cloudflare DNS records for the source domain first.'
+        : `Adopt the exact Cloudflare DNS records for the source domain first with hv_plan env="${environment.name}" scope="domain-adoption".`
+    );
+  }
   const inventory = owned(ctx, saved);
   const previous = saved.attempt ? ctx.secretStore.decryptObject<DnsPayload>(saved.attempt.payloadEncrypted) : undefined;
   const canonical = previous?.managed ?? inventory;

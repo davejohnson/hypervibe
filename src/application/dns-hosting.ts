@@ -333,7 +333,10 @@ export async function planHostedDomainAdoption(ctx: CommandContext, params: {
   const environment = ctx.repos.environments.findByProjectAndName(project.id, environmentName);
   if (!spec?.domain || !spec.dns || !environment) return { blocked: [
     'Declare the currently served hostname, DNS provider and exact zone on the existing source environment before adopting its route.'] };
-  const handoff = domainHandoffBlocker(params.spec, environmentName, environment);
+  const handoff = domainHandoffBlocker(params.spec, environmentName, environment, {
+    allowSourceAdoptionBeforeTransfer: true,
+    projectEnvironments: ctx.repos.environments.findByProjectId(project.id),
+  });
   if (handoff) return { blocked: [handoff] };
   const hosting = providerRegistry.getMetadata(spec.hosting.provider)?.lifecycle?.hosting;
   if (hosting?.customDomains !== 'managed') return { blocked: ['This hosting provider does not support adopting an existing service domain.'] };
