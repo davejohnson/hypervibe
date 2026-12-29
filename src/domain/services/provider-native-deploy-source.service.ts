@@ -42,6 +42,16 @@ export function desiredNativeAutoDeploy(spec: EnvironmentSpec, pause = false): b
   return pause ? false : spec.deploy.autoDeploy;
 }
 
+/** Older native specs can reconnect and deploy during a settings apply unless manual releases are explicit. */
+export function pausedSourceBlocker(spec: EnvironmentSpec, observed: ObservedState | null): string | undefined {
+  if (spec.hosting.provider !== 'railway' || spec.deploy?.strategy !== 'branch' || spec.deploy.trigger !== 'native'
+    || spec.deploy.autoDeploy !== undefined) return;
+  if (observed?.services.some(service => Object.hasOwn(spec.services, service.name)
+    && service.autoDeployEnabled === false && !service.source?.branch)) {
+    return 'Railway reports a paused service without a trigger branch. Set deploy.autoDeploy=false with hv_spec before applying settings to keep releases paused.';
+  }
+}
+
 export function isNativeAutoDeployAction(action: PlanAction): boolean {
   return action.resource.kind === 'service' && action.metadata?.operation === PROVIDER_NATIVE_AUTO_DEPLOY_OPERATION;
 }
@@ -61,7 +71,7 @@ function boundServiceMatches(bindings: ParsedHostingBindings | undefined, name: 
     && Object.values(bindings.services).filter(service => service.serviceId === id).length === 1;
 }
 
-function nativeAutoDeployTargetIssue(options: SourcePlanOptions, name: string, matches: ObservedService[]): string | undefined {
+function nativeAutoDeployTargetIssue(options: SourcePlanOptions, name: string, matches: ObservedService[], enabling: boolean): string | undefined {
   const { observed, bindings, expectedSource, environmentSpec, supportsEnvironmentAutoDeploy } = options;
   const provider = environmentSpec.hosting.provider;
   if (!supportsEnvironmentAutoDeploy) return `${provider} cannot control automatic deployment for one service environment.`;
@@ -79,18 +89,20 @@ function nativeAutoDeployTargetIssue(options: SourcePlanOptions, name: string, m
     || observed.services.filter(service => service.externalId === live.externalId).length !== 1) {
     return 'A unique live service matching the recorded provider service ID could not be verified.';
   }
-  if (live.sourceState !== 'connected' || normalizeGitSourceRepo(live.source?.repo) !== normalizeGitSourceRepo(expectedSource.repo)
-    || live.source?.branch !== expectedSource.branch) {
+  // A verified pause with no trigger branch can answer status and a no-op pause, never authorize a write.
+  const pausedWithoutBranch = !enabling && provider === 'railway' && live.autoDeployEnabled === false && live.source?.branch === undefined;
+  if (live.sourceState !== 'connected' || !live.source?.repo || normalizeGitSourceRepo(live.source.repo) !== normalizeGitSourceRepo(expectedSource.repo)
+    || (!pausedWithoutBranch && live.source.branch !== expectedSource.branch)) {
     return `The provider must confirm the existing source ${expectedSource.repo}@${expectedSource.branch} in this environment.`;
   }
   if (typeof live.autoDeployEnabled !== 'boolean') return 'The provider did not confirm whether pushes deploy this service.';
 }
 
-function inspectNativeAutoDeploy(options: SourcePlanOptions) {
+function inspectNativeAutoDeploy(options: SourcePlanOptions, enabling = false) {
   const groups = options.observed ? observedServiceGroups(options.observed) : new Map<string, ObservedService[]>();
   return Object.keys(options.environmentSpec.services).map(name => {
     const matches = groups.get(name) ?? [];
-    return { name, live: matches[0], issue: nativeAutoDeployTargetIssue(options, name, matches) };
+    return { name, live: matches[0], issue: nativeAutoDeployTargetIssue(options, name, matches, enabling) };
   });
 }
 
@@ -101,7 +113,7 @@ export function observedNativeAutoDeployByService(options: SourcePlanOptions): R
 
 function planNativeAutoDeploy(options: SourcePlanOptions, enabled: boolean): { actions: PlanAction[]; warnings: string[] } {
   const actions: PlanAction[] = [];
-  for (const { name, live, issue } of inspectNativeAutoDeploy(options)) {
+  for (const { name, live, issue } of inspectNativeAutoDeploy(options, enabled)) {
     const id = `service:${name}:auto-deploy`;
     const resource = { kind: 'service' as const, name, provider: options.environmentSpec.hosting.provider };
     if (issue) {

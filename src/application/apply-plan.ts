@@ -156,6 +156,7 @@ import {
   applyProviderNativeDeploySourceAction,
   currentNativeAutoDeployTarget,
   desiredNativeAutoDeploy,
+  pausedSourceBlocker,
   isNativeAutoDeployAction,
 } from '../domain/services/provider-native-deploy-source.service.js';
 import { parseGitHubRepoFromRemote } from '../lib/git-remote.js';
@@ -1300,6 +1301,8 @@ export async function executePlanApply(ctx: CommandContext, params: {
     }
     freshFingerprint = observed ? fingerprintObservedState(observed) : null;
   }
+  const pauseBlock = planScope === 'full' && pausedSourceBlocker(envSpec, observed);
+  if (pauseBlock) return { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: envSpec.hosting.provider, reason: pauseBlock }] };
   if (planScope === 'full' && desiredNativeAutoDeploy(envSpec) !== undefined) {
     const triggers = planService.nativeDeploySourcePlan(projectForApply, envName, environment, envSpec, observed);
     if (triggers.actions.length) return { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: envSpec.hosting.provider,

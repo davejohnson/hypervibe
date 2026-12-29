@@ -257,7 +257,13 @@ An existing Railway service may keep its native repository connection for
 manual releases. Observe the automatic deployment switch on the exact service
 instance. A repository link alone cannot establish whether a push will release
 code. Pause the switch from the published configuration before merging a change
-to the production release policy. A manual native release requires the current
+to the production release policy. Railway can omit its trigger branch after a
+pause. An explicit disabled result for the same service instance and repository
+can verify that pause. An absent trigger alone proves nothing. Enabling pushes
+or releasing code still requires a live branch match. When an older native
+configuration omits the switch and the paused branch is absent, record
+`deploy.autoDeploy=false` before a full plan or apply can reconnect the source.
+A manual native release requires the current
 published branch commit and a deployment receipt for that commit and instance.
 
 For a normal production deployment, the run revision and the selected application

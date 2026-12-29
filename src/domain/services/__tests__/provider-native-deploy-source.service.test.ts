@@ -80,6 +80,9 @@ describe('provider-native deploy-source planning', () => {
 
   it.each([
     ['missing observation', null],
+    ['enabled without a branch', observed({ services: [{ ...live, source: { repo: source.repo } }] })],
+    ['disabled with a conflicting branch', observed({ services: [{ ...live, source: { ...source, branch: 'staging' }, autoDeployEnabled: false }] })],
+    ['disabled on another repository', observed({ services: [{ ...live, source: { repo: 'other/repo' }, autoDeployEnabled: false }] })],
     ['ambiguous name', observed({ services: [live, { ...live, externalId: 'svc-duplicate' }] })],
     ['ambiguous id', observed({ services: [live, { ...live, name: 'worker' }] })],
     ['unknown service identities', observed({ services: [live], completeness: { services: 'unknown' } })],

@@ -70,9 +70,11 @@ export async function readRailwayAutoDeploy(
         ...scope.data, triggers: deploymentTriggers, instanceSourceObserved: true,
         instanceRepo: instance.source?.repo, configuredSource: configured,
       });
-      if (!source?.branch || !/^[a-z0-9-]+\/[a-z0-9._-]+$/.test(normalizeRailwayGitRepo(source.repo) ?? '')) return undefined;
+      if (!source || !/^[a-z0-9-]+\/[a-z0-9._-]+$/.test(normalizeRailwayGitRepo(source.repo) ?? '')) return undefined;
+      // Pausing can remove the only trigger that names the branch. The instance switch is still observable.
+      if (!source.branch && data.serviceInstanceAutoDeployStatus.enabled) return undefined;
       return {
-        instanceId: instance.id, source: { repo: source.repo, branch: source.branch },
+        instanceId: instance.id, source,
         ...data.serviceInstanceAutoDeployStatus,
       };
     } catch (error) {
@@ -92,7 +94,7 @@ export async function readRailwayAutoDeploy(
 
 type AutoDeploy = NonNullable<Awaited<ReturnType<typeof readRailwayAutoDeploy>>>;
 function matchesSource(current: AutoDeploy | undefined, expected: NativeRepositoryTarget): current is AutoDeploy {
-  return current !== undefined && current.source.branch === expected.branch && typeof expected.repo === 'string'
+  return !!current?.source.branch && current.source.branch === expected.branch && typeof expected.repo === 'string'
     && normalizeRailwayGitRepo(current.source.repo) === normalizeRailwayGitRepo(expected.repo);
 }
 
@@ -106,7 +108,7 @@ export async function setRailwayAutoDeploy(client: GraphQLClient | null, request
   if (!client || !matchesSource(current, request) || typeof request.enabled !== 'boolean') {
     return { success: false, message: 'Railway could not verify the selected environment, linked branch and push-deploy setting.' };
   }
-  const verified = { success: true, message: `Railway verified that push deployments are ${request.enabled ? 'enabled' : 'disabled'} for the selected branch.` };
+  const verified = { success: true, message: `Railway verified that push deployments are ${request.enabled ? 'enabled' : 'disabled'} for this service in the selected environment.` };
   if (current.enabled === request.enabled) return verified;
   if (request.enabled && !current.canEnable) return { success: false, message: 'Railway reports that push deployments cannot be enabled for this source.' };
   const { projectId, environmentId, serviceId, enabled } = request;
@@ -122,7 +124,9 @@ export async function setRailwayAutoDeploy(client: GraphQLClient | null, request
     // A lost acknowledgement can follow a committed write. Re-read exactly once; never repeat the mutation here.
   }
   const after = await readRailwayAutoDeploy(client, request);
-  return matchesSource(after, request) && after.instanceId === current.instanceId && after.enabled === enabled
+  const pausedWithoutBranch = !enabled && after?.source.branch === undefined
+    && normalizeRailwayGitRepo(after?.source.repo) === normalizeRailwayGitRepo(current.source.repo);
+  return after?.instanceId === current.instanceId && after.enabled === enabled && (pausedWithoutBranch || matchesSource(after, request))
     ? verified
     : { success: false, message: 'Railway could not verify the requested push-deploy setting on the same linked service instance after the update.' };
 }
