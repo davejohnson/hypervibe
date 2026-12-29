@@ -22,6 +22,9 @@ boundaries. These documents describe requirements separately from availability.
 
 ## Implementation notes and evidence
 
+The [Go rewrite plan](development/go-rewrite.md) describes how to catch
+regressions as commands move between runtimes and how to test either executable.
+
 The [GCP](opentofu-engine.md), [AWS](opentofu-engine-aws.md) and
 [Azure](opentofu-engine-azure.md) pages describe backend choices, limitations and
 dated live observations. Read only the selected cloud's relevant section. A live

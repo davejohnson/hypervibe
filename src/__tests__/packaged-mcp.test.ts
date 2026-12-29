@@ -114,6 +114,7 @@ describe('fresh npm package over stdio', () => {
       expect(report.version).toBe(metadata.version);
       expect(report.profiles).toHaveLength(4);
       expect(report.tools).toBeGreaterThan(0);
+      run(process.execPath, [path.join(root, 'test/runtime/inspect.mjs'), path.join(installed, 'dist/index.js')]);
     } finally {
       rmSync(directory, { recursive: true, force: true });
     }
