@@ -30,8 +30,8 @@ func NewReader() *Reader {
 	return &Reader{
 		identifier: regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]*(/[a-zA-Z0-9._-]+){0,2}(/\*|#gcp:[a-z][a-z0-9-]{4,28}[a-z0-9])?$`),
 		token: regexp.MustCompile(`(?i)(github_pat_|gh[oprsu]_|glpat-[a-z0-9_-]{20}|` +
-			`sk-((ant-|proj-|svcacct-|admin-)[a-z0-9_-]{16}|[a-z0-9]{20})|[sr]k_(live|test)_|whsec_|` +
-			`SG\.[a-z0-9_-]{16,}\.|sbp_|sb_secret_|xox[abprs]-[a-z0-9-]{16}|AKIA[a-z0-9]{16}|eyJ[a-z0-9_-]+\.)`),
+			`sk-[a-z0-9_-]{20}|[sr]k_(live|test)_|whsec_|` +
+			`SG\.[a-z0-9_-]{16,}\.|sbp_|sb_secret_|xox[abprs]-[a-z0-9-]{16}|AKIA[a-z0-9]{16}|AIza[a-z0-9_-]{20}|eyJ[a-z0-9_-]+\.)`),
 	}
 }
 

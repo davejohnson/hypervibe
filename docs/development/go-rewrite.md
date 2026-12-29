@@ -89,6 +89,37 @@ plugins, unsafe scopes or conflicting statuses. The candidate limits a
 database and log together to 128 MiB and each provider to 1,000 rows. Exceeding
 either limit stops discovery without presenting a partial list.
 
+### Reading a checkout
+
+Run the Go candidate from the app's Git checkout or a directory under it.
+Supply the exact project name. Starting in the Hypervibe source tree, use
+the built executable to inspect a checkout named `demo` like this
+
+```sh
+candidate="$PWD/.build/hypervibe"
+cd /path/to/demo
+printf '%s\n' '{"project":"demo"}' | "$candidate" spec --input - --json
+```
+
+The candidate's MCP tool `hv_spec` accepts the same input. Both read
+`.hypervibe/spec.json` and the optional `.hypervibe/bindings.json` from the
+nearest checkout. The candidate respects `HYPERVIBE_DISABLE_REPO_SPEC` and
+never falls back to local project records or initializes a project.
+
+`data.repositorySummary` shows the declared hosting provider, service names
+and workload kinds. It distinguishes a missing bindings file, a saved entry
+for an environment and a recorded service ID. A renamed environment displays
+its public name while bindings still match the stable key. Saved IDs and
+private settings stay out of the response. A saved entry cannot establish
+ownership or current deployment status.
+
+The reader accepts version 1 files up to 1 MiB each. It checks the bindings
+minimum reader version against 0.1.55 and stops on project mismatches,
+ambiguous names or conflicting providers. It validates the fields used in the
+summary and leaves unrelated settings and plugin configuration uninterpreted.
+Use the installed TypeScript runtime for a complete editable spec, full
+validation, plugin checks, adoption and changes.
+
 ## Check both interfaces
 
 Run the [packaged test](../../src/__tests__/packaged-mcp.test.ts) with the
@@ -117,11 +148,16 @@ The [SQLite check](../../test/runtime/sqlite.mjs) creates temporary databases
 with the TypeScript adapter and historical schema fixtures. It checks both Go
 interfaces across commits, rollbacks, checkpoints, damage and schema changes.
 It compares file contents, permissions and modification times before and after
-each inspection. With repository dependencies and the candidate built, run
+each inspection. The [checkout check](../../test/runtime/project.mjs) compares
+both interfaces with the TypeScript readers on a current multi-cloud project
+and an [unchanged Railway fixture](../../src/application/__tests__/fixtures/legacy-railway-app-v0.1.50/spec.json).
+With repository dependencies and the candidate built, run
 
 ```sh
-node node_modules/typescript/bin/tsc -p tsconfig.build.json --noCheck --declaration false --declarationMap false --sourceMap false --outDir .build/sqlite-source
+node node_modules/typescript/bin/tsc -p tsconfig.build.json --noCheck --declaration false --declarationMap false --sourceMap false --outDir .build/runtime-source
+cp package.json .build/package.json
 node test/runtime/sqlite.mjs .build/hypervibe
+node test/runtime/project.mjs .build/hypervibe
 ```
 
 ## Order of work
@@ -131,8 +167,8 @@ node test/runtime/sqlite.mjs .build/hypervibe
    [Go check](../../.github/workflows/go-contract.yml) runs the shared
    contract, `go vet` and race-enabled tests on changes to the candidate
    and its test inputs. Keep the candidate out of installers.
-2. **Existing projects.** Saved connection discovery now exercises current
-   and historical SQLite layouts. Next read specs and bindings, then receipts
+2. **Existing projects.** Connection discovery and checkout summaries now
+   exercise SQLite history, specs and repository bindings. Next read receipts
    and synthetic encrypted credentials. Prove that
    corrupt, unknown and ambiguous state stops safely. Test upgrades and returning
    to the old executable before enabling writes. Preserve access for a second
