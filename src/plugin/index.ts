@@ -4,11 +4,14 @@ export {
   definePlugin,
   type HypervibePlugin,
   type HypervibePluginApiVersion,
+  type HypervibePluginCommand,
   type HypervibePluginExport,
+  type HypervibePluginIosIntegration,
   type HypervibePluginLogSource,
   type HypervibePluginProvider,
   type HypervibePluginSdk,
   type HypervibePluginServiceExtension,
+  type PluginCommandContext,
   type PluginConnectContext,
   type PluginConnectResult,
   type PluginConnectionGuidance,
@@ -21,6 +24,7 @@ export {
   type PluginGcpCloudRunServicePatch,
   type PluginGcpCloudRunStartupProbePatch,
   type PluginHostingProvider,
+  type PluginIosBindingContext,
   type PluginLogSourceOutcome,
   type PluginProjectSummary,
   type PluginReadContext,
@@ -29,10 +33,16 @@ export {
   type PluginServiceCostLine,
   type PluginServiceExtensionValidationContext,
   type PluginServiceExtensionValidationIssue,
+  type PluginVerifiedConnectionResolution,
 } from './types.js';
 
 export {
+  BUILTIN_RESERVED_COMMANDS,
   BUILTIN_RESERVED_CONNECTION_PROVIDERS,
+  RESERVED_APPSTORE_COMMANDS,
+  RESERVED_CLI_ROOTS,
+  getPluginCommand,
+  getPluginCommands,
   getPluginConnectHandler,
   getPluginLogSource,
   getPluginLogSources,
@@ -63,6 +73,12 @@ export {
   type PluginConfigFile,
 } from './loader.js';
 
-export { createPluginConnectContext, createPluginReadContext } from './runtime-context.js';
+export {
+  createPluginCommandContext,
+  createPluginConnectContext,
+  createPluginIosBindingContext,
+  createPluginReadContext,
+  createStandalonePluginReadContext,
+} from './runtime-context.js';
 export { escapeHtml } from '../application/local-paste-page.js';
 export { contextRows, type ConnectContext } from '../presentation/local-page-shell.js';

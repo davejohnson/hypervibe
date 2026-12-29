@@ -1,4 +1,8 @@
 import { z } from 'zod';
+import {
+  registerPluginIosIntegration,
+  unregisterPluginIosIntegration,
+} from '../domain/registry/ios-integration.registry.js';
 import { providerRegistry } from '../domain/registry/provider.registry.js';
 import { secretManagerRegistry } from '../domain/registry/secretmanager.registry.js';
 import {
@@ -12,10 +16,12 @@ import {
   unregisterPluginCredentialRoles,
 } from '../domain/services/connection-roles.js';
 import { isProviderOnlyDeployEnvKey } from '../domain/services/deploy-env-file.js';
+import { createPluginIosBindingContext, createStandalonePluginReadContext } from './runtime-context.js';
 import {
   SUPPORTED_PLUGIN_API_VERSIONS,
   type HypervibePlugin,
   type HypervibePluginApiVersion,
+  type HypervibePluginCommand,
   type HypervibePluginLogSource,
   type HypervibePluginProvider,
   type HypervibePluginServiceExtension,
@@ -69,10 +75,58 @@ export interface PluginLoadFailure {
   error: string;
 }
 
+export const BUILTIN_RESERVED_COMMANDS = new Set([
+  'hv_spec',
+  'hv_plan',
+  'hv_apply',
+  'hv_status',
+  'hv_import',
+  'hv_destroy',
+  'hv_connections',
+  'hv_deploy',
+  'hv_rollback',
+  'hv_launch',
+  'hv_migrate',
+  'hv_logs',
+  'hv_health',
+  'hv_inspect',
+  'hv_db_query',
+  'hv_backup_file',
+  'hv_secrets',
+  'hv_ci_status',
+  'hv_ci_trigger',
+  'hv_runs',
+  'hv_review_wait',
+  'hv_cloud_pair',
+  'hv_cloud_requests',
+  'hv_cloud_secrets',
+  'hv_cloud_connections',
+]);
+
+/** Privileged App Store Connect commands reserved exclusively for the registered iosIntegration plugin. */
+export const RESERVED_APPSTORE_COMMANDS = new Set([
+  'hv_appstore_status',
+  'hv_appstore_submit',
+]);
+
+/** Top-level CLI subcommands owned by the Hypervibe binary itself (never claimable by plugins). */
+export const RESERVED_CLI_ROOTS = new Set([
+  'install',
+  'mcp',
+  'plugin',
+  'diagram',
+  'reviews',
+  'help',
+  'version',
+]);
+
+const CONFIRMATION_FIELD_NAMES = new Set(['confirm', 'allowMutations', 'confirmNativeDeploy']);
+
 const registeredPlugins = new Map<string, RegisteredPluginRecord>();
 const pluginLogSources = new Map<string, { source: HypervibePluginLogSource; pluginName: string; allowedProviders: ReadonlySet<string> }>();
 const pluginConnectHandlers = new Map<string, { provider: HypervibePluginProvider; pluginName: string; allowedProviders: ReadonlySet<string> }>();
 const pluginServiceExtensions = new Map<string, { extension: HypervibePluginServiceExtension; pluginName: string }>();
+const pluginCommands = new Map<string, { command: HypervibePluginCommand; pluginName: string; allowedProviders: ReadonlySet<string>; allowAppStoreSubmit: boolean }>();
 const loadFailures: PluginLoadFailure[] = [];
 
 const VALID_EXTENSION_HOSTING_PROVIDERS = new Set<PluginHostingProvider>(['cloudrun', 'aws', 'azure', 'railway']);
@@ -96,16 +150,58 @@ export function toSharedOptionalLogOption(schema: z.ZodTypeAny): z.ZodTypeAny {
   return description ? optional.describe(description) : optional;
 }
 
-function assertMcpRepresentableSchema(pluginName: string, optName: string, schema: unknown): asserts schema is z.ZodTypeAny {
+function assertMcpRepresentableFieldSchema(
+  pluginName: string,
+  subject: string,
+  optName: string,
+  schema: unknown
+): asserts schema is z.ZodTypeAny {
   if (!(schema instanceof z.ZodType)) {
-    throw new Error(`Plugin "${pluginName}" log option "${optName}" must be a Zod schema created with the provided SDK.`);
+    throw new Error(`Plugin "${pluginName}" ${subject} "${optName}" must be a Zod schema created with the provided SDK.`);
   }
   try {
     z.toJSONSchema(z.object({ [optName]: schema }));
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    throw new Error(`Plugin "${pluginName}" ${subject} "${optName}" cannot be represented in MCP JSON Schema: ${detail}`);
+  }
+}
+
+function assertMcpRepresentableSchema(pluginName: string, optName: string, schema: unknown): asserts schema is z.ZodTypeAny {
+  assertMcpRepresentableFieldSchema(pluginName, 'log option', optName, schema);
+  try {
     z.toJSONSchema(z.object({ [optName]: toSharedOptionalLogOption(schema) }));
   } catch (error) {
     const detail = error instanceof Error ? error.message : String(error);
     throw new Error(`Plugin "${pluginName}" log option "${optName}" cannot be represented in MCP JSON Schema: ${detail}`);
+  }
+}
+
+/**
+ * Confirmation flags MUST be plain optional booleans (never z.coerce.boolean(),
+ * never defaulted to true, and never transformed/piped) so "--confirm false"
+ * or omitted confirmation can never silently approve a mutating command.
+ */
+function assertSafeConfirmationField(pluginName: string, commandName: string, fieldName: string, schema: z.ZodTypeAny): void {
+  if (!(schema instanceof z.ZodOptional)) {
+    throw new Error(
+      `Plugin "${pluginName}" command "${commandName}" confirmation field "${fieldName}" must be a plain z.boolean().optional() without defaults or transforms.`
+    );
+  }
+  const inner = schema.unwrap();
+  const coerceFlag = (inner as { def?: { coerce?: boolean } }).def?.coerce === true;
+  if (!(inner instanceof z.ZodBoolean) || coerceFlag) {
+    throw new Error(
+      `Plugin "${pluginName}" command "${commandName}" confirmation field "${fieldName}" must be a plain non-coerced z.boolean().optional().`
+    );
+  }
+  const omitted = schema.safeParse(undefined);
+  const stringFalse = schema.safeParse('false');
+  const literalTrue = schema.safeParse(true);
+  if (!omitted.success || omitted.data !== undefined || stringFalse.success || !literalTrue.success || literalTrue.data !== true) {
+    throw new Error(
+      `Plugin "${pluginName}" command "${commandName}" confirmation field "${fieldName}" failed strict boolean confirmation validation.`
+    );
   }
 }
 
@@ -135,6 +231,12 @@ function validatePluginShape(plugin: unknown): asserts plugin is HypervibePlugin
   if (Array.isArray(candidate.serviceExtensions) && candidate.serviceExtensions.length > 0 && apiVersion < 2) {
     throw new Error(`Plugin "${candidate.name}" declares serviceExtensions which requires apiVersion 2.`);
   }
+  if (Array.isArray(candidate.commands) && candidate.commands.length > 0 && apiVersion < 3) {
+    throw new Error(`Plugin "${candidate.name}" declares commands which requires apiVersion 3.`);
+  }
+  if (candidate.iosIntegration !== undefined && apiVersion < 3) {
+    throw new Error(`Plugin "${candidate.name}" declares iosIntegration which requires apiVersion 3.`);
+  }
 }
 
 export function registerPlugin(plugin: HypervibePlugin): void {
@@ -147,6 +249,8 @@ export function registerPlugin(plugin: HypervibePlugin): void {
   const providers = plugin.providers ?? [];
   const logSources = plugin.logSources ?? [];
   const serviceExtensions = plugin.serviceExtensions ?? [];
+  const commands = plugin.commands ?? [];
+  const iosIntegration = plugin.iosIntegration;
   const providerNames = new Set<string>();
   for (const provider of providers) {
     if (!/^[a-z][a-z0-9-]{0,31}$/.test(provider.name)) {
@@ -219,6 +323,68 @@ export function registerPlugin(plugin: HypervibePlugin): void {
     serviceExtensionNames.add(ext.name);
   }
 
+  if (iosIntegration !== undefined) {
+    if (iosIntegration.provider !== 'appstoreconnect') {
+      throw new Error(`Plugin "${name}" iosIntegration must target provider "appstoreconnect".`);
+    }
+    if (!providerNames.has('appstoreconnect')) {
+      throw new Error(`Plugin "${name}" declares iosIntegration without declaring the "appstoreconnect" provider.`);
+    }
+    if (
+      typeof iosIntegration.plan !== 'function'
+      || typeof iosIntegration.applyAction !== 'function'
+      || typeof iosIntegration.ciSecrets !== 'function'
+      || typeof iosIntegration.submissionClient !== 'function'
+    ) {
+      throw new Error(`Plugin "${name}" iosIntegration must implement plan, applyAction, ciSecrets, and submissionClient.`);
+    }
+  }
+
+  const commandNames = new Set<string>();
+  const existingCliPaths = new Set(
+    [...pluginCommands.keys()].map((id) => id.replace(/^hv_/, '').split('_').join(' '))
+  );
+  for (const command of commands) {
+    if (typeof command.name !== 'string' || !/^hv_[a-z][a-z0-9_]{1,47}$/.test(command.name)) {
+      throw new Error(`Plugin "${name}" declared invalid command name "${String(command.name)}".`);
+    }
+    const segments = command.name.replace(/^hv_/, '').split('_');
+    if (segments.some((segment) => !segment) || RESERVED_CLI_ROOTS.has(segments[0]!)) {
+      throw new Error(`Plugin "${name}" command "${command.name}" conflicts with a reserved CLI path.`);
+    }
+    if (
+      BUILTIN_RESERVED_COMMANDS.has(command.name)
+      || commandNames.has(command.name)
+      || pluginCommands.has(command.name)
+      || existingCliPaths.has(segments.join(' '))
+    ) {
+      throw new Error(`Plugin "${name}" command "${command.name}" conflicts with an existing or reserved command.`);
+    }
+    if (RESERVED_APPSTORE_COMMANDS.has(command.name) && !iosIntegration) {
+      throw new Error(`Plugin "${name}" cannot register reserved App Store Connect command "${command.name}" without iosIntegration.`);
+    }
+    if (typeof command.description !== 'string' || !command.description.trim()) {
+      throw new Error(`Plugin "${name}" command "${command.name}" must declare a non-empty description.`);
+    }
+    if (command.access !== 'read' && command.access !== 'write') {
+      throw new Error(`Plugin "${name}" command "${command.name}" must declare access as "read" or "write".`);
+    }
+    if (typeof command.execute !== 'function') {
+      throw new Error(`Plugin "${name}" command "${command.name}" must provide an execute handler.`);
+    }
+    if (!command.inputShape || typeof command.inputShape !== 'object' || Array.isArray(command.inputShape)) {
+      throw new Error(`Plugin "${name}" command "${command.name}" must provide an inputShape object.`);
+    }
+    for (const [fieldName, fieldSchema] of Object.entries(command.inputShape)) {
+      assertMcpRepresentableFieldSchema(name, `command "${command.name}" field`, fieldName, fieldSchema);
+      if (CONFIRMATION_FIELD_NAMES.has(fieldName)) {
+        assertSafeConfirmationField(name, command.name, fieldName, fieldSchema);
+      }
+    }
+    commandNames.add(command.name);
+    existingCliPaths.add(segments.join(' '));
+  }
+
   const allowedProviders: ReadonlySet<string> = providerNames;
   const registeredProviderNames: string[] = [];
   try {
@@ -249,7 +415,17 @@ export function registerPlugin(plugin: HypervibePlugin): void {
       }
       registeredProviderNames.push(provider.name);
     }
+    if (iosIntegration) {
+      registerPluginIosIntegration({
+        owner: name,
+        plan: (params) => iosIntegration.plan(createPluginIosBindingContext(allowedProviders), params),
+        applyAction: (params) => iosIntegration.applyAction(createPluginIosBindingContext(allowedProviders), params),
+        ciSecrets: (params) => iosIntegration.ciSecrets(createStandalonePluginReadContext(allowedProviders), params),
+        submissionClient: (scopeHint) => iosIntegration.submissionClient(createStandalonePluginReadContext(allowedProviders), scopeHint),
+      });
+    }
   } catch (error) {
+    unregisterPluginIosIntegration(name);
     for (const providerName of registeredProviderNames) {
       providerRegistry.unregister(providerName);
       unregisterPluginConnectionGuidance(providerName);
@@ -272,6 +448,14 @@ export function registerPlugin(plugin: HypervibePlugin): void {
   for (const ext of serviceExtensions) {
     pluginServiceExtensions.set(ext.name, { extension: ext, pluginName: name });
   }
+  for (const command of commands) {
+    pluginCommands.set(command.name, {
+      command,
+      pluginName: name,
+      allowedProviders,
+      allowAppStoreSubmit: Boolean(iosIntegration && command.name === 'hv_appstore_submit'),
+    });
+  }
 
   registeredPlugins.set(name, { plugin, allowedProviders });
 }
@@ -279,6 +463,7 @@ export function registerPlugin(plugin: HypervibePlugin): void {
 export function unregisterPlugin(name: string): boolean {
   const existing = registeredPlugins.get(name);
   if (!existing) return false;
+  unregisterPluginIosIntegration(name);
   for (const provider of existing.plugin.providers ?? []) {
     providerRegistry.unregister(provider.name);
     unregisterPluginConnectionGuidance(provider.name);
@@ -290,6 +475,9 @@ export function unregisterPlugin(name: string): boolean {
   }
   for (const ext of existing.plugin.serviceExtensions ?? []) {
     pluginServiceExtensions.delete(ext.name);
+  }
+  for (const command of existing.plugin.commands ?? []) {
+    pluginCommands.delete(command.name);
   }
   registeredPlugins.delete(name);
   return true;
@@ -336,6 +524,14 @@ export function getPluginServiceExtensions(): Array<{ extension: HypervibePlugin
 
 export function getPluginServiceExtension(name: string) {
   return pluginServiceExtensions.get(name);
+}
+
+export function getPluginCommands() {
+  return [...pluginCommands.values()];
+}
+
+export function getPluginCommand(name: string) {
+  return pluginCommands.get(name);
 }
 
 export function recommendedPluginPackageForExtension(extensionName: string): string {

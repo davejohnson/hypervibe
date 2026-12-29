@@ -431,6 +431,8 @@ export function getPluginInventory(dataDir = getDataDir()) {
         providers: (plugin.providers ?? []).map((p) => p.name),
         logSources: (plugin.logSources ?? []).map((s) => s.name),
         serviceExtensions: (plugin.serviceExtensions ?? []).map((e) => e.name),
+        commands: (plugin.commands ?? []).map((c) => c.name),
+        ...(plugin.iosIntegration ? { iosIntegration: plugin.iosIntegration.provider } : {}),
       } : {}),
       ...(error ? { error } : {}),
     };

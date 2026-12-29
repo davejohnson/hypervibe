@@ -6,7 +6,8 @@ import { commandError, commandSuccess, HvError, type CommandEnvelope } from './r
 import { SpecStore } from '../domain/spec/spec.store.js';
 import { projectSpecSchema, type ProjectSpec } from '../domain/spec/spec.schema.js';
 import { stripRetiredSpecFields } from '../domain/spec/retired-spec-fields.js';
-import { getAppStoreConnectAdapter } from '../domain/services/appstore-ops.service.js';
+import '../domain/services/appstore-builtin-bridge.js';
+import { resolveAppStoreSubmissionClientThroughRegistry } from '../domain/registry/ios-integration.registry.js';
 import { getGitHubAdapter } from '../domain/services/github-ops.service.js';
 import { connectionFailureOptions } from '../domain/services/connection-guidance.js';
 import { resolveManagedWorkflowContract, workflowFiles, workflowFilesContentHash } from '../domain/services/ci-deploy.service.js';
@@ -433,13 +434,16 @@ async function executeAppStoreRelease(ctx: CommandContext, input: AppStoreSubmit
   }
   validateAppStoreServerCompatibility({ mobile, server, sourceSpec: sourceHistory.spec, targetSpec: targetHistory.spec, desiredSpec: desired, sourceEnvironment, targetEnvironment: input.environment, sourceApi, targetApi });
 
-  const apple = getAppStoreConnectAdapter(input.appIdentifier);
-  if ('error' in apple) return commandError('MISSING_CONNECTION', apple.error, connectionFailureOptions(apple, 'appstoreconnect', { project: project.name, scope: input.appIdentifier }));
-  const app = await apple.adapter.findAppByBundleId(input.appIdentifier);
+  const apple = resolveAppStoreSubmissionClientThroughRegistry(input.appIdentifier);
+  if ('error' in apple) {
+    if (apple.pluginMissing) return commandError('VALIDATION', apple.error);
+    return commandError('MISSING_CONNECTION', apple.error, connectionFailureOptions(apple, 'appstoreconnect', { project: project.name, scope: input.appIdentifier }));
+  }
+  const app = await apple.client.findAppByBundleId(input.appIdentifier);
   if (!app || app.id !== mobile.app.appId) invalid('The live Apple app does not match the tested build.');
-  const version = await apple.adapter.getEditableAppStoreVersion(app.id, platform);
+  const version = await apple.client.getEditableAppStoreVersion(app.id, platform);
   if (!version) return commandError('VALIDATION', 'No version ready for submission. Prepare the App Store version and attach the tested build first.');
-  const build = await apple.adapter.getAppStoreVersionBuild(version.id);
+  const build = await apple.client.getAppStoreVersionBuild(version.id);
   if (!build || build.id !== mobile.app.buildId || build.version !== mobile.app.buildNumber || version.versionString !== mobile.app.marketingVersion || version.platform !== platform) {
     invalid('The attached App Store build does not match the exact tested TestFlight build and version.');
   }
@@ -468,13 +472,13 @@ async function executeAppStoreRelease(ctx: CommandContext, input: AppStoreSubmit
   if (input.releaseFingerprint !== releaseFingerprint) invalid('The reviewed release selection changed. Preview and confirm the current exact build again.');
   // Reobserve the attached identity, exact artifacts and successful jobs immediately
   // before any Apple mutation; a preview never authorizes a different attempt.
-  const freshBuild = await apple.adapter.getAppStoreVersionBuild(version.id);
+  const freshBuild = await apple.client.getAppStoreVersionBuild(version.id);
   if (freshBuild?.id !== build.id || freshBuild.version !== build.version) {
     invalid('The attached build or selected release run changed before submission.');
   }
   await Promise.all(selectedEvidence.map(evidence => recheckEvidence(github, owner, repo, evidence)));
   await verifyCurrentServerRun(github, owner, repo, targetContract.workflow.path, serverEvidence.run.id);
-  const { reviewSubmission, reusedExistingSubmission } = await apple.adapter.submitForReview({ appId: app.id, appStoreVersionId: version.id, platform: version.platform });
+  const { reviewSubmission, reusedExistingSubmission } = await apple.client.submitForReview({ appId: app.id, appStoreVersionId: version.id, platform });
   ctx.repos.audit.create({ action: 'appstore.submit', resourceType: 'appstore', resourceId: app.id,
     details: { ...releaseGate, releaseFingerprint, reviewSubmissionId: reviewSubmission.id } });
   return commandSuccess({

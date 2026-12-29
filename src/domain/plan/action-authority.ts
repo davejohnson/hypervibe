@@ -26,7 +26,7 @@ import {
   GITHUB_FEDERATED_VARIABLE_OPERATION,
   isGitHubNativeSettingAction,
 } from '../services/github-infrastructure.service.js';
-import { IOS_OPERATIONS, isIosAction } from '../services/appstore-plan.service.js';
+import { IOS_OPERATIONS, isIosAction } from './ios-action.contract.js';
 import { QUEUE_OPERATIONS, isQueueAction } from '../services/queue-plan.service.js';
 import { STORAGE_OPERATIONS, isStorageAction } from '../services/storage-plan.service.js';
 import {

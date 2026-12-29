@@ -1,5 +1,6 @@
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { getPluginCommand } from '../plugin/registry.js';
 import {
   formatCommandTable,
   formatCommandDataLines,
@@ -71,7 +72,8 @@ const COMMAND_PRESENTATION = {
 export const PRESENTED_COMMAND_IDS = Object.freeze(Object.keys(COMMAND_PRESENTATION));
 
 function commandLabel(commandId: string): string | undefined {
-  return COMMAND_PRESENTATION[commandId as keyof typeof COMMAND_PRESENTATION]?.label;
+  return COMMAND_PRESENTATION[commandId as keyof typeof COMMAND_PRESENTATION]?.label
+    ?? getPluginCommand(commandId)?.command.presentationLabel;
 }
 
 const ACTION_ICONS: Record<string, string> = {
