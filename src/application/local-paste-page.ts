@@ -55,6 +55,12 @@ export interface PastePageSpec {
   storedWhere: string;
 }
 
+type CopyPageSpec = Pick<PastePageSpec, 'tabTitle' | 'titleHtml' | 'leadHtml' | 'rows' | 'done' | 'agent' | 'storedWhere'> & {
+  confirmCopy: true;
+  extraInput?: never;
+  link?: never;
+};
+
 const COPY_ICON = `<svg viewBox="0 0 20 20" aria-hidden="true"><rect x="7" y="7" width="10" height="10" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M13 7V4.5A1.5 1.5 0 0 0 11.5 3h-7A1.5 1.5 0 0 0 3 4.5v7A1.5 1.5 0 0 0 4.5 13H7" fill="none" stroke="currentColor" stroke-width="1.6"/></svg>`;
 const CHECK_ICON = `<svg viewBox="0 0 20 20" aria-hidden="true"><path d="m4 10.5 4 4 8-9" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
 
@@ -151,8 +157,18 @@ export function pageShell(params: TaskPageParams): string {
   return renderTaskPage(params).html;
 }
 
-function renderPastePageView(spec: PastePageSpec, state: { nonce: string; scriptNonce?: string; error?: string; connected?: string }): RenderedLocalPage {
+function renderPastePageView(spec: PastePageSpec | CopyPageSpec, state: { nonce: string; scriptNonce?: string; csrf?: string; error?: string; connected?: string }): RenderedLocalPage {
   const rows = renderContextList(spec.rows);
+  if ('confirmCopy' in spec) {
+    const body = state.connected
+      ? renderDoneCard({ title: spec.done.title, messageHtml: escapeHtml(state.connected), noteHtml: escapeHtml(spec.done.note) })
+      : `<h1>${spec.titleHtml}</h1><p class="lead">${spec.leadHtml}</p>${rows}
+<form method="post" action="/connect/${state.nonce}">
+<input type="hidden" name="csrf" value="${state.csrf}">
+<button type="submit" name="copy" value="yes">Copy key</button></form>
+${state.error ? `<p class="error" role="alert">${escapeHtml(state.error)}</p>` : ''}`;
+    return renderTaskPage({ tabTitle: spec.tabTitle, body, agent: spec.agent, storedWhere: spec.storedWhere });
+  }
   const copy = spec.link?.copy ?? spec.sourceCopy;
   const body = state.connected
     ? renderDoneCard({
@@ -247,7 +263,7 @@ export async function servePastePage(params: {
   key: string;
   provider: string;
   scope: string;
-  spec: PastePageSpec;
+  spec: PastePageSpec | CopyPageSpec;
   /** Checks and saves the pasted value (plus optional extraInput value). Its message is shown on success. */
   accept: (value: string, extraValue?: string) => Promise<{ ok: true; message: string; scope?: string } | { ok: false; error: string }>;
   waitMs?: number;
@@ -261,6 +277,7 @@ export async function servePastePage(params: {
   const created = !entry;
   if (!entry) {
     const nonce = crypto.randomBytes(24).toString('base64url');
+    const csrf = crypto.randomBytes(32).toString('base64url');
     let resolve!: (result: LocalPasteResult) => void;
     const result = new Promise<LocalPasteResult>((done) => { resolve = done; });
     let saving = false;
@@ -272,7 +289,7 @@ export async function servePastePage(params: {
       handle: async (ctx) => {
         const scriptNonce = crypto.randomBytes(16).toString('base64');
         const send = (state: { error?: string; connected?: string }, status = 200) => {
-          const rendered = renderPastePageView(params.spec, { nonce, scriptNonce, ...state });
+          const rendered = renderPastePageView(params.spec, { nonce, scriptNonce, csrf, ...state });
           ctx.sendHtml(rendered.html, rendered.csp, status);
         };
         if (ctx.method === 'GET') {
@@ -281,9 +298,13 @@ export async function servePastePage(params: {
         }
         if (ctx.method !== 'POST' || !ctx.isSameOriginPost()) { ctx.sendStatus(403); return; }
         const form = await ctx.readForm(8192);
-        const value = form?.get('token')?.trim() ?? '';
+        const copy = 'confirmCopy' in params.spec;
+        const value = copy ? (form?.get('copy') === 'yes' && !form.has('token') ? 'yes' : '') : form?.get('token')?.trim() ?? '';
         const extraValue = params.spec.extraInput ? (form?.get(params.spec.extraInput.name)?.trim() ?? '') : undefined;
-        if (form?.get('nonce') !== nonce || !value) { send({ error: params.spec.input.missing }, 400); return; }
+        if (!(copy ? form?.get('csrf') === csrf : form?.get('nonce') === nonce) || !value) {
+          send({ error: 'confirmCopy' in params.spec ? 'Confirm the copy on this page.' : params.spec.input.missing }, 400);
+          return;
+        }
         if (params.spec.extraInput && !extraValue) { send({ error: params.spec.extraInput.missing }, 400); return; }
         if (entry?.settled) { send({ connected: entry.settled.message }); return; }
         if (saving) { send({ error: SAVE_IN_PROGRESS }, 409); return; }

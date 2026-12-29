@@ -17,6 +17,8 @@ import { registerCommandRegistry } from '../../interfaces/mcp/adapter.js';
 import { CommandRegistry } from '../../application/commands.js';
 import { createToolContext } from '../../application/context.js';
 import * as engineSecrets from '../../application/engine-secrets.js';
+import * as pages from '../../application/local-paste-page.js';
+import { acquireMigrationTargetLease } from '../../adapters/db/migration-target-lease.js';
 import { registerHvSecretsTools } from '../hv-secrets.tools.js';
 import { connectToolClient, setupToolDatabase } from './tool-client.js';
 import { expectActionableConnectionSetup, parseToolEnvelope } from './tool-result.js';
@@ -34,6 +36,75 @@ async function makeClient() {
 }
 
 describe('reduced secret command surface', () => {
+  it('copies only the reviewed outside key after local approval without disclosing it', async () => {
+    const project = new ProjectRepository().create({ name: 'handoff' });
+    const key = 'ACME_API_KEY';
+    const env = { hosting: { provider: 'cloudrun' }, services: { web: {} } };
+    new SpecStore().replace(project, projectSpecSchema.parse({ version: 1, project: project.name,
+      environments: { staging: env, production: env },
+      secrets: { [key]: { ownership: 'delegated', principal: 'studio', environments: ['staging', 'production'] } } }));
+    const value = 'synthetic-credential-123';
+    const read = vi.fn(async () => ({ value }));
+    const write = vi.fn(async () => undefined);
+    const page = pages.servePastePage;
+    vi.spyOn(pages, 'servePastePage').mockImplementation(options => page({ ...options, waitMs: 0, openBrowser: () => {} }));
+    let sourceVersion = '7';
+    let targetVersion: string | undefined;
+    vi.spyOn(engineSecrets, 'engineSecretStore').mockImplementation(async (_, owner, _spec, name) => {
+      expect(owner.id).toBe(project.id);
+      const source = name === 'staging';
+      return { name: 'Google Secret Manager', observe: async () => source ? 'present' : 'absent',
+        nativeSecretId: () => 'projects/' + name + '-app/secrets/acme',
+        copyVersion: async () => source ? sourceVersion : targetVersion ?? null,
+        readVersion: read, writeInitial: write, write: async () => { throw new Error('unexpected replacement'); } };
+    });
+    const t = await makeClient();
+    try {
+      const input = { project: project.name, action: 'copy', env: 'production', fromEnv: 'staging', key };
+      for (const change of [{ key: 'OTHER_KEY' }, { fromEnv: 'production' }, { fromEnv: 'unrelated' },
+        { action: 'collect' }, { action: 'reveal' }, { keys: [key] }, { service: 'web' }]) {
+        expect((await t.call('hv_secrets', { ...input, ...change })).ok).toBe(false);
+      }
+      expect(pages.servePastePage).not.toHaveBeenCalled();
+      const result = await t.call('hv_secrets', input);
+      expect(result.data).toMatchObject({ status: 'needs_secrets', keys: [key] });
+      const url = new URL(result.data.url);
+      const html = await (await fetch(url)).text();
+      for (const label of [key, 'staging-app', 'production-app', 'web']) expect(html).toContain(label);
+      expect(html).not.toContain('type="password"');
+      expect(read).not.toHaveBeenCalled();
+      const csrf = html.match(/name="csrf" value="([^"]+)"/)?.[1];
+      if (!csrf) throw new Error('Missing local confirmation token');
+      expect(JSON.stringify(result)).not.toContain(csrf);
+      const post = (origin = url.origin) => fetch(url, { method: 'POST', headers: { origin },
+        body: new URLSearchParams({ csrf, copy: 'yes' }) });
+      expect((await post('https://someone.invalid')).status).toBe(403);
+      expect((await fetch(url, { method: 'POST', headers: { origin: url.origin },
+        body: new URLSearchParams({ nonce: url.pathname.split('/').pop()!, copy: 'yes' }) })).status).toBe(400);
+      expect((await fetch(url, { method: 'POST', headers: { origin: url.origin },
+        body: new URLSearchParams({ csrf, token: 'forged' }) })).status).toBe(400);
+      sourceVersion = '8';
+      expect((await post()).ok).toBe(false);
+      sourceVersion = '7';
+      targetVersion = '1';
+      expect((await post()).ok).toBe(false);
+      expect(read).not.toHaveBeenCalled();
+      targetVersion = undefined;
+      const lease = acquireMigrationTargetLease(project.id, input.env);
+      if (!lease) throw new Error('Could not claim test environment');
+      try {
+        expect((await post()).ok).toBe(false);
+        expect(read).not.toHaveBeenCalled();
+      } finally { lease.close(); }
+      const saved = await post();
+      expect(saved.ok).toBe(true);
+      expect(JSON.stringify(result) + html + await saved.text()).not.toContain(value);
+      await post();
+      expect(read).toHaveBeenCalledWith(key, '7');
+      expect(write).toHaveBeenCalledExactlyOnceWith(key, value, expect.any(Function));
+    } finally { await t.close(); }
+  });
+
   it.each(['cloudrun', 'aws', 'azure'])('hands the private page to the person for app keys on %s', async provider => {
     const project = new ProjectRepository().create({ name: 'customer-keys' });
     new SpecStore().replace(project, projectSpecSchema.parse({ version: 1, project: project.name,

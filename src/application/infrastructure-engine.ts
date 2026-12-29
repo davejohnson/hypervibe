@@ -60,7 +60,7 @@ import {
   allTrafficOnReadyRevision, commandMatches, matchesJobExecution,
   cloudRunGet, verifiedReleaseExecution, latestWakerExecution, readFallbackScheduleState, releaseImage, releaseJobImage, runCloudRunJobOnce, workloadContainers, type JobRunResult, type PendingJobRun, type WorkloadKind,
 } from '../adapters/providers/gcp/gcp-cloud-run.client.js';
-import { createStorageHmacKey, deleteBucketObject, listBucketObjects, readBucket, readPubsubTopic, readRedisAuthString, readRedisInstance, sqlAdmin, readTeardownResource, teardownResourceIds } from '../adapters/providers/gcp/gcp-data.client.js';
+import { createStorageHmacKey, deleteBucketObject, listBucketObjects, readBucket, readGcpProjectNumber, readPubsubTopic, readRedisAuthString, readRedisInstance, sqlAdmin, readTeardownResource, teardownResourceIds } from '../adapters/providers/gcp/gcp-data.client.js';
 export type { WorkloadKind } from '../adapters/providers/gcp/gcp-cloud-run.client.js';
 import { ENGINE_PLAN_SCOPE, checkFederatedSecretConflicts, describeFixedWorkerCountChanges, describeStorageAutoTieringChanges, lastEnvironmentRemovalHint, missingOutsideKeysMessage, openTofuEngine, recordEnginePlan, removeProjectCall, forgetTornDownEnvironment, teardownSpecBlocker } from './engine-shared.js';
 import { federatedRuntimeEnvVarsForService, hasGcpNativeFederatedGemini } from '../domain/services/workload-identity-federation.js';
@@ -611,13 +611,13 @@ export function releaseCommandFor(environmentSpec: EnvironmentSpec): string | un
 
 type Observed<T> = { state: 'present'; value: T } | { state: 'absent' } | { state: 'unknown'; reason: string };
 
-interface ObservedSecret { resourceName?: string; labels: Record<string, string>; containerLabels?: Record<string, string>; hasEnabledVersion: boolean; latestVersion?: string }
+interface ObservedSecret { resourceName?: string; labels: Record<string, string>; containerLabels?: Record<string, string>; empty?: true; hasEnabledVersion: boolean; latestVersion?: string }
 
 export async function observeSecret(token: string, gcpProjectId: string, secretId: string): Promise<Observed<ObservedSecret>> {
   const read = await readSecretContainer(token, gcpProjectId, secretId);
   if (read.state !== 'present') return read;
   const { resourceName, labels: containerLabels, hasEnabledVersion, latestVersionName: latestVersion } = read.value;
-  if (!read.value.hasVersion) return { state: 'present', value: { resourceName, labels: containerLabels, hasEnabledVersion: false } };
+  if (!read.value.hasVersion) return { state: 'present', value: { resourceName, labels: containerLabels, hasEnabledVersion: false, empty: true } };
   // Credential metadata Hypervibe recorded for this exact version replaces the container's labels.
   const environment = containerLabels['hv-environment'] ? new EnvironmentRepository().findById(containerLabels['hv-environment']) : undefined;
   const metadata = (environment?.platformBindings as { engine?: EngineBinding } | undefined)?.engine?.secretMetadata?.[secretId];
@@ -682,6 +682,13 @@ export function recordSecretVersionMetadata(gcpProjectId: string, secretId: stri
 }
 
 /** Google Secret Manager as an environment's secret store. */
+async function matchesSecretPath(token: string, projectId: string, secretId: string, name?: string) {
+  if (name === 'projects/' + projectId + '/secrets/' + secretId) return true;
+  const number = /^projects\/([1-9][0-9]*)\/secrets\//.exec(name ?? '')?.[1];
+  return !!number && name === 'projects/' + number + '/secrets/' + secretId
+    && number === await readGcpProjectNumber(token, projectId);
+}
+
 export async function gcpSecretStore(ctx: CommandContext, project: Project, spec: ProjectSpec, environmentName: string): Promise<EngineSecretStore | SecretStoreBlocked> {
   const context = await resolveEngineContext(ctx, project, spec, environmentName);
   if ('blocked' in context) return context;
@@ -710,9 +717,43 @@ export async function gcpSecretStore(ctx: CommandContext, project: Project, spec
     const observed = await observe(key);
     if (typeof observed === 'object') return { blocked: observed.unknown, ...(observed.nextCall && { nextCall: observed.nextCall }) };
   }
+  const canInitialize = async (key: string) => {
+    const scope = await gcpSecretScopeGate(ctx, project, spec, environmentName, { gcpProjectId: context.gcpProjectId,
+      runtimeServiceAccountEmail: context.runtimeServiceAccountEmail, accessToken: () => context.adapter.engineAccessToken(),
+      runtimeSecretGrantOrigins: binding?.runtimeSecretGrantOrigins });
+    return !scope.blocked && !scope.unlocked?.includes(key);
+  };
   return {
     name: 'Google Secret Manager', observe,
     nativeSecretId: key => `projects/${context.gcpProjectId}/secrets/${engineSecretId(environmentName, key)}`,
+    copyVersion: async key => {
+      const id = engineSecretId(environmentName, key);
+      const token = await context.adapter.engineAccessToken();
+      const observed = await observeSecret(token, context.gcpProjectId, id);
+      if (observed.state !== 'present' || observed.value.labels['managed-by'] !== 'hypervibe'
+        || observed.value.labels['hv-environment'] !== labels['hv-environment']
+        || !await matchesSecretPath(token, context.gcpProjectId, id, observed.value.resourceName)) return undefined;
+      if (observed.value.empty) return await canInitialize(key) ? null : undefined;
+      return observed.value.hasEnabledVersion && observed.value.labels['hv-imported'] === 'true' ? observed.value.latestVersion : undefined;
+    },
+    readVersion: async (key, version) => {
+      const token = await context.adapter.engineAccessToken();
+      const id = engineSecretId(environmentName, key);
+      const container = await readSecretContainer(token, context.gcpProjectId, id);
+      if (container.state !== 'present' || container.value.labels['managed-by'] !== 'hypervibe'
+        || container.value.labels['hv-environment'] !== labels['hv-environment']
+        || !await matchesSecretPath(token, context.gcpProjectId, id, container.value.resourceName) || !container.value.hasEnabledVersion
+        || container.value.latestVersionName !== version) return undefined;
+      const current = await readSecretVersionValue(token, context.gcpProjectId, id, version, container.value.resourceName + '/versions/' + version);
+      return current.state === 'present' ? { value: current.value } : undefined;
+    },
+    writeInitial: async (key, value, stillCurrent) => {
+      if (!await canInitialize(key)) return 'The destination access limits are not verified.';
+      const failure = await writeSecretVersion(await context.adapter.engineAccessToken(), context.gcpProjectId,
+        engineSecretId(environmentName, key), labels, value, () => stillCurrent() ? undefined :
+          { success: false, status: 'blocked', message: 'The reviewed environment changed.' }, { requireEmpty: true });
+      return failure?.message;
+    },
     inspectValueHash: async key => {
       const token = await context.adapter.engineAccessToken();
       const id = engineSecretId(environmentName, key);
@@ -761,8 +802,13 @@ async function storedVersionHolding(token: string, gcpProjectId: string, secretI
 export async function writeSecretVersion(
   token: string, gcpProjectId: string, secretId: string, labels: Record<string, string>, value: string,
   beforeWrite?: () => ActionResult | undefined,
+  options?: { requireEmpty: true },
 ): Promise<ActionResult | undefined> {
   const observed = await observeSecret(token, gcpProjectId, secretId);
+  if (options?.requireEmpty && (observed.state !== 'present' || !observed.value.empty
+    || !await matchesSecretPath(token, gcpProjectId, secretId, observed.value.resourceName))) {
+    return { success: false, status: 'blocked', message: 'Could not confirm an empty destination.' };
+  }
   if (observed.state === 'unknown') {
     // An earlier write may have been stored without Hypervibe hearing back. If the stored value is
     // the one being written now, record that version instead of adding another.
@@ -789,6 +835,12 @@ export async function writeSecretVersion(
   try {
     added = await addSecretVersion(token, gcpProjectId, secretId, value);
   } catch {
+    // A later editor can advance "latest" before a lost first-write response is reconciled.
+    if (options?.requireEmpty) {
+      const first = await readSecretVersionValue(token, gcpProjectId, secretId, '1', observed.value.resourceName + '/versions/1');
+      if (first.state === 'present' && first.value === value && recordSecretVersionMetadata(gcpProjectId, secretId, '1', labels)) return undefined;
+      return { success: false, status: 'pending', message: 'Could not verify the first version. Inspect the destination before retrying.' };
+    }
     // The response was lost. Read what is stored to settle it now.
     const held = await storedVersionHolding(token, gcpProjectId, secretId, labels, value);
     if (held.state === 'stored' && held.version !== observed.value.latestVersion && recordSecretVersionMetadata(gcpProjectId, secretId, held.version, labels)) return undefined;
@@ -801,6 +853,9 @@ export async function writeSecretVersion(
   const result = await added.json() as { name?: string };
   const prefix = `${observed.value.resourceName}/versions/`;
   const version = result.name?.startsWith(prefix) ? result.name.slice(prefix.length) : undefined;
+  if (options?.requireEmpty && version !== '1') {
+    return { success: false, status: 'pending', message: 'Another version may have been saved. Inspect the destination before retrying.' };
+  }
   if (!version || !recordSecretVersionMetadata(gcpProjectId, secretId, version, labels)) {
     return { success: false, status: 'pending', message: `The new version of ${secretId} could not be recorded with its credential metadata. Inspect the version before retrying.` };
   }

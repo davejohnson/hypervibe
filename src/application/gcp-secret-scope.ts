@@ -75,6 +75,7 @@ export interface GcpSecretScopeGate {
   /** False when this Google Cloud project has no limited secret and never had service identity setup: nothing changes. */
   active: boolean;
   blocked?: string;
+  unlocked?: string[];
   /** Service -> the identity it runs as. Services not listed run as the shared runtime identity. */
   identities: Record<string, string>;
   /** Include retained accounts so removing a workload can retire its grants. */
@@ -195,7 +196,7 @@ export async function gcpSecretScopeGate(ctx: Repos, project: Project, spec: Pro
   const locked = Object.keys(limited).filter((key) => !unlocked.includes(key));
   const dedicatedRuntimeAccounts = verified.perSecret && Object.fromEntries(verified.identities
     .filter(i => i.environment === environmentName).map(i => [i.email, verified.accountIds![i.email]!]));
-  return { active: true, identities, ...(dedicatedRuntimeAccounts && { dedicatedRuntimeAccounts }), warnings: [
+  return { active: true, identities, ...(unlocked.length && { unlocked }), ...(dedicatedRuntimeAccounts && { dedicatedRuntimeAccounts }), warnings: [
     ...(locked.length ? [`Limited to named services and enforced in Google Cloud: ${locked.map((key) => `${key} (${limited[key]!.join(', ')})`).join('; ')}. Other services of ${environmentName} cannot read ${locked.length === 1 ? 'it' : 'them'} with their runtime identity.`] : []),
     ...(unlocked.length ? [`NOT YET ENFORCED: ${unlocked.map((key) => `${key} (${limited[key]!.join(', ')})`).join('; ')}. Services that held ${unlocked.length === 1 ? 'this secret' : 'these secrets'} can still read ${unlocked.length === 1 ? 'it' : 'them'} through Secret Manager until this plan is applied and the Google Cloud access change is confirmed. After hv_apply: ${secretScopePrepareCall(project, environmentName)}. Further plans stay blocked until then.`] : []),
   ] };

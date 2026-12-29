@@ -202,14 +202,15 @@ describe('server tool surface', () => {
     await server.close();
   });
 
-  it('advertises collection and private reveal on the write-capable secret tool', async () => {
+  it('advertises collection, private reveal and environment copy on the write-capable secret tool', async () => {
     // MCP annotations describe the whole tool, not a selected input mode:
     // https://modelcontextprotocol.io/specification/2025-06-18/schema#toolannotations
     // Collection can write a value. Reveal opens it privately.
     const { client, server } = await makeClient();
     try {
       const tool = (await client.listTools()).tools.find(({ name }) => name === 'hv_secrets')!;
-      expect(tool.inputSchema.properties?.action).toMatchObject({ enum: ['collect', 'reveal'] });
+      expect(tool.inputSchema.properties?.action).toMatchObject({ enum: ['collect', 'reveal', 'copy'] });
+      expect(tool.inputSchema.properties?.fromEnv).toMatchObject({ type: 'string' });
       expect(tool.inputSchema.properties?.view).toBeUndefined();
       expect(tool.annotations?.readOnlyHint).toBe(false);
     } finally {

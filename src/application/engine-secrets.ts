@@ -1,4 +1,5 @@
 import type { SafeNextCall } from './results.js';
+import { acquireMigrationTargetLease } from '../adapters/db/migration-target-lease.js';
 import { retainedAliasConflict, retainDatabaseAliasImports } from './engine-database-alias-imports.js';
 import type { EngineBinding } from './infrastructure-engine.js';
 import { recaptchaInputGuidance } from '../domain/spec/recaptcha.js';
@@ -39,6 +40,10 @@ export interface EngineSecretStore {
    * Optional for stores that do not support owner reveal.
    */
   read?(key: string): Promise<{ value: string } | { error: string }>;
+  /** Same-app transfer. Only an owned container with no version may return null. */
+  copyVersion?(key: string): Promise<string | null | undefined>;
+  readVersion?(key: string, version: string): Promise<{ value: string } | undefined>;
+  writeInitial?(key: string, value: string, stillCurrent: () => boolean): Promise<string | undefined>;
   /** Checks whether any selected destination still contains a retired database alias import. */
   retainedAliasConflict?(keys: string[]): string | undefined;
   /** Exact native destination for a delegated runtime setting, including its cloud scope. */
@@ -255,11 +260,15 @@ export async function collectOutsideKeys(ctx: CommandContext, params: {
       const known = KNOWN_SECRETS[key];
       const rejected = known ? await checkKnownSecret(known, secret) : undefined;
       if (rejected) return { ok: false, error: fromFile ? `The value in ${fromFile.file} was rejected: ${rejected}` : rejected };
-      if (missingOnly && await store.observe(key) !== 'absent') {
-        return { ok: false, error: `Could not confirm that ${key} is still empty. Reopen collection. To replace an existing value, request that key by name.` };
-      }
-      const failure = await store.write(key, secret);
-      if (failure) return { ok: false, error: `Hypervibe could not save it to ${store.name}. Try saving the same value again. A value that is already stored is not saved twice.` };
+      const lease = store.writeInitial ? acquireMigrationTargetLease(params.project.id, params.environmentName) : undefined;
+      if (store.writeInitial && !lease) return { ok: false, error: 'Another transfer is in progress.' };
+      try {
+        if (missingOnly && await store.observe(key) !== 'absent') {
+          return { ok: false, error: `Could not confirm that ${key} is still empty. Reopen collection. To replace an existing value, request that key by name.` };
+        }
+        const failure = await store.write(key, secret);
+        if (failure) return { ok: false, error: `Hypervibe could not save it to ${store.name}. Try saving the same value again. A value that is already stored is not saved twice.` };
+      } finally { lease?.close(); }
       const how = fromFile ? `saved from ${fromFile.file}` : 'saved';
       return { ok: true, message: known?.check ? `${how}, ${known.service} accepted it` : how };
     },

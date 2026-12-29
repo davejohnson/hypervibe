@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { collectOutsideKeys, revealGeneratedSecret } from '../application/engine-secrets.js';
+import { copyOutsideKey } from '../application/engine-key-copy.js';
 import { localRepositoryFor } from '../application/local-repository.js';
 import { isEngineManaged } from '../application/infrastructure-engine.js';
 import type { CommandContext } from '../application/context.js';
@@ -110,10 +111,11 @@ function resolveHostingService(
 export function registerHvSecretsTools(commands: CommandRegistrar, ctx: CommandContext): void {
   commands.register(
     'hv_secrets',
-    'Inspect or privately collect/reveal secrets (values and fingerprints are never returned). Read modes: {} or {project} lists sources; {provider,pathPrefix?} lists a manager; {provider,path,key?,version?} checks one entry; {include:["github"]} lists GitHub Actions secret names; {project?,env,service?,key?} inspects masked hosting vars (Hosting mode requires explicit env). action="collect" opens a local page to save external keys directly to the cloud secret store (GCP/AWS/Azure); action="reveal" lets the user copy one Hypervibe-generated secret privately.',
+    'Inspect or privately collect/reveal secrets (values and fingerprints are never returned). Read modes: {} or {project} lists sources; {provider,pathPrefix?} lists a manager; {provider,path,key?,version?} checks one entry; {include:["github"]} lists GitHub Actions secret names; {project?,env,service?,key?} inspects masked hosting vars (Hosting mode requires explicit env). action="collect" opens a local page to save external keys directly to the cloud secret store (GCP/AWS/Azure); action="reveal" lets the user copy one Hypervibe-generated secret privately. Use action="copy" with project, fromEnv, env and key for owner-approved reuse of one outside key between Google Cloud environments of the same app.',
     {
       project: projectField.describe('Optional Hypervibe project name/id for validated context. Project-only still lists sources. Omit to use no project context for source/manager lists or auto-detect only in GitHub/hosting modes.'),
-      action: z.enum(['collect', 'reveal']).optional().describe('collect: open a private page for missing outside keys or the named keys. reveal: open a private page to copy one Hypervibe-generated value.'),
+      action: z.enum(['collect', 'reveal', 'copy']).optional().describe('collect: privately save outside keys. reveal: show one generated key to its owner. copy: review copying one declared outside key between this app’s Google Cloud environments into an empty destination.'),
+      fromEnv: envField.describe('For copy only, the source environment. Pass project, fromEnv, env (destination) and key. The owner approves on a private page.'),
       keys: z.array(z.string().min(1)).optional().describe('Outside keys to collect. Omit to collect every missing key.'),
       purpose: z.string().max(160).optional().describe('action="collect": why the value is needed, as a phrase after "to", shown on the page.'),
       env: envField.describe('Exact environment for hosting-variable inspection. Required for hosting reads; never inferred from project alone.'),
@@ -126,7 +128,18 @@ export function registerHvSecretsTools(commands: CommandRegistrar, ctx: CommandC
       include: z.array(z.literal('github')).optional().describe('Also list GitHub Actions secret names'),
       repo: z.string().min(1).optional().describe('GitHub owner/name; defaults to the project git remote'),
     },
-    wrapCommandHandler(async ({ project: projectRef, env, key, provider, path, version, service, pathPrefix, include, repo, action, purpose, keys }) => {
+    wrapCommandHandler(async ({ project: projectRef, env, key, provider, path, version, service, pathPrefix, include, repo, action, purpose, keys, fromEnv }) => {
+      if (action === 'copy' || fromEnv !== undefined) {
+        if (action !== 'copy' || !projectRef || !env || !fromEnv || !key
+          || suppliedOptionNames({ provider, path, version, service, pathPrefix, include, repo, purpose, keys }).length) {
+          throw new HvError('VALIDATION', 'Use action="copy" with only project, fromEnv, env and key.', { agentInstruction: CORRECT_CALL });
+        }
+        const project = ctx.resolveProjectOrThrow({ project: projectRef });
+        const result = await copyOutsideKey(ctx, { project, env, fromEnv, key });
+        if (result.status === 'blocked') return commandError('VALIDATION', result.message);
+        return result.status === 'collected' ? commandSuccess(result, { next: ['hv_plan'] })
+          : commandSuccess(result, { agentInstruction: { action: 'ask_user', message: `Share the private link to approve copying ${key} from ${fromEnv} to ${env}. After approval, run hv_plan for ${env}. ${CREDENTIAL_HANDOFF}` } });
+      }
       if (action === 'reveal') {
         if (!env) throw new HvError('VALIDATION', 'action="reveal" requires env.', { agentInstruction: CORRECT_CALL });
         const requested = [...(key ? [key] : []), ...(keys ?? [])];

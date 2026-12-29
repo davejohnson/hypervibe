@@ -165,6 +165,18 @@ that environment qualify; a key an outside service issued is read from that
 service. Do not widen this to other secrets, to command output or to injecting
 values into commands an agent runs.
 
+To reuse one outside key across Google Cloud environments of the same app,
+use `hv_secrets action="copy" project="<app>" fromEnv="<source>" env="<destination>" key="<name>"`.
+The owner reviews both locations, the source version and destination services
+on the private local page. Hypervibe reads the value only after confirmation
+and sends it directly to the destination secret store. A new environment
+must already have an empty container with its service access enforced.
+Both environments must declare the same delegated key. Generated keys,
+database logins, missing ownership evidence and replacements are excluded.
+The copy is independent. Sharing a provider key allows both environments
+to use the same outside account until the owner rotates or revokes it.
+Run a fresh infrastructure review to attach the saved version.
+
 [Scoped secret updates](../scoped-secret-updates.md) define the existing
 secret-only review and rollout contract. [Owner requests](../cloud-credential-requests.md)
 and [one-time import](../cloud-secret-import.md) have separate invitation, import

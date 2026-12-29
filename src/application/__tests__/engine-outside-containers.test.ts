@@ -1,5 +1,6 @@
 import { hashEnvValue } from '../../domain/ports/observe.port.js';
 import * as setup from '../../domain/services/gcp-project-setup.service.js';
+import * as accessGate from '../gcp-secret-scope.js';
 import { iapAccessKey } from '../../adapters/providers/gcp/google-private-browser.js';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -133,6 +134,97 @@ it('uses the owned native Google secret version when comparing a private runtime
   expect(await store.inspectValueHash!('API_KEY')).toBeUndefined();
   enabled = false;
   expect(await store.inspectValueHash!('API_KEY')).toBeUndefined();
+});
+
+it('only copies an owned outside version, and refuses a replacement at the last write check', async () => {
+  const f = fixture();
+  const secret = 'projects/demo-project/secrets/hv-staging-api-key';
+  const version = secret + '/versions/7';
+  const labels = { 'managed-by': 'hypervibe', 'hv-environment': f.environment.id, 'hv-imported': 'true' };
+  let enabled = true;
+  let received = version;
+  f.fetch.mockImplementation(async (url, init) => {
+    if (init?.method) throw new Error('Unexpected mutation');
+    if (url.endsWith(secret)) return Response.json({ name: secret, labels });
+    if (url.endsWith('/versions/latest')) return Response.json({ name: version, state: enabled ? 'ENABLED' : 'DISABLED' });
+    if (url.endsWith('/versions/7:access')) return Response.json({ name: received, payload: { data: Buffer.from('synthetic').toString('base64') } });
+    throw new Error('Unexpected request');
+  });
+  const store = await gcpSecretStore(f.ctx, f.project, f.spec, 'staging');
+  if ('blocked' in store) throw new Error(store.blocked);
+  expect(await store.copyVersion!('API_KEY')).toBe('7');
+  expect(await store.readVersion!('API_KEY', '7')).toEqual({ value: 'synthetic' });
+  expect(await store.readVersion!('API_KEY', '6')).toBeUndefined();
+  received = 'projects/different/secrets/other/versions/7';
+  expect(await store.readVersion!('API_KEY', '7')).toBeUndefined();
+  enabled = false;
+  expect(await store.copyVersion!('API_KEY')).toBeUndefined();
+  expect(await store.writeInitial!('API_KEY', 'synthetic', () => true)).toBeDefined();
+  enabled = true;
+  labels['hv-imported'] = 'false';
+  expect(await store.copyVersion!('API_KEY')).toBeUndefined();
+  labels['hv-imported'] = 'true';
+  labels['hv-environment'] = 'another-environment';
+  expect(await store.copyVersion!('API_KEY')).toBeUndefined();
+  expect(await store.readVersion!('API_KEY', '7')).toBeUndefined();
+  expect(f.fetch.mock.calls.some(([, init]) => init?.method === 'POST')).toBe(false);
+});
+
+it('rechecks the Google project, reader restrictions and empty slot before adding the first version', async () => {
+  const f = fixture();
+  const path = '/secrets/hv-staging-api-key';
+  const labels = { 'managed-by': 'hypervibe', 'hv-environment': f.environment.id };
+  const gate = vi.spyOn(accessGate, 'gcpSecretScopeGate').mockResolvedValue({ active: true, identities: {}, warnings: [], unlocked: ['API_KEY'] });
+  let project = 'projects/12345';
+  let writes = 0;
+  f.fetch.mockImplementation(async (url, init) => {
+    if (url.includes('cloudresourcemanager.googleapis.com')) return Response.json({ name: 'projects/12345', projectId: 'demo-project', state: 'ACTIVE' });
+    if (url.endsWith(path)) return Response.json({ name: project + path, labels });
+    if (url.endsWith('/versions/latest')) return writes
+      ? Response.json({ name: project + path + '/versions/1', state: 'ENABLED' }) : new Response('', { status: 404 });
+    if (url.endsWith(':addVersion') && init?.method === 'POST') {
+      writes++;
+      return Response.json({ name: project + path + '/versions/' + writes });
+    }
+    throw new Error('Unexpected request');
+  });
+  const store = await gcpSecretStore(f.ctx, f.project, f.spec, 'staging');
+  if ('blocked' in store) throw new Error(store.blocked);
+  const save = (current = true) => store.writeInitial!('API_KEY', 'synthetic', () => current);
+  expect(await store.copyVersion!('API_KEY')).toBeUndefined();
+  expect(await save()).toBeDefined();
+  gate.mockResolvedValue({ active: true, identities: {}, warnings: [] });
+  expect(await store.copyVersion!('API_KEY')).toBeNull();
+  project = 'projects/54321';
+  expect(await store.copyVersion!('API_KEY')).toBeUndefined();
+  expect(await save()).toBeDefined();
+  project = 'projects/12345';
+  expect(await save(false)).toBeDefined();
+  expect(writes).toBe(0);
+  expect(await save()).toBeUndefined();
+  expect(await store.copyVersion!('API_KEY')).toBe('1');
+  expect(await save()).toBeDefined();
+  expect(writes).toBe(1);
+});
+
+it.each([true, false])('reconciles a lost initial save only against the exact Google version (matches %s)', async matches => {
+  const f = fixture();
+  const secret = 'projects/demo-project/secrets/hv-staging-api-key';
+  const labels = { 'managed-by': 'hypervibe', 'hv-environment': f.environment.id };
+  f.fetch.mockImplementation(async url => {
+    if (url.endsWith(secret)) return Response.json({ name: secret, labels });
+    if (url.endsWith('/versions/latest')) return new Response('', { status: 404 });
+    if (url.endsWith(':addVersion')) throw new Error('Lost response');
+    if (url.endsWith('/versions/1:access')) return Response.json({ name: secret + '/versions/' + (matches ? '1' : '2'),
+      payload: { data: Buffer.from('synthetic').toString('base64') } });
+    throw new Error('Unexpected request');
+  });
+  const store = await gcpSecretStore(f.ctx, f.project, f.spec, 'staging');
+  if ('blocked' in store) throw new Error(store.blocked);
+  const outcome = await store.writeInitial!('API_KEY', 'synthetic', () => true);
+  expect(outcome === undefined).toBe(matches);
+  expect(f.fetch.mock.calls.filter(([url]) => url.endsWith(':addVersion'))).toHaveLength(1);
+  expect(f.fetch.mock.calls.some(([url]) => url.endsWith('/versions/latest:access'))).toBe(false);
 });
 
 it('takes a native backup request through the infrastructure planner and checks the previous owner before any relabel', async () => {
