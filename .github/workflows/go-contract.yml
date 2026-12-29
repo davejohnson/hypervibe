@@ -6,6 +6,9 @@ on:
       - "go/**"
       - "test/runtime/**"
       - "src/adapters/db/**"
+      - "src/adapters/secrets/**"
+      - "src/adapters/storage/paths.ts"
+      - "src/application/saved-sign-ins.ts"
       - "src/domain/spec/**"
       - "src/application/__tests__/fixtures/legacy-railway-app-*/**"
       - "tsconfig*.json"
@@ -35,16 +38,17 @@ jobs:
           node-version-file: ".node-version"
           cache: npm
       - run: npm ci --ignore-scripts --no-audit --no-fund
-      - run: go -C go vet ./...
-      - run: go -C go test -race ./...
+      - run: go -C go vet -tags=integration ./...
+      - name: Build the TypeScript readers and writers for compatibility checks
+        run: |
+          node node_modules/typescript/bin/tsc -p tsconfig.build.json --noCheck --declaration false --declarationMap false --sourceMap false --outDir .build/runtime-source
+          cp package.json .build/package.json
+      - name: Run Go tests including synthetic credential round trips
+        run: go -C go test -race -count=1 -tags=integration ./...
       - name: Exercise the native executable through both interfaces
         run: |
           go -C go build -o "$RUNNER_TEMP/hypervibe" ./cmd/hypervibe
           node test/runtime/inspect.mjs "$RUNNER_TEMP/hypervibe"
-      - name: Build the TypeScript file readers and SQLite adapter for compatibility checks
-        run: |
-          node node_modules/typescript/bin/tsc -p tsconfig.build.json --noCheck --declaration false --declarationMap false --sourceMap false --outDir .build/runtime-source
-          cp package.json .build/package.json
       - name: Read disposable databases created by the shipping SQLite adapter
         run: node test/runtime/sqlite.mjs "$RUNNER_TEMP/hypervibe"
       - name: Compare checkout summaries with the shipping spec and bindings readers
