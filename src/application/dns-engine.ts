@@ -284,12 +284,16 @@ export function dnsEngineState(environment: Environment, provider: string, owner
   return { provider: `dns-${provider}`, projectId: environment.projectId, environmentId: extraOwner(owner) ? `${environment.id}-${owner}` : environment.id, partition: 'environment' };
 }
 
-/** True when the source environment already holds a Cloudflare hosting-domain DNS state for this hostname. */
+/** True when the source environment holds completed Cloudflare hosting-domain DNS ownership for this hostname. */
 export function hasAdoptedEdgeDomainDns(environment: Environment, hostname: string): boolean {
   const saved = binding(environment, 'hosting-domain');
-  return Boolean(saved && saved.zone.provider === 'cloudflare' && saved.zone.scope.accountId && saved.zoneNativeId
+  return Boolean(saved
+    && !saved.attempt
+    && saved.zone.provider === 'cloudflare'
+    && saved.zone.scope.accountId
+    && saved.zoneNativeId
     && (saved.domain === hostname || saved.ownerDomains?.['hosting-domain'] === hostname)
-    && hasOwnedDnsRecords(environment, 'hosting-domain'));
+    && saved.ownedOwners?.includes('hosting-domain'));
 }
 
 /** A handoff changes one already-owned, proxied CNAME in place. Verification TXT can retire only after the hosting claim is gone. */

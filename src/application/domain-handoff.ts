@@ -80,7 +80,16 @@ async function inspect(ctx: CommandContext, params: Params, observation: 'owners
       const [sourceName, sourceSpec] = forwardingSources[0]!;
       const source = ctx.repos.environments.findByProjectAndName(params.project.id, sourceName);
       if (source && !hasAdoptedEdgeDomainDns(source, sourceSpec.domain!)) {
-        return stop(`Adopt the exact Cloudflare DNS records on "${sourceName}" with hv_plan env="${sourceName}" scope="domain-adoption" first, then set edgeDomain on "${target.name}".`);
+        const maintenance = parseEnvironmentMaintenanceBinding(source);
+        const activelyForwarding = sourceSpec.maintenance?.enabled === true
+          && sourceSpec.maintenance.mode === 'application'
+          && sourceSpec.maintenance.page === 'off'
+          && maintenance?.state === 'active'
+          && !maintenance.pendingEdge
+          && Boolean(maintenance.edge?.origin && maintenance.edge.targetFingerprint && maintenance.edge.hostname === sourceSpec.domain);
+        return stop(activelyForwarding
+          ? `Adopt the exact Cloudflare DNS records on "${sourceName}" with hv_plan env="${sourceName}" scope="domain-adoption" first, then set edgeDomain on "${target.name}".`
+          : `Adopt the exact Cloudflare DNS records on "${sourceName}" with hv_plan env="${sourceName}" scope="domain-adoption" first, finish forwarding "${sourceSpec.domain}" to "${target.name}", then set edgeDomain on "${target.name}".`);
       }
     }
     return stop('Set edgeDomain on the destination environment after the source hostname is forwarding there.');
