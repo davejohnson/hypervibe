@@ -29,7 +29,7 @@ export type ReserveApplyResult =
   | { reserved: true; run: Run }
   | {
     reserved: false;
-    reason: 'already_applied' | 'plan_in_progress' | 'environment_in_progress' | 'resource_in_progress';
+    reason: 'already_applied' | 'outcome_unknown' | 'plan_in_progress' | 'environment_in_progress' | 'resource_in_progress';
     conflictingRunId: string;
   };
 
@@ -57,6 +57,14 @@ function retainedAfterApply(action: PlanAction, address: string): boolean {
 }
 
 export const INTERRUPTED_APPLY = 'The process that started this apply stopped before it finished, so its outcome is unknown. Check the environment with hv_status, then plan again.';
+
+function lockKeys(value: unknown, kind: 'environment' | 'resource'): string[] {
+  if (value === undefined) return [];
+  if (!Array.isArray(value) || !value.every((key): key is string => typeof key === 'string' && key.trim().length > 0)) {
+    throw new Error(`Apply ${kind} lock identities are unreadable; existing mutation authority was preserved.`);
+  }
+  return value;
+}
 
 /**
  * True only when the apply was started on this computer by a process that no longer exists. An apply with no
@@ -155,65 +163,74 @@ export class RunRepository {
   reserveApply(input: ReserveApplyInput): ReserveApplyResult {
     const db = getDb();
     return db.transaction((): ReserveApplyResult => {
-      const priorApplied = db.prepare(`
-        SELECT *
+      // A pending volume attempt has no resumable step. Other workflows
+      // may have their own pending-to-resumed transition.
+      const prior = db.prepare<[string, string, string], { id: string; status: string; project_id: string; environment_id: string }>(`
+        SELECT id, status, project_id, environment_id
         FROM runs
         WHERE type = 'apply'
-          AND status = 'succeeded'
+          AND (status = 'succeeded' OR (status = 'failed' AND error = ?)
+            OR (status = 'pending' AND EXISTS (
+              SELECT 1 FROM runs p WHERE p.id = ? AND p.type = 'plan' AND json_extract(p.plan, '$.scope') = 'service-volumes'
+            )))
           AND json_valid(plan)
           AND json_type(plan, '$.planRunId') = 'text'
           AND json_extract(plan, '$.planRunId') = ?
-        ORDER BY created_at ASC
+        ORDER BY status = 'succeeded' DESC, created_at ASC
         LIMIT 1
-      `).get(input.planRunId) as Record<string, unknown> | undefined;
-      if (priorApplied) {
+      `).get(INTERRUPTED_APPLY, input.planRunId, input.planRunId);
+      if (prior) {
+        if (prior.project_id !== input.projectId || prior.environment_id !== input.environmentId) {
+          throw new Error('Previous apply has inconsistent scope.');
+        }
         return {
           reserved: false,
-          reason: 'already_applied',
-          conflictingRunId: priorApplied.id as string,
+          reason: prior.status === 'succeeded' ? 'already_applied' : 'outcome_unknown',
+          conflictingRunId: prior.id,
         };
       }
 
       const requestedEnvironmentIds = new Set([
         input.environmentId,
-        ...(input.lockEnvironmentIds ?? []),
+        ...lockKeys(input.lockEnvironmentIds, 'environment'),
       ]);
-      const resourceKeys = (value: unknown): string[] => {
-        if (value === undefined) return [];
-        if (!Array.isArray(value) || value.some(key => typeof key !== 'string' || !key.trim()))
-          throw new Error('Apply resource lock identities are unreadable; existing mutation authority was preserved.');
-        return value as string[];
-      };
-      const requestedResourceKeys = new Set(resourceKeys(input.lockResourceKeys));
+      const requestedResourceKeys = new Set(lockKeys(input.lockResourceKeys, 'resource'));
       const activeApplies = db.prepare(`
         SELECT *
         FROM runs
         WHERE type = 'apply'
           AND status = 'running'
-          AND (project_id = ? OR ? = 1)
+          AND (project_id = ? OR ? = 1 OR CASE WHEN json_valid(plan) THEN json_extract(plan, '$.planRunId') END = ?)
         ORDER BY created_at ASC
-      `).all(input.projectId, requestedResourceKeys.size > 0 ? 1 : 0) as Record<string, unknown>[];
-      let conflictReason: 'plan_in_progress' | 'environment_in_progress' | 'resource_in_progress' = 'environment_in_progress';
+      `).all(input.projectId, requestedResourceKeys.size > 0 ? 1 : 0, input.planRunId) as Record<string, unknown>[];
+      let conflictReason: 'outcome_unknown' | 'plan_in_progress' | 'environment_in_progress' | 'resource_in_progress' = 'environment_in_progress';
       const activeApply = activeApplies.find((candidate) => {
         const activeDocument = parseJsonColumn(
           runPlanColumnSchema,
           candidate.plan,
           `runs.plan (${candidate.id})`
         ) as Record<string, unknown>;
+        if (activeDocument.planRunId === input.planRunId &&
+          (candidate.project_id !== input.projectId || candidate.environment_id !== input.environmentId)) {
+          throw new Error('Active apply has inconsistent scope.');
+        }
         // An apply whose process died can never finish. Close it here, or it would hold its environment for good.
         if (applyOwnerIsGone(activeDocument.owner)) {
-          db.prepare(`UPDATE runs SET status = 'failed', error = ?, completed_at = ? WHERE id = ? AND status = 'running'`)
-            .run(INTERRUPTED_APPLY, new Date().toISOString(), candidate.id);
+          const closed = db.prepare(`UPDATE runs SET status = 'failed', error = ?, completed_at = ?
+            WHERE id = ? AND status = 'running' AND plan = ?`)
+            .run(INTERRUPTED_APPLY, new Date().toISOString(), candidate.id, candidate.plan);
+          if (closed.changes !== 1) throw new Error('Could not verify the interrupted apply owner.');
+          if (activeDocument.planRunId === input.planRunId) {
+            conflictReason = 'outcome_unknown';
+            return true;
+          }
           return false;
         }
-        const locked = Array.isArray(activeDocument.lockEnvironmentIds)
-          ? activeDocument.lockEnvironmentIds.filter((value): value is string => typeof value === 'string')
-          : [];
         const environmentConflict = candidate.project_id === input.projectId
           && (requestedEnvironmentIds.has(candidate.environment_id as string)
-            || locked.some(environmentId => requestedEnvironmentIds.has(environmentId)));
+            || lockKeys(activeDocument.lockEnvironmentIds, 'environment').some(id => requestedEnvironmentIds.has(id)));
         const resourceConflict = requestedResourceKeys.size > 0
-          && resourceKeys(activeDocument.lockResourceKeys).some(key => requestedResourceKeys.has(key));
+          && lockKeys(activeDocument.lockResourceKeys, 'resource').some(key => requestedResourceKeys.has(key));
         if (!environmentConflict && !resourceConflict) return false;
         conflictReason = activeDocument.planRunId === input.planRunId ? 'plan_in_progress'
           : environmentConflict ? 'environment_in_progress' : 'resource_in_progress';
@@ -229,37 +246,24 @@ export class RunRepository {
 
       const id = randomUUID();
       const now = new Date().toISOString();
+      const plan = JSON.stringify({
+        planRunId: input.planRunId,
+        environmentName: input.environmentName,
+        specRevision: input.specRevision,
+        lockEnvironmentIds: [...requestedEnvironmentIds],
+        owner: { pid: process.pid, host: hostname() },
+        ...(requestedResourceKeys.size ? { lockResourceKeys: [...requestedResourceKeys].sort() } : {}),
+      });
       db.prepare(`
-        INSERT INTO runs (
-          id,
-          project_id,
-          environment_id,
-          type,
-          status,
-          plan,
-          receipts,
-          started_at,
-          created_at
-        )
-        VALUES (?, ?, ?, 'apply', 'running', ?, ?, ?, ?)
-      `).run(
-        id,
-        input.projectId,
-        input.environmentId,
-        JSON.stringify({
-          planRunId: input.planRunId,
-          environmentName: input.environmentName,
-          specRevision: input.specRevision,
-          lockEnvironmentIds: [...requestedEnvironmentIds],
-          owner: { pid: process.pid, host: hostname() },
-          ...(requestedResourceKeys.size ? { lockResourceKeys: [...requestedResourceKeys].sort() } : {}),
-        }),
-        JSON.stringify([]),
-        now,
-        now
-      );
-
-      return { reserved: true, run: this.findById(id)! };
+        INSERT INTO runs (id, project_id, environment_id, type, status, plan, receipts, started_at, created_at)
+        VALUES (?, ?, ?, 'apply', 'running', ?, '[]', ?, ?)
+      `).run(id, input.projectId, input.environmentId, plan, now, now);
+      const stored = db.prepare<[string, string, string, string], Record<string, unknown>>(`
+        SELECT * FROM runs WHERE id = ? AND project_id = ? AND environment_id = ?
+          AND type = 'apply' AND status = 'running' AND completed_at IS NULL AND plan = ?
+      `).get(id, input.projectId, input.environmentId, plan);
+      if (!stored) throw new Error('Apply reservation was not stored with its original owner.');
+      return { reserved: true, run: this.mapRow(stored) };
     }).immediate();
   }
 

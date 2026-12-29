@@ -77,8 +77,11 @@ export async function checkRuns(db, client, call) {
   };
   const first = reserve();
   receipt(first, 'release', 'success');
-  runs.updateStatus(first, 'failed', INTERRUPTED_APPLY);
+  runs.updateStatus(first, 'failed');
   const next = reserve();
+  // Recreate historical databases that allowed another attempt after
+  // interruption. New reservations reject that replay.
+  db.prepare('UPDATE runs SET error = ? WHERE id = ?').run(INTERRUPTED_APPLY, first);
   receipt(next, 'release', 'pending');
   receipt(next, 'release', 'pending');
   receipt(next, 'release', 'success');

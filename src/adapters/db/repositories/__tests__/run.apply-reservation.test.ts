@@ -183,6 +183,36 @@ describe('apply-run reservation persistence', () => {
     })).toMatchObject({ reserved: false, reason: 'environment_in_progress' });
   });
 
+  it('refuses the same plan when discovering a dead owner and on subsequent attempts', () => {
+    const repository = new RunRepository();
+    const input = { projectId, environmentId, planRunId: planRunId('lost'), environmentName: 'production', specRevision: 1 };
+    const first = repository.reserveApply(input);
+    if (!first.reserved) throw new Error('expected a reservation');
+    const owner = { pid: 2 ** 22 + 1234, host: hostname() };
+    getDb().prepare("UPDATE runs SET plan = json_set(plan, '$.owner', json(?)) WHERE id = ?")
+      .run(JSON.stringify(owner), first.run.id);
+    const expected = { reserved: false, reason: 'outcome_unknown', conflictingRunId: first.run.id };
+    expect(repository.reserveApply(input)).toEqual(expected);
+    expect(repository.reserveApply(input)).toEqual(expected);
+    expect(repository.findById(first.run.id)).toMatchObject({ status: 'failed', error: INTERRUPTED_APPLY });
+    expect(repository.reserveApply({ ...input, planRunId: planRunId('fresh') }).reserved).toBe(true);
+  });
+
+  it('keeps additional environments protected when a stored lock list is damaged', () => {
+    const repository = new RunRepository();
+    const source = new EnvironmentRepository().create({ projectId, name: 'staging' });
+    const input = { projectId, environmentId, planRunId: planRunId('migration'), environmentName: 'production', specRevision: 1 };
+    const first = repository.reserveApply({ ...input, lockEnvironmentIds: [source.id] });
+    if (!first.reserved) throw new Error('expected a reservation');
+    const next = { ...input, environmentId: source.id, environmentName: source.name, planRunId: planRunId('second') };
+    for (const damaged of [null, [null], 123, ['']]) {
+      getDb().prepare("UPDATE runs SET plan = json_set(plan, '$.lockEnvironmentIds', json(?)) WHERE id = ?")
+        .run(JSON.stringify(damaged), first.run.id);
+      expect(() => repository.reserveApply(next)).toThrow(/environment lock/i);
+    }
+    expect(repository.findById(first.run.id)?.status).toBe('running');
+  });
+
   it('refuses to bypass the atomic reservation through generic run creation', () => {
     expect(() => new RunRepository().create({
       projectId,
@@ -190,6 +220,28 @@ describe('apply-run reservation persistence', () => {
       type: 'apply',
       plan: { planRunId: planRunId('generic-create') },
     })).toThrow('Apply runs must be created with RunRepository.reserveApply().');
+  });
+
+  it('does not grant a reservation when SQLite discards the insert', () => {
+    const repository = new RunRepository();
+    const plan = planRunId('missing-claim');
+    getDb().exec("CREATE TRIGGER skip_apply BEFORE INSERT ON runs WHEN NEW.type='apply' BEGIN SELECT RAISE(IGNORE); END");
+    expect(() => repository.reserveApply({
+      projectId, environmentId, planRunId: plan, environmentName: 'production', specRevision: 1,
+    })).toThrow(/reservation was not stored/);
+    expect(repository.findByStatus('running')).toEqual([]);
+  });
+
+  it('refuses an apply moved to a different project before it can run the same plan twice', () => {
+    const repository = new RunRepository();
+    const input = { projectId, environmentId, planRunId: planRunId('moved'), environmentName: 'production', specRevision: 1 };
+    const first = repository.reserveApply(input);
+    if (!first.reserved) throw new Error('expected a reservation');
+    const other = new ProjectRepository().create({ name: 'foreign' });
+    const env = new EnvironmentRepository().create({ projectId: other.id, name: 'production' });
+    getDb().prepare('UPDATE runs SET project_id = ?, environment_id = ? WHERE id = ?').run(other.id, env.id, first.run.id);
+    expect(() => repository.reserveApply(input)).toThrow(/inconsistent scope/);
+    expect(repository.findByStatus('running').map(run => run.id)).toEqual([first.run.id]);
   });
 
   it('serializes a shared native resource across projects and releases the lock after completion', () => {
