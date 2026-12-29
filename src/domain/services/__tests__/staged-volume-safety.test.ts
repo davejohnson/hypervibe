@@ -65,6 +65,58 @@ describe('staged filesystem safety boundaries', () => {
     expect(declaration[0]).toBe(attachment);
   });
 
+  it.each([
+    { state: 'unknown', reason: '' },
+    {},
+    { state: 'absent', externalId: 'conflicting-id' },
+  ])('rejects incomplete or conflicting observations even after review: %j', async (response) => {
+    const f = fixture();
+    const [reviewed] = (await f.plan()).actions;
+    const observe = vi.fn().mockResolvedValue(response);
+    if (!f.volumes.staged) throw new Error('Missing staged fixture');
+    f.volumes.staged.observeComponent = observe;
+    expect((await f.plan()).actions).toMatchObject([{ verified: false, metadata: { blockedReason: 'service_volume_not_converged' } }]);
+    expect(await f.apply(reviewed)).toMatchObject({ success: false, status: 'blocked' });
+    expect(f.applyComponent).not.toHaveBeenCalled();
+    expect(f.save).not.toHaveBeenCalled();
+  });
+
+  it.each(['staged', 'single'])('preserves the acknowledged %s disk until deletion status is known', async (mode) => {
+    const f = fixture();
+    const observe = vi.fn().mockResolvedValueOnce({ state: 'absent' }).mockResolvedValueOnce({ state: 'absent' })
+      .mockResolvedValue({ state: 'present', externalId: 'web:filesystem' });
+    const create = vi.fn().mockResolvedValue({ success: true, mutationAttempted: true, externalId: 'web:filesystem' });
+    if (mode === 'staged' && f.volumes.staged) {
+      f.volumes.staged.observeComponent = observe;
+      f.volumes.staged.applyComponent = create;
+    } else {
+      f.volumes.staged = undefined;
+      f.volumes.observe = observe;
+      f.volumes.create = create;
+    }
+    const [reviewed] = (await f.plan()).actions;
+    expect(await f.apply(reviewed)).toMatchObject({ success: false, status: 'blocked' });
+    const retained = parseServiceVolumeBindings(f.environment)?.web;
+    expect(retained?.state === 'staged' ? retained.components.filesystem : retained)
+      .toMatchObject({ state: 'identified', externalId: 'web:filesystem' });
+    expect((await f.plan()).actions).toMatchObject([{ verified: false }]);
+    observe.mockResolvedValue({ state: 'present', externalId: 'web:filesystem', pendingDeletion: false });
+    const [recovery] = (await f.plan()).actions;
+    expect(recovery).toMatchObject({ type: 'update', verified: true });
+    expect((await f.apply(recovery)).success).toBe(true);
+    expect(create).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not read attachments until a bound disk explicitly rules out deletion', async () => {
+    const f = fixture();
+    f.environment.platformBindings.serviceVolumes = { web: { provider: 'railway', target: target('web'), state: 'staged', components: { filesystem: { state: 'bound', externalId: 'disk' } } } };
+    const observe = vi.fn().mockResolvedValue({ state: 'present', externalId: 'disk' });
+    if (!f.volumes.staged) throw new Error('Missing staged fixture');
+    f.volumes.staged.observeComponent = observe;
+    expect((await f.plan()).actions).toMatchObject([{ verified: false }]);
+    expect(observe.mock.calls.map(([, key]) => key)).toEqual(['filesystem']);
+  });
+
   it.each<ServiceVolumeObservation>([
     { state: 'unknown', reason: 'permission denied' },
     { state: 'present', externalId: 'unowned', pendingDeletion: false },

@@ -1,3 +1,5 @@
+import { z } from 'zod';
+
 /** Exact provider scope; a mount path alone never identifies owned storage. */
 export interface ServiceVolumeTarget {
   projectId: string;
@@ -8,10 +10,17 @@ export interface ServiceVolumeTarget {
   instanceScope?: Record<string, string>;
 }
 
-export type ServiceVolumeObservation =
-  | { state: 'absent' }
-  | { state: 'present'; externalId: string; pendingDeletion: boolean; ready?: boolean }
-  | { state: 'unknown'; reason: string };
+// A missing deletion flag is incomplete evidence. Readiness is optional
+// because some drivers only report attachment and deletion status.
+export const serviceVolumeObservationSchema = z.discriminatedUnion('state', [
+  z.strictObject({ state: z.literal('absent') }),
+  z.strictObject({
+    state: z.literal('present'), externalId: z.string().regex(/\S/),
+    pendingDeletion: z.boolean(), ready: z.boolean().optional(),
+  }),
+  z.strictObject({ state: z.literal('unknown'), reason: z.string().regex(/\S/) }),
+]);
+export type ServiceVolumeObservation = z.infer<typeof serviceVolumeObservationSchema>;
 
 export interface ServiceVolumeComponentBinding {
   state: 'creating' | 'identified' | 'bound';
