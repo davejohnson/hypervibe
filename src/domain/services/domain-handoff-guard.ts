@@ -24,7 +24,32 @@ export function forwardedDirectRoute(desired: EnvironmentSpec | undefined, envir
   return { review: data, route, loadBalancer: paid } as const;
 }
 
-export function domainHandoffBlocker(spec: ProjectSpec, name: string, environment: Environment | null, teardown = false): string | undefined {
+export interface DomainHandoffBlockerOptions {
+  teardown?: boolean;
+  /** Allow read-only/import-only source domain adoption when only target edgeDomain spec intent exists and no handoff bindings are recorded. */
+  allowSourceAdoptionBeforeTransfer?: boolean;
+  projectEnvironments?: Environment[];
+}
+
+export function domainHandoffBlocker(
+  spec: ProjectSpec,
+  name: string,
+  environment: Environment | null,
+  teardownOrOptions: boolean | DomainHandoffBlockerOptions = false
+): string | undefined {
+  const teardown = typeof teardownOrOptions === 'boolean' ? teardownOrOptions : Boolean(teardownOrOptions.teardown);
+  const allowSourceAdoptionBeforeTransfer = typeof teardownOrOptions === 'object'
+    && teardownOrOptions.allowSourceAdoptionBeforeTransfer === true
+    && Boolean(environment)
+    && !(teardownOrOptions.projectEnvironments ?? []).some((candidate) => [
+      candidate.platformBindings.domainHandoffIncoming,
+      candidate.platformBindings.edgeDomain,
+      candidate.platformBindings.directDomain,
+    ].some((saved) => {
+      if (saved === undefined) return false;
+      const parsed = handoffReviewSchema.safeParse(saved);
+      return !parsed.success || parsed.data.sourceId === environment!.id;
+    }));
   const desired = spec.environments[name];
   const bindings = environment?.platformBindings;
   if (bindings?.directDomain) {
@@ -66,7 +91,11 @@ export function domainHandoffBlocker(spec: ProjectSpec, name: string, environmen
     if (desired?.domain === (bindings.edgeDomainReleased as { hostname?: string }).hostname || desired?.domainTarget || desired?.maintenance?.enabled) {
       return 'The target now owns this hostname. Remove the old source domain, DNS, domainTarget and application maintenance intent before planning source retirement.';
     }
-  } else if (bindings?.domainHandoff || bindings?.domainHandoffRoute || Object.values(spec.environments).some(candidate => candidate.edgeDomain?.fromEnvironment === name)) {
+  } else if (
+    bindings?.domainHandoff
+    || bindings?.domainHandoffRoute
+    || (!allowSourceAdoptionBeforeTransfer && Object.values(spec.environments).some(candidate => candidate.edgeDomain?.fromEnvironment === name))
+  ) {
     return 'A hostname transfer is in progress. Keep the source paused and run hv_plan scope="domain-handoff" on the target before changing or retiring either environment.';
   }
 }

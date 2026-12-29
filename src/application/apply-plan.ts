@@ -939,8 +939,17 @@ export async function executePlanApply(ctx: CommandContext, params: {
     return { kind: 'executed', envName, result, actionScopedWarnings: unpublished ? [unpublished] : [] };
   }
   if (planScope !== 'dns-engine' || singleDnsSource?.kind !== 'domain-handoff') {
-    const handoff = domainHandoffBlocker(spec, envName, ctx.repos.environments.findByProjectAndName(project.id, envName),
-      (loaded.document.engine as { teardown?: boolean } | undefined)?.teardown);
+    const isSourceDomainAdoptionPlan = planScope === 'domain-adoption'
+      || (planScope === 'dns-engine'
+        && singleDnsSource?.kind === 'hosting-domain'
+        && singleDnsSource.adoptTrafficOnly === true
+        && singleDnsSource.remove === false
+        && !singleDnsSource.retarget);
+    const handoff = domainHandoffBlocker(spec, envName, ctx.repos.environments.findByProjectAndName(project.id, envName), {
+      teardown: (loaded.document.engine as { teardown?: boolean } | undefined)?.teardown,
+      allowSourceAdoptionBeforeTransfer: isSourceDomainAdoptionPlan,
+      ...(isSourceDomainAdoptionPlan ? { projectEnvironments: ctx.repos.environments.findByProjectId(project.id) } : {}),
+    });
     if (handoff) return { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: 'hypervibe', reason: handoff }] };
   }
   if (planScope === 'bucket-backups') {

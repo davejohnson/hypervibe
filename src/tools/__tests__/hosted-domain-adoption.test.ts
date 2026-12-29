@@ -391,3 +391,135 @@ it('verifies the adopted source in the normal cutover preview before publishing 
   expect((await preview()).problems.length).toBeGreaterThan(0);
   expect(f.engineApply).toHaveBeenCalledOnce();
 });
+
+it('allows source domain-adoption plan and apply when target edgeDomain is already declared before transfer begins (#1285)', async () => {
+  const f = await fixture();
+  const targetEnv = f.ctx.repos.environments.create({ projectId: f.project.id, name: 'next' });
+  const saved = await f.commands.execute('hv_spec', {
+    project: f.project.name,
+    spec: {
+      environments: {
+        staging: {
+          domain: hostname,
+          dns,
+          domainTarget: { environment: 'next', service: 'web' },
+          maintenance: { enabled: true, mode: 'application', page: 'off' },
+        },
+        next: {
+          hosting: { provider: 'cloudrun' },
+          services: { web: {} },
+          edgeDomain: { hostname, service: 'web', fromEnvironment: 'staging' },
+        },
+      },
+    },
+  });
+  expect(saved).toMatchObject({ ok: true });
+
+  // Step 1: record the existing hosting attachment receipt.
+  const claimRes = await f.plan();
+  expect(claimRes.ok, JSON.stringify(claimRes.error)).toBe(true);
+  const claim = claimRes.data as { planId: string; confirmActions: string[]; scope: string };
+  expect(claim.scope).toBe('domain-adoption');
+  expect(await f.apply(claim.planId, claim.confirmActions)).toMatchObject({ ok: true, data: { applied: true } });
+
+  // Step 2: import the exact existing traffic CNAME into OpenTofu state.
+  const importRes = await f.plan();
+  expect(importRes.ok, JSON.stringify(importRes.error)).toBe(true);
+  const imported = importRes.data as { planId: string; confirmActions: string[]; scope: string };
+  expect(imported.scope).toBe('dns-engine');
+  expect(await f.apply(imported.planId, imported.confirmActions)).toMatchObject({ ok: true, data: { applied: true } });
+
+  // Step 3: converges cleanly with zero pending actions.
+  expect(await f.plan()).toMatchObject({ ok: true, data: { actions: [] } });
+
+  // Counterexamples: ordinary full plan on source and domain-adoption on target remain blocked.
+  expect(await f.commands.execute('hv_plan', { project: f.project.name, env: 'staging' })).toMatchObject({
+    ok: false,
+    error: { message: expect.stringMatching(/hostname transfer is in progress/i) },
+  });
+  expect(await f.commands.execute('hv_plan', { project: f.project.name, env: 'next', scope: 'domain-adoption' })).toMatchObject({
+    ok: false,
+  });
+
+  // Counterexample: once a transfer binding exists on target (or source), source adoption must block fail-closed.
+  f.ctx.repos.environments.updatePlatformBindings(targetEnv.id, {
+    domainHandoffIncoming: {
+      hostname,
+      projectId: f.project.id,
+      sourceEnvironment: 'staging',
+      sourceId: f.current().id,
+      targetEnvironment: 'next',
+      targetId: targetEnv.id,
+      targetService: 'web',
+      sourceProvider: 'railway',
+      providerProjectId: 'source-project',
+      providerEnvironmentId: 'source-env',
+      sourceService: 'web',
+      sourceServiceId: 'source-web',
+      attachmentId: 'source-claim',
+      zone: identity,
+      dnsConnectionId: 'conn-1',
+      recordId: `${zoneId}/${recordId}`,
+      recordAddress: 'cloudflare_dns_record.traffic',
+      verification: [],
+      edge: {
+        hostname,
+        origin: 'https://next-web.run.app',
+        targetFingerprint: 'fp-1',
+        zoneId,
+        accountId,
+        routeId: 'route-1',
+        scriptName: 'forwarder',
+      },
+    },
+  });
+  expect(await f.plan()).toMatchObject({
+    ok: false,
+    error: { details: { blocked: [expect.stringMatching(/hostname transfer is in progress/i)] } },
+  });
+});
+
+it('tells domain-handoff callers to adopt source DNS first before asking for edgeDomain (#1285)', async () => {
+  const f = await fixture();
+  f.ctx.repos.environments.create({ projectId: f.project.id, name: 'next' });
+  const saved = await f.commands.execute('hv_spec', {
+    project: f.project.name,
+    spec: {
+      environments: {
+        staging: {
+          domain: hostname,
+          dns,
+          domainTarget: { environment: 'next', service: 'web' },
+          maintenance: { enabled: true, mode: 'application', page: 'off' },
+        },
+        next: {
+          hosting: { provider: 'cloudrun' },
+          services: { web: {} },
+        },
+      },
+    },
+  });
+  expect(saved).toMatchObject({ ok: true });
+
+  // Before source DNS adoption: domain-handoff names domain-adoption on staging first instead of asking for edgeDomain.
+  const beforeAdoption = await f.commands.execute('hv_plan', { project: f.project.name, env: 'next', scope: 'domain-handoff' });
+  expect(beforeAdoption).toMatchObject({
+    ok: false,
+    error: { details: { blocked: [expect.stringMatching(/scope="domain-adoption".*edgeDomain/i)] } },
+  });
+
+  // Complete both adoption steps on staging.
+  for (let step = 0; step < 2; step++) {
+    const reviewed = await f.plan();
+    expect(reviewed.ok, JSON.stringify(reviewed.error)).toBe(true);
+    const plan = reviewed.data as { planId: string; confirmActions: string[] };
+    expect(await f.apply(plan.planId, plan.confirmActions)).toMatchObject({ ok: true, data: { applied: true } });
+  }
+
+  // After source DNS adoption: domain-handoff now asks for edgeDomain on next.
+  const afterAdoption = await f.commands.execute('hv_plan', { project: f.project.name, env: 'next', scope: 'domain-handoff' });
+  expect(afterAdoption).toMatchObject({
+    ok: false,
+    error: { details: { blocked: [expect.stringMatching(/Set edgeDomain on the destination environment/i)] } },
+  });
+});
