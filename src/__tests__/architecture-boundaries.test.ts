@@ -88,6 +88,13 @@ const rules: Rule[] = [
     violates: ({ file, target, external }) => !external && target.startsWith('src/adapters/providers/railway/')
       && !file.startsWith('src/adapters/providers/railway/'),
   },
+  {
+    name: 'core-imports-appstoreconnect',
+    why: 'App Store Connect lives in the opt-in @hypervibe/plugin-appstoreconnect plugin. Core src/ must never import its adapter or plugin package.',
+    violates: ({ target }) => target.startsWith('src/adapters/providers/appstoreconnect')
+      || target.startsWith('plugins/appstoreconnect')
+      || target === '@hypervibe/plugin-appstoreconnect',
+  },
 ];
 
 function observe(): Record<string, string[]> {

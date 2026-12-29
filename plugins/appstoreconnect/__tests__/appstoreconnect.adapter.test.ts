@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { AppStoreConnectAdapter } from '../appstoreconnect.adapter.js';
+import { AppStoreConnectAdapter } from '../src/appstoreconnect.adapter.js';
 
 function adapterWithApiMock() {
   const adapter = new AppStoreConnectAdapter();

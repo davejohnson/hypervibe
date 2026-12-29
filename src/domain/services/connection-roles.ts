@@ -5,10 +5,6 @@ export interface CredentialPage {
 
 /** Pair the suggested form with its public source. Only the guide is for agents to read. */
 export const CREDENTIAL_PAGES = {
-  appstoreconnect: {
-    setupUrl: 'https://appstoreconnect.apple.com/access/integrations/api',
-    setupDocsUrl: 'https://developer.apple.com/help/app-store-connect/get-started/app-store-connect-api',
-  },
   aws: {
     setupUrl: 'https://console.aws.amazon.com/iam/home#/security_credentials',
     setupDocsUrl: 'https://docs.aws.amazon.com/IAM/latest/UserGuide/access-key-self-managed.html',

@@ -556,11 +556,12 @@ with `secretRefs`. For isolated removal of retained provider resources adopted
 through `hv_import` cleanup modes (on providers with a cleanup driver), use
 `hv_plan scope="retained-cleanup"` without deploy inputs.
 
-For iOS App Store Connect releases, use `hv_appstore_status` for read-only
-TestFlight builds, beta groups, testers, submission readiness and App ID
-capabilities, and `hv_appstore_submit` to preview and explicitly confirm
-promoting a verified TestFlight build to App Store review after verifying
-compatible deployed server evidence.
+For iOS App Store Connect releases (after installing the opt-in plugin with
+`hypervibe plugin add @hypervibe/plugin-appstoreconnect`), use
+`hv_appstore_status` for read-only TestFlight builds, beta groups, testers,
+submission readiness and App ID capabilities, and `hv_appstore_submit` to
+preview and explicitly confirm promoting a verified TestFlight build to App
+Store review after verifying compatible deployed server evidence.
 
 For cloud shutdown and destruction, follow the supported order and require exact
 consequential confirmations at each step:

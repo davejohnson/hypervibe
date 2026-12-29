@@ -13,22 +13,29 @@ import { HYPERVIBE_VERSION } from '../../version.js';
 import { createCommandContext } from '../../application/context.js';
 import { createCommandRegistry } from '../../application/commands.js';
 import { PRESENTED_COMMAND_IDS } from '../../application/presentation.js';
+import { resetPlugins } from '../../plugin/index.js';
+import {
+  registerAppStorePluginForTest,
+  unregisterAppStorePluginForTest,
+} from '../../test/appstore-plugin-fixture.js';
 
 let tempDir: string;
 
 beforeEach(() => {
+  resetPlugins();
   SqliteAdapter.resetInstance();
   tempDir = mkdtempSync(path.join(tmpdir(), 'hypervibe-server-contract-'));
   SqliteAdapter.getInstance(path.join(tempDir, 'test.db')).migrate();
 });
 
 afterEach(() => {
+  resetPlugins();
   vi.unstubAllEnvs();
   SqliteAdapter.resetInstance();
   rmSync(tempDir, { recursive: true, force: true });
 });
 
-/** The pinned tool surface. Changing it is a deliberate, reviewed act. */
+/** The pinned default core tool surface (opt-in plugins extend this explicitly). */
 const EXPECTED_TOOLS = [
   // Core spec/plan/apply loop
   'hv_spec', 'hv_plan', 'hv_apply', 'hv_status', 'hv_inspect', 'hv_import', 'hv_destroy',
@@ -44,8 +51,6 @@ const EXPECTED_TOOLS = [
   'hv_secrets',
   // CI
   'hv_ci_status', 'hv_ci_trigger',
-  // App Store / iOS
-  'hv_appstore_status', 'hv_appstore_submit',
   // DevX
   'hv_runs', 'hv_review_wait',
   // Hypervibe cloud
@@ -427,5 +432,34 @@ describe('server tool surface', () => {
     }
     await client.close();
     await server.close();
+  });
+
+  it('adds App Store Connect tools and guidance only when @hypervibe/plugin-appstoreconnect is installed', async () => {
+    await registerAppStorePluginForTest();
+    try {
+      const { client, server } = await makeClient();
+      try {
+        const names = (await client.listTools()).tools.map((tool) => tool.name).sort();
+        expect(names).toEqual([...EXPECTED_TOOLS, 'hv_appstore_status', 'hv_appstore_submit'].sort());
+        const guidance = await client.readResource({ uri: 'hypervibe://guidance' });
+        const text = guidance.contents.map((item) => ('text' in item ? item.text : '')).join('\n');
+        expect(text).toContain('@hypervibe/plugin-appstoreconnect');
+        expect(text).toContain('hv_appstore_status');
+      } finally {
+        await client.close();
+        await server.close();
+      }
+    } finally {
+      unregisterAppStorePluginForTest();
+    }
+
+    const { client: cleanClient, server: cleanServer } = await makeClient();
+    try {
+      const cleanNames = (await cleanClient.listTools()).tools.map((tool) => tool.name).sort();
+      expect(cleanNames).toEqual(EXPECTED_TOOLS);
+    } finally {
+      await cleanClient.close();
+      await cleanServer.close();
+    }
   });
 });

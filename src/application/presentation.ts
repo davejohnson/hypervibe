@@ -40,8 +40,6 @@ export interface CommandPresentation {
 type DataRecord = Record<string, unknown>;
 
 const COMMAND_PRESENTATION = {
-  hv_appstore_status: { label: 'APP STORE STATUS' },
-  hv_appstore_submit: { label: 'APP STORE SUBMIT' },
   hv_runs: { label: 'RUNS' },
   hv_review_wait: { label: 'PLAN APPROVAL' },
   hv_secrets: { label: 'SECRETS' },

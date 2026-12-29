@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { AppStoreConnectAdapter } from '../appstoreconnect.adapter.js';
+import { AppStoreConnectAdapter } from '../src/appstoreconnect.adapter.js';
 
 // #291: App Store Connect pages its lists and returns links.next. An app, tester or
 // capability on a later page exists; a first page alone cannot prove it is missing.

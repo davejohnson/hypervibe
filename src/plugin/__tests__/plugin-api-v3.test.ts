@@ -18,24 +18,30 @@ import {
 import {
   applyIosActionThroughRegistry,
   planIosThroughRegistry,
-  registerBuiltinIosIntegration,
+  registerPluginIosIntegration,
   resolveAppStoreCiSecretsThroughRegistry,
   resolveAppStoreSubmissionClientThroughRegistry,
+  unregisterPluginIosIntegration,
 } from '../../domain/registry/ios-integration.registry.js';
 import { providerRegistry } from '../../domain/registry/provider.registry.js';
-import { registerBuiltinAppStoreBridge } from '../../domain/services/appstore-builtin-bridge.js';
+import { getConnectionGuidance } from '../../domain/services/connection-guidance.js';
 import { environmentSpecSchema, projectSpecSchema } from '../../domain/spec/spec.schema.js';
+import { SpecStore } from '../../domain/spec/spec.store.js';
 import {
   createPluginIosApplyContext,
   createPluginIosPlanContext,
   createPluginReadContext,
   definePlugin,
   getPluginCommand,
+  installPlugin,
+  loadConfiguredPlugins,
   registerPlugin,
+  removePlugin,
   resetPlugins,
   unregisterPlugin,
   type HypervibePlugin,
 } from '../index.js';
+import { registerAppStorePluginForTest } from '../../test/appstore-plugin-fixture.js';
 
 let directory: string;
 
@@ -46,12 +52,10 @@ beforeEach(() => {
   SqliteAdapter.resetInstance();
   SqliteAdapter.getInstance(path.join(directory, 'state.db')).migrate();
   resetPlugins();
-  registerBuiltinAppStoreBridge();
 });
 
 afterEach(() => {
   resetPlugins();
-  registerBuiltinAppStoreBridge();
   vi.restoreAllMocks();
   vi.unstubAllEnvs();
   SqliteAdapter.resetInstance();
@@ -329,7 +333,7 @@ describe('Plugin API v3: iOS action validation, scoped contexts, and missing-plu
 
     // Rejects wrong bundle ID before dispatching applyAction to any integration
     const applySpy = vi.fn(async () => ({ success: true, message: 'should not run' }));
-    registerBuiltinIosIntegration({
+    registerPluginIosIntegration({
       owner: 'spy',
       plan: async () => ({
         actions: [{
@@ -346,46 +350,50 @@ describe('Plugin API v3: iOS action validation, scoped contexts, and missing-plu
       ciSecrets: () => ({ secrets: [{ name: 'APP_STORE_CONNECT_KEY_ID', value: 'only-one' }], error: 'incomplete' }),
       submissionClient: () => ({ error: 'missing', connectionMissing: true }),
     });
-    const ctx = createCommandContext();
-    const project = ctx.repos.projects.create({ name: 'bundle-check', defaultPlatform: 'railway' });
-    const envSpec = environmentSpecSchema.parse({
-      hosting: { provider: 'railway' },
-      deploy: { strategy: 'branch', branch: 'main', trigger: 'ci' },
-      services: { web: {} },
-      ios: {
-        bundleId: 'com.example.app',
-        testflight: { groups: { staging: {} } },
-        release: {
-          services: ['web'],
-          build: { command: 'fastlane ios', ipaPath: 'app.ipa', requiredSecrets: [] },
-          signing: { provider: 'project' },
-          testflight: { groups: ['staging'] },
+    try {
+      const ctx = createCommandContext();
+      const project = ctx.repos.projects.create({ name: 'bundle-check', defaultPlatform: 'railway' });
+      const envSpec = environmentSpecSchema.parse({
+        hosting: { provider: 'railway' },
+        deploy: { strategy: 'branch', branch: 'main', trigger: 'ci' },
+        services: { web: {} },
+        ios: {
+          bundleId: 'com.example.app',
+          testflight: { groups: { staging: {} } },
+          release: {
+            services: ['web'],
+            build: { command: 'fastlane ios', ipaPath: 'app.ipa', requiredSecrets: [] },
+            signing: { provider: 'project' },
+            testflight: { groups: ['staging'] },
+          },
         },
-      },
-    });
-    await expect(planIosThroughRegistry({ project, environmentSpec: envSpec, environment: null }))
-      .rejects.toThrow(/does not match the current environment spec bundle ID/);
-    const applyMismatch = await applyIosActionThroughRegistry({
-      project,
-      envName: 'staging',
-      environmentSpec: envSpec,
-      action: {
-        id: 'ios:bundle-id:com.other.app',
-        type: 'create',
-        resource: { kind: 'ios', name: 'com.other.app', provider: 'appstoreconnect' },
-        verified: true,
-        reason: 'Wrong bundle',
-        metadata: { operation: IOS_OPERATIONS.bundleIdRegister, bundleId: 'com.other.app' },
-      },
-    });
-    expect(applyMismatch.success).toBe(false);
-    expect(applyMismatch.error).toMatch(/does not match the current environment spec bundle ID/);
-    expect(applySpy).not.toHaveBeenCalled();
-    // Error result must never leak partial secrets
-    expect(resolveAppStoreCiSecretsThroughRegistry({ environmentSpec: envSpec })).toEqual({
-      secrets: [],
-      error: 'incomplete',
-    });
+      });
+      await expect(planIosThroughRegistry({ project, environmentSpec: envSpec, environment: null }))
+        .rejects.toThrow(/does not match the current environment spec bundle ID/);
+      const applyMismatch = await applyIosActionThroughRegistry({
+        project,
+        envName: 'staging',
+        environmentSpec: envSpec,
+        action: {
+          id: 'ios:bundle-id:com.other.app',
+          type: 'create',
+          resource: { kind: 'ios', name: 'com.other.app', provider: 'appstoreconnect' },
+          verified: true,
+          reason: 'Wrong bundle',
+          metadata: { operation: IOS_OPERATIONS.bundleIdRegister, bundleId: 'com.other.app' },
+        },
+      });
+      expect(applyMismatch.success).toBe(false);
+      expect(applyMismatch.error).toMatch(/does not match the current environment spec bundle ID/);
+      expect(applySpy).not.toHaveBeenCalled();
+      // Error result must never leak partial secrets
+      expect(resolveAppStoreCiSecretsThroughRegistry({ environmentSpec: envSpec })).toEqual({
+        secrets: [],
+        error: 'incomplete',
+      });
+    } finally {
+      unregisterPluginIosIntegration('spy');
+    }
 
     // CI secret allowlist requires all three non-empty credentials (OWASP A10)
     expect(validateAppStoreCiSecrets([
@@ -460,181 +468,187 @@ describe('Plugin API v3: iOS action validation, scoped contexts, and missing-plu
     expect(ctx.repos.environments.findById(otherEnv.id)!.platformBindings.ios).toEqual({ appId: 'other-app-id' });
   });
 
-  it('fails closed without an iOS plugin and recovers across preflight, checklist, plan, apply, CI secrets, and submission once the plugin is registered', async () => {
-    const savedBuiltinProvider = providerRegistry.get('appstoreconnect');
-    registerBuiltinIosIntegration(undefined);
-    providerRegistry.unregister('appstoreconnect');
+  it('keeps unchanged ios specs readable without the plugin, fails closed across every seam, and recovers cleanly once @hypervibe/plugin-appstoreconnect is installed', async () => {
+    expect(providerRegistry.has('appstoreconnect')).toBe(false);
+    expect(getConnectionGuidance('appstoreconnect')).toBeUndefined();
 
-    try {
-      const ctx = createCommandContext();
-      const project = ctx.repos.projects.create({ name: 'ios-app', defaultPlatform: 'railway' });
-      const env = ctx.repos.environments.create({ projectId: project.id, name: 'staging' });
-      // Even if a verified App Store Connect credential is stored in SQLite, missing plugin must report plugin_missing.
-      const conn = ctx.repos.connections.create({
-        provider: 'appstoreconnect',
-        scope: 'com.example.app',
-        credentialsEncrypted: ctx.secretStore.encryptObject({ keyId: 'K1', issuerId: 'I1', privateKey: 'PK1' }),
-      });
-      ctx.repos.connections.updateStatus(conn.id, 'verified');
+    const ctx = createCommandContext();
+    const project = ctx.repos.projects.create({ name: 'ios-app', defaultPlatform: 'railway' });
+    const env = ctx.repos.environments.create({ projectId: project.id, name: 'staging' });
+    // Even if a verified App Store Connect credential is stored in SQLite, missing plugin must report plugin_missing.
+    const conn = ctx.repos.connections.create({
+      provider: 'appstoreconnect',
+      scope: 'com.example.app',
+      credentialsEncrypted: ctx.secretStore.encryptObject({ keyId: 'K1', issuerId: 'I1', privateKey: 'PK1' }),
+    });
+    ctx.repos.connections.updateStatus(conn.id, 'verified');
 
-      const envSpec = environmentSpecSchema.parse({
-        hosting: { provider: 'railway' },
-        deploy: { strategy: 'branch', branch: 'main', trigger: 'ci' },
-        services: { web: {} },
-        ios: {
-          bundleId: 'com.example.app',
-          appName: 'Example',
-          testflight: { groups: { staging: {} } },
-          release: {
-            services: ['web'],
-            build: { command: 'bundle exec fastlane ios release', ipaPath: 'app.ipa', requiredSecrets: [] },
-            signing: { provider: 'project' },
-            testflight: { groups: ['staging'] },
-          },
+    const envSpec = environmentSpecSchema.parse({
+      hosting: { provider: 'railway' },
+      deploy: { strategy: 'branch', branch: 'main', trigger: 'ci' },
+      services: { web: {} },
+      ios: {
+        bundleId: 'com.example.app',
+        appName: 'Example',
+        testflight: { groups: { staging: {} } },
+        release: {
+          services: ['web'],
+          build: { command: 'bundle exec fastlane ios release', ipaPath: 'app.ipa', requiredSecrets: [] },
+          signing: { provider: 'project' },
+          testflight: { groups: ['staging'] },
         },
-      });
-      const spec = projectSpecSchema.parse({
-        version: 1,
-        project: project.name,
-        environments: { staging: envSpec },
-      });
+      },
+    });
+    const spec = projectSpecSchema.parse({
+      version: 1,
+      project: project.name,
+      environments: { staging: envSpec },
+    });
+    new SpecStore().replace(project, spec);
 
-      const preflight = new PlanService().preflight(envSpec, 'staging', spec);
-      expect(preflight).toContainEqual(expect.objectContaining({
-        category: 'prerequisite',
-        provider: 'appstoreconnect',
-        reason: expect.stringContaining(`hypervibe plugin add ${APPSTORE_PLUGIN_PACKAGE}`),
-      }));
+    // Unchanged existing spec declaring ios remains readable through hv_spec without the plugin
+    const registryWithoutPlugin = createCommandRegistry(ctx);
+    const readSpec = await registryWithoutPlugin.execute('hv_spec', { project: project.name });
+    expect(readSpec.ok).toBe(true);
+    expect(registryWithoutPlugin.get('hv_appstore_status')).toBeUndefined();
+    expect(registryWithoutPlugin.get('hv_appstore_submit')).toBeUndefined();
 
-      const checklist = requiredConnectionChecklist(ctx, spec);
-      expect(checklist.required).toContainEqual(expect.objectContaining({
-        provider: 'appstoreconnect',
-        status: 'plugin_missing',
-        guidance: expect.stringContaining(`hypervibe plugin add ${APPSTORE_PLUGIN_PACKAGE}`),
-      }));
-      expect(checklist.missing).toContainEqual(expect.objectContaining({
-        provider: 'appstoreconnect',
-        status: 'plugin_missing',
-      }));
+    const preflight = new PlanService().preflight(envSpec, 'staging', spec);
+    expect(preflight).toContainEqual(expect.objectContaining({
+      category: 'prerequisite',
+      provider: 'appstoreconnect',
+      reason: expect.stringContaining(`hypervibe plugin add ${APPSTORE_PLUGIN_PACKAGE}`),
+    }));
 
-      const planned = await planIosThroughRegistry({ project, environmentSpec: envSpec, environment: env });
-      expect(planned.actions).toEqual([]);
-      expect(planned.warnings[0]).toContain(`hypervibe plugin add ${APPSTORE_PLUGIN_PACKAGE}`);
+    const checklist = requiredConnectionChecklist(ctx, spec);
+    expect(checklist.required).toContainEqual(expect.objectContaining({
+      provider: 'appstoreconnect',
+      status: 'plugin_missing',
+      guidance: expect.stringContaining(`hypervibe plugin add ${APPSTORE_PLUGIN_PACKAGE}`),
+    }));
+    expect(checklist.missing).toContainEqual(expect.objectContaining({
+      provider: 'appstoreconnect',
+      status: 'plugin_missing',
+    }));
 
-      const action = {
-        id: 'ios:bundle-id:com.example.app',
-        type: 'create' as const,
-        resource: { kind: 'ios' as const, name: 'com.example.app', provider: 'appstoreconnect' },
-        verified: true,
-        reason: 'Register',
-        metadata: { operation: IOS_OPERATIONS.bundleIdRegister, bundleId: 'com.example.app' },
-      };
-      const applied = await applyIosActionThroughRegistry({
-        project,
-        envName: 'staging',
-        environmentSpec: envSpec,
-        action,
-      });
-      expect(applied).toMatchObject({
-        success: false,
-        status: 'blocked',
-        error: expect.stringContaining(`hypervibe plugin add ${APPSTORE_PLUGIN_PACKAGE}`),
-      });
+    const planned = await planIosThroughRegistry({ project, environmentSpec: envSpec, environment: env });
+    expect(planned.actions).toEqual([]);
+    expect(planned.warnings[0]).toContain(`hypervibe plugin add ${APPSTORE_PLUGIN_PACKAGE}`);
 
-      const ciSecrets = resolveAppStoreCiSecretsThroughRegistry({ environmentSpec: envSpec });
-      expect(ciSecrets.secrets).toEqual([]);
-      expect(ciSecrets.error).toContain(`hypervibe plugin add ${APPSTORE_PLUGIN_PACKAGE}`);
+    const action = {
+      id: 'ios:bundle-id:com.example.app',
+      type: 'create' as const,
+      resource: { kind: 'ios' as const, name: 'com.example.app', provider: 'appstoreconnect' },
+      verified: true,
+      reason: 'Register',
+      metadata: { operation: IOS_OPERATIONS.bundleIdRegister, bundleId: 'com.example.app' },
+    };
+    const applied = await applyIosActionThroughRegistry({
+      project,
+      envName: 'staging',
+      environmentSpec: envSpec,
+      action,
+    });
+    expect(applied).toMatchObject({
+      success: false,
+      status: 'blocked',
+      error: expect.stringContaining(`hypervibe plugin add ${APPSTORE_PLUGIN_PACKAGE}`),
+    });
 
-      const submission = resolveAppStoreSubmissionClientThroughRegistry('com.example.app');
-      expect(submission).toMatchObject({
-        pluginMissing: true,
-        error: expect.stringContaining(`hypervibe plugin add ${APPSTORE_PLUGIN_PACKAGE}`),
-      });
+    const ciSecrets = resolveAppStoreCiSecretsThroughRegistry({ environmentSpec: envSpec });
+    expect(ciSecrets.secrets).toEqual([]);
+    expect(ciSecrets.error).toContain(`hypervibe plugin add ${APPSTORE_PLUGIN_PACKAGE}`);
 
-      // Recovery: install/register the App Store Connect API v3 plugin and verify every seam succeeds.
-      registerPlugin(definePlugin({
-        apiVersion: 3,
-        name: APPSTORE_PLUGIN_PACKAGE,
-        version: '1.0.0',
-        description: 'App Store Connect recovery test plugin',
-        providers: [{
-          name: 'appstoreconnect',
-          displayName: 'App Store Connect',
-          category: 'appstore',
-          credentialsSchema: z.object({ keyId: z.string(), issuerId: z.string(), privateKey: z.string() }),
-          factory: () => ({}),
-          guidance: {
-            setupMethod: 'manual',
-            displayName: 'App Store Connect',
-            tokenType: 'API key',
-            setupUrl: 'https://appstoreconnect.apple.com',
-            permissions: ['App Manager'],
-            credentialExample: 'hv_connections provider="appstoreconnect" action="connect"',
-          },
-        }],
-        iosIntegration: {
-          provider: 'appstoreconnect',
-          packageName: APPSTORE_PLUGIN_PACKAGE,
-          plan: async (planCtx) => {
-            expect('mergeIosBindings' in planCtx).toBe(false);
-            return { actions: [action], warnings: [] };
-          },
-          applyAction: async (applyCtx) => {
-            applyCtx.mergeIosBindings((cur) => ({ ...cur, bundleIdResourceId: 'recovered-bid' }));
-            return { success: true, message: 'Recovered apply' };
-          },
-          ciSecrets: () => ({
-            secrets: [
-              { name: 'APP_STORE_CONNECT_KEY_ID', value: 'K1' },
-              { name: 'APP_STORE_CONNECT_ISSUER_ID', value: 'I1' },
-              { name: 'APP_STORE_CONNECT_PRIVATE_KEY', value: 'PK1' },
-            ],
-          }),
-          submissionClient: () => ({
-            client: {
-              findAppByBundleId: async () => ({ id: 'app-1', bundleId: 'com.example.app', name: 'Example' }),
-              getEditableAppStoreVersion: async () => null,
-              getAppStoreVersionBuild: async () => null,
-              submitForReview: async () => ({ reviewSubmission: { id: 'sub-1', state: 'WAITING_FOR_REVIEW' }, reusedExistingSubmission: false }),
-            },
-          }),
-        },
-      }));
+    const submission = resolveAppStoreSubmissionClientThroughRegistry('com.example.app');
+    expect(submission).toMatchObject({
+      pluginMissing: true,
+      error: expect.stringContaining(`hypervibe plugin add ${APPSTORE_PLUGIN_PACKAGE}`),
+    });
 
-      const recoveredPreflight = new PlanService().preflight(envSpec, 'staging', spec);
-      expect(recoveredPreflight.some((block) => block.category === 'prerequisite' && block.provider === 'appstoreconnect')).toBe(false);
+    // Recovery: register the real @hypervibe/plugin-appstoreconnect plugin and verify every seam succeeds.
+    const { AppStoreConnectAdapter } = await registerAppStorePluginForTest();
+    expect(providerRegistry.has('appstoreconnect')).toBe(true);
+    expect(getConnectionGuidance('appstoreconnect')?.setupUrl).toBe('https://appstoreconnect.apple.com/access/integrations/api');
 
-      const recoveredChecklist = requiredConnectionChecklist(ctx, spec);
-      expect(recoveredChecklist.required).toContainEqual(expect.objectContaining({
-        provider: 'appstoreconnect',
-        status: 'verified',
-      }));
+    vi.spyOn(AppStoreConnectAdapter.prototype, 'findBundleIdByIdentifier').mockResolvedValue(null);
+    vi.spyOn(AppStoreConnectAdapter.prototype, 'findAppByBundleId').mockResolvedValue({ id: 'app-1', bundleId: 'com.example.app', name: 'Example' });
+    vi.spyOn(AppStoreConnectAdapter.prototype, 'listBetaGroups').mockResolvedValue([]);
+    vi.spyOn(AppStoreConnectAdapter.prototype, 'registerBundleId').mockResolvedValue({
+      id: 'recovered-bid',
+      identifier: 'com.example.app',
+      name: 'Example',
+      platform: 'IOS',
+    });
 
-      const recoveredPlan = await planIosThroughRegistry({ project, environmentSpec: envSpec, environment: env });
-      expect(recoveredPlan.actions).toHaveLength(1);
-      expect(recoveredPlan.warnings).toEqual([]);
+    const recoveredPreflight = new PlanService().preflight(envSpec, 'staging', spec);
+    expect(recoveredPreflight.some((block) => block.category === 'prerequisite' && block.provider === 'appstoreconnect')).toBe(false);
 
-      const recoveredApply = await applyIosActionThroughRegistry({
-        project,
-        envName: 'staging',
-        environmentSpec: envSpec,
-        action,
-      });
-      expect(recoveredApply).toMatchObject({ success: true, message: 'Recovered apply' });
-      expect(ctx.repos.environments.findById(env.id)!.platformBindings.ios).toMatchObject({ bundleIdResourceId: 'recovered-bid' });
+    const recoveredChecklist = requiredConnectionChecklist(ctx, spec);
+    expect(recoveredChecklist.required).toContainEqual(expect.objectContaining({
+      provider: 'appstoreconnect',
+      status: 'verified',
+    }));
 
-      const recoveredCiSecrets = resolveAppStoreCiSecretsThroughRegistry({ environmentSpec: envSpec });
-      expect(recoveredCiSecrets.error).toBeUndefined();
-      expect(recoveredCiSecrets.secrets).toHaveLength(3);
+    const recoveredPlan = await planIosThroughRegistry({ project, environmentSpec: envSpec, environment: env });
+    expect(recoveredPlan.actions.length).toBeGreaterThan(0);
+    expect(recoveredPlan.warnings).toEqual([]);
 
-      const recoveredSubmission = resolveAppStoreSubmissionClientThroughRegistry('com.example.app');
-      expect('client' in recoveredSubmission).toBe(true);
-    } finally {
-      unregisterPlugin(APPSTORE_PLUGIN_PACKAGE);
-      if (savedBuiltinProvider && !providerRegistry.has('appstoreconnect')) {
-        providerRegistry.register(savedBuiltinProvider);
-      }
-      registerBuiltinAppStoreBridge();
-    }
+    const recoveredApply = await applyIosActionThroughRegistry({
+      project,
+      envName: 'staging',
+      environmentSpec: envSpec,
+      action,
+    });
+    expect(recoveredApply).toMatchObject({ success: true });
+    expect(ctx.repos.environments.findById(env.id)!.platformBindings.ios).toMatchObject({ bundleIdResourceId: 'recovered-bid' });
+
+    const recoveredCiSecrets = resolveAppStoreCiSecretsThroughRegistry({ environmentSpec: envSpec });
+    expect(recoveredCiSecrets.error).toBeUndefined();
+    expect(recoveredCiSecrets.secrets).toHaveLength(3);
+
+    const recoveredSubmission = resolveAppStoreSubmissionClientThroughRegistry('com.example.app');
+    expect('client' in recoveredSubmission).toBe(true);
+
+    // Mid-plan removal: removing the plugin after planning fails closed before apply runs any mutation
+    const registerSpy = vi.mocked(AppStoreConnectAdapter.prototype.registerBundleId);
+    registerSpy.mockClear();
+    expect(unregisterPlugin(APPSTORE_PLUGIN_PACKAGE)).toBe(true);
+    const applyAfterRemoval = await applyIosActionThroughRegistry({
+      project,
+      envName: 'staging',
+      environmentSpec: envSpec,
+      action: recoveredPlan.actions[0]!,
+    });
+    expect(applyAfterRemoval).toMatchObject({
+      success: false,
+      status: 'blocked',
+      error: expect.stringContaining(`hypervibe plugin add ${APPSTORE_PLUGIN_PACKAGE}`),
+    });
+    expect(registerSpy).not.toHaveBeenCalled();
+  });
+
+  it('installs, loads, exposes commands, and cleanly removes the built plugins/appstoreconnect package', async () => {
+    const pluginDir = path.resolve(process.cwd(), 'plugins/appstoreconnect');
+    const installed = await installPlugin(pluginDir, { dataDir: directory });
+    expect(installed.name).toBe(APPSTORE_PLUGIN_PACKAGE);
+
+    resetPlugins();
+    const loaded = await loadConfiguredPlugins({ dataDir: directory });
+    expect(loaded.loaded.map((plugin) => plugin.name)).toContain(APPSTORE_PLUGIN_PACKAGE);
+    expect(loaded.failed).toEqual([]);
+    expect(providerRegistry.has('appstoreconnect')).toBe(true);
+    expect(getPluginCommand('hv_appstore_status')?.command.access).toBe('read');
+    expect(getPluginCommand('hv_appstore_submit')?.command.access).toBe('write');
+
+    const registry = createCommandRegistry(createCommandContext());
+    expect(registry.get('hv_appstore_status')?.access).toBe('read');
+    expect(registry.get('hv_appstore_submit')?.access).toBe('write');
+
+    const removed = await removePlugin(APPSTORE_PLUGIN_PACKAGE, { dataDir: directory });
+    expect(removed.removed).toBe(true);
+    expect(providerRegistry.has('appstoreconnect')).toBe(false);
+    expect(getPluginCommand('hv_appstore_status')).toBeUndefined();
+    const afterRemoval = await registry.execute('hv_appstore_status', { appIdentifier: 'com.example.app' });
+    expect(afterRemoval).toMatchObject({ ok: false, error: { code: 'UNSUPPORTED' } });
   });
 });

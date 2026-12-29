@@ -29,8 +29,14 @@ import { PublicDnsClient } from '../../../adapters/dns/public-dns.client.js';
 import { ConvergeExecutor, orderActions } from '../converge.executor.js';
 import { getSecretStore } from '../../../adapters/secrets/secret-store.js';
 import { GitHubAdapter } from '../../../adapters/providers/github/github.adapter.js';
-import { AppStoreConnectAdapter } from '../../../adapters/providers/appstoreconnect/appstoreconnect.adapter.js';
-import { isIosAction } from '../../services/appstore-plan.service.js';
+import { isIosAction } from '../ios-action.contract.js';
+import {
+  loadAppStorePluginModule,
+  registerAppStorePluginForTest,
+  unregisterAppStorePluginForTest,
+} from '../../../test/appstore-plugin-fixture.js';
+
+const { AppStoreConnectAdapter } = await loadAppStorePluginModule();
 import { hashEnvValue, type ObservedState } from '../../ports/observe.port.js';
 import type { Project } from '../../entities/project.entity.js';
 import type { Environment } from '../../entities/environment.entity.js';
@@ -3784,6 +3790,14 @@ describe('PlanService.plan', () => {
 
   describe('iOS planning', () => {
     const BUNDLE = 'com.example.app';
+
+    beforeEach(async () => {
+      await registerAppStorePluginForTest();
+    });
+
+    afterEach(() => {
+      unregisterAppStorePluginForTest();
+    });
 
     function replaceSpecWithIos() {
       new SpecStore().replace(project, {

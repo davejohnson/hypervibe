@@ -61,6 +61,7 @@ export {
 } from './registry.js';
 
 export {
+  PLUGIN_SDK,
   getPluginInventory,
   installPlugin,
   isLocalPathSpecifier,

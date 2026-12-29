@@ -7,19 +7,22 @@ import { apiReleaseArtifactPrefix } from '../../domain/services/api-release-work
 import { tmpdir } from 'os';
 import path from 'path';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
-import { createMcpCommandRegistrar } from '../../interfaces/mcp/adapter.js';
+import { registerCommandRegistry } from '../../interfaces/mcp/adapter.js';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { SqliteAdapter } from '../../adapters/db/sqlite.adapter.js';
 import { ConnectionRepository } from '../../adapters/db/repositories/connection.repository.js';
 import { AuditRepository } from '../../adapters/db/repositories/audit.repository.js';
 import { getSecretStore } from '../../adapters/secrets/secret-store.js';
-import { AppStoreConnectAdapter } from '../../adapters/providers/appstoreconnect/appstoreconnect.adapter.js';
 import { GitHubAdapter } from '../../adapters/providers/github/github.adapter.js';
 import { ProjectRepository } from '../../adapters/db/repositories/project.repository.js';
 import { SpecStore } from '../../domain/spec/spec.store.js';
 import { createToolContext } from '../../application/context.js';
-import { registerHvAppstoreTools } from '../hv-appstore.tools.js';
+import { createCommandRegistry } from '../../application/commands.js';
+import { resetPlugins } from '../../plugin/index.js';
+import { loadAppStorePluginModule, registerAppStorePluginForTest } from '../../test/appstore-plugin-fixture.js';
+
+const { AppStoreConnectAdapter } = await loadAppStorePluginModule();
 import '../../adapters/providers/railway/railway.adapter.js';
 import { EnvironmentRepository } from '../../adapters/db/repositories/environment.repository.js';
 import { resolveManagedWorkflowContract, workflowFiles } from '../../domain/services/ci-deploy.service.js';
@@ -31,13 +34,16 @@ import { extractGitHubScript, installReleaseEvidenceValidator, releaseEvidenceVa
 
 let tempDir: string;
 
-beforeEach(() => {
+beforeEach(async () => {
+  resetPlugins();
+  await registerAppStorePluginForTest();
   SqliteAdapter.resetInstance();
   tempDir = mkdtempSync(path.join(tmpdir(), 'hypervibe-hv-appstore-'));
   SqliteAdapter.getInstance(path.join(tempDir, 'test.db')).migrate();
 });
 
 afterEach(() => {
+  resetPlugins();
   vi.restoreAllMocks();
   SqliteAdapter.resetInstance();
   rmSync(tempDir, { recursive: true, force: true });
@@ -223,7 +229,7 @@ function seedConnection(options: {
 
 async function makeClient() {
   const server = new McpServer({ name: 'hv-appstore-test', version: '1.0.0' });
-  registerHvAppstoreTools(createMcpCommandRegistrar(server), createToolContext());
+  registerCommandRegistry(server, createCommandRegistry(createToolContext()));
   const client = new Client({ name: 'hv-appstore-test-client', version: '1.0.0' });
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
   await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);

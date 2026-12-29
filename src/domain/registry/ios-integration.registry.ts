@@ -46,7 +46,6 @@ export interface IosIntegrationHandler {
 }
 
 let pluginIosIntegration: IosIntegrationHandler | undefined;
-let builtinIosIntegration: IosIntegrationHandler | undefined;
 
 export function registerPluginIosIntegration(handler: IosIntegrationHandler): void {
   if (pluginIosIntegration) {
@@ -61,17 +60,12 @@ export function unregisterPluginIosIntegration(owner: string): void {
   }
 }
 
-/** Built-in fallback bridge used while App Store Connect is transitioning to an opt-in plugin. */
-export function registerBuiltinIosIntegration(handler: IosIntegrationHandler | undefined): void {
-  builtinIosIntegration = handler;
-}
-
 export function getActiveIosIntegration(): IosIntegrationHandler | undefined {
-  return pluginIosIntegration ?? builtinIosIntegration;
+  return pluginIosIntegration;
 }
 
 export function hasActiveIosIntegration(): boolean {
-  return Boolean(pluginIosIntegration ?? builtinIosIntegration);
+  return Boolean(pluginIosIntegration);
 }
 
 export async function planIosThroughRegistry(params: {

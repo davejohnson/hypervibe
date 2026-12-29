@@ -9,11 +9,6 @@
     "src/domain/plan/plan.service.ts -> src/adapters/secrets/secret-store",
     "src/domain/services/adapter.factory.ts -> src/adapters/db/repositories/connection.repository",
     "src/domain/services/adapter.factory.ts -> src/adapters/secrets/secret-store",
-    "src/domain/services/appstore-ops.service.ts -> src/adapters/db/repositories/connection.repository",
-    "src/domain/services/appstore-ops.service.ts -> src/adapters/providers/appstoreconnect/appstoreconnect.adapter",
-    "src/domain/services/appstore-ops.service.ts -> src/adapters/secrets/secret-store",
-    "src/domain/services/appstore-plan.service.ts -> src/adapters/db/repositories/environment.repository",
-    "src/domain/services/appstore-plan.service.ts -> src/adapters/providers/appstoreconnect/appstoreconnect.adapter",
     "src/domain/services/bootstrap.service.ts -> src/adapters/db/repositories/environment.repository",
     "src/domain/services/bootstrap.service.ts -> src/adapters/db/repositories/service.repository",
     "src/domain/services/ci-deploy.service.ts -> src/adapters/db/repositories/connection.repository",
@@ -140,6 +135,7 @@
   "presentation-imports-provider": [
     "src/presentation/plan-report-links.ts -> src/adapters/providers/aws/aws-account-id"
   ],
+  "shared-database-internals": [],
   "railway-dependency": [
     "src/application/hosted/providers.ts -> src/adapters/providers/railway/railway.adapter",
     "src/application/migrate.ts -> src/adapters/providers/railway/railway.adapter",
@@ -149,6 +145,7 @@
     "src/domain/services/import.service.ts -> src/adapters/providers/railway/railway-inspection.driver",
     "src/domain/services/import.service.ts -> src/adapters/providers/railway/railway.adapter"
   ],
+  "core-imports-appstoreconnect": [],
   "engine-name-branch": [],
   "cloud-api-outside-adapters": [
     "src/domain/services/cloud-prepare.execute.ts -> googleapis.com",

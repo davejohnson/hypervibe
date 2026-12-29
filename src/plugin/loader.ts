@@ -31,7 +31,7 @@ import { definePlugin, type HypervibePlugin, type HypervibePluginSdk } from './t
 
 const execFileAsync = promisify(execFile);
 
-const PLUGIN_SDK: HypervibePluginSdk = {
+export const PLUGIN_SDK: HypervibePluginSdk = {
   z,
   definePlugin,
   escapeHtml,

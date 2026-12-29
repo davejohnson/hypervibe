@@ -1,29 +1,36 @@
-import { EnvironmentRepository } from '../../adapters/db/repositories/environment.repository.js';
+import type {
+  HypervibePluginIosIntegration,
+  PluginIosApplyContext,
+  PluginIosPlanContext,
+} from '@hypervibe/hypervibe/plugin';
 import type {
   AppStoreBetaGroup,
   AppStoreConnectAdapter,
-} from '../../adapters/providers/appstoreconnect/appstoreconnect.adapter.js';
-import type { Environment } from '../entities/environment.entity.js';
-import type { Project } from '../entities/project.entity.js';
-import type { EnvironmentSpec, IosSpec, IosTestflightGroupSpec } from '../spec/spec.schema.js';
-import type { PlanAction, PlanFieldDiff } from '../plan/plan.types.js';
-import { IOS_OPERATIONS, isIosAction } from '../plan/ios-action.contract.js';
-import { addTestersToGroup, getAppStoreConnectAdapter } from './appstore-ops.service.js';
+} from './appstoreconnect.adapter.js';
+import { addTestersToGroup, resolveAppStoreConnectAdapter } from './appstore-ops.js';
 
-export { IOS_OPERATIONS, isIosAction };
+export const IOS_OPERATIONS = {
+  bundleIdRegister: 'iosBundleIdRegister',
+  capabilitiesEnable: 'iosCapabilitiesEnable',
+  appRecord: 'iosAppRecord',
+  betaGroupEnsure: 'iosBetaGroupEnsure',
+  groupTestersEnsure: 'iosGroupTestersEnsure',
+} as const;
 
-/**
- * Planner + apply handlers for the per-environment `ios` spec section:
- * bundle ID + capabilities, the App Store app record, and TestFlight beta
- * groups with tester membership. Follows the two-function contract of
- * domain-registration.service.ts: planIos -> actions dispatched at apply
- * time by metadata.operation via applyIosAction.
- *
- * Convergence is additive-only: capabilities are never disabled and testers
- * are never removed; live extras are reported as unmanaged.
- */
+const IOS_OPERATION_SET: ReadonlySet<string> = new Set<string>(Object.values(IOS_OPERATIONS));
 
-const envRepo = new EnvironmentRepository();
+type PlanParams = Parameters<HypervibePluginIosIntegration['plan']>[1];
+type ApplyParams = Parameters<HypervibePluginIosIntegration['applyAction']>[1];
+type PlanAction = ApplyParams['action'];
+type PlanFieldDiff = NonNullable<PlanAction['diff']>[number];
+type EnvironmentSpec = PlanParams['environmentSpec'];
+type IosSpec = NonNullable<EnvironmentSpec['ios']>;
+type IosTestflightGroupSpec = NonNullable<IosSpec['testflight']>['groups'][string];
+
+export function isIosAction(action: PlanAction): boolean {
+  const operation = action.metadata?.operation;
+  return typeof operation === 'string' && IOS_OPERATION_SET.has(operation);
+}
 
 export interface ObservedIos {
   bundleId: { id: string; identifier: string; name: string; platform: string } | null;
@@ -46,8 +53,8 @@ function asRecord(value: unknown): Record<string, unknown> | null {
   return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : null;
 }
 
-export function parseIosBindings(environment: Environment | null): IosBindings {
-  const ios = asRecord(environment?.platformBindings?.ios);
+export function parseIosBindings(raw: Record<string, unknown> | null | undefined): IosBindings {
+  const ios = asRecord(raw);
   return (ios ?? {}) as IosBindings;
 }
 
@@ -191,18 +198,21 @@ function unverifiedDesiredActions(spec: IosSpec, appName: string): PlanAction[] 
   }));
 }
 
-export async function planIos(params: {
-  project: Project;
-  environmentSpec: EnvironmentSpec;
-  environment: Environment | null;
-}): Promise<{ actions: PlanAction[]; warnings: string[] }> {
+export function matchProfileGuidance(bundleId: string, branch: string, capabilities: string[]): string {
+  return `Check the App Store signing profile for ${bundleId} after changes to ${capabilities.join(', ')}. If it lacks these entitlements, use write access to the signing repository and run fastlane match appstore --app_identifier ${bundleId} --force --git_branch=${branch}. CI uses read-only access.`;
+}
+
+export async function planIos(
+  ctx: PluginIosPlanContext,
+  params: PlanParams
+): Promise<{ actions: PlanAction[]; warnings: string[] }> {
   const spec = params.environmentSpec.ios;
   if (!spec) {
     return { actions: [], warnings: [] };
   }
   const appName = spec.appName ?? params.project.name;
 
-  const adapterResult = getAppStoreConnectAdapter(spec.bundleId);
+  const adapterResult = resolveAppStoreConnectAdapter(ctx, spec.bundleId);
   if ('error' in adapterResult) {
     return {
       actions: [],
@@ -273,8 +283,8 @@ export async function planIos(params: {
 
   const signing = spec.release?.signing;
   if (signing?.provider === 'match') {
-    const pending = actions.find(action => action.metadata?.operation === IOS_OPERATIONS.capabilitiesEnable)?.metadata?.missingCapabilities as string[] | undefined;
-    const changed = parseIosBindings(params.environment).profileReview;
+    const pending = actions.find((action) => action.metadata?.operation === IOS_OPERATIONS.capabilitiesEnable)?.metadata?.missingCapabilities as string[] | undefined;
+    const changed = parseIosBindings(ctx.readIosBindings()).profileReview;
     const capabilities = pending?.length ? pending : changed?.bundleId === spec.bundleId ? changed.capabilities : [];
     if (capabilities.length) warnings.push(matchProfileGuidance(spec.bundleId, signing.gitBranch, capabilities));
   }
@@ -392,26 +402,10 @@ export async function planIos(params: {
   return { actions, warnings };
 }
 
-export function matchProfileGuidance(bundleId: string, branch: string, capabilities: string[]): string {
-  return `Check the App Store signing profile for ${bundleId} after changes to ${capabilities.join(', ')}. If it lacks these entitlements, use write access to the signing repository and run fastlane match appstore --app_identifier ${bundleId} --force --git_branch=${branch}. CI uses read-only access.`;
-}
-
-function persistIosBindings(environmentId: string, patch: (current: IosBindings) => IosBindings): void {
-  const environment = envRepo.findById(environmentId);
-  if (!environment) return;
-  const current = parseIosBindings(environment);
-  const next = patch(current);
-  envRepo.updatePlatformBindings(environmentId, {
-    ios: { ...next, updatedAt: new Date().toISOString() } as unknown as Record<string, unknown>,
-  });
-}
-
-export async function applyIosAction(params: {
-  project: Project;
-  envName: string;
-  environmentSpec: EnvironmentSpec;
-  action: PlanAction;
-}): Promise<{ success: boolean; message: string; error?: string; data?: Record<string, unknown> }> {
+export async function applyIosAction(
+  ctx: PluginIosApplyContext,
+  params: ApplyParams
+): Promise<{ success: boolean; status?: 'pending' | 'blocked'; message: string; error?: string; data?: Record<string, unknown> }> {
   const spec = params.environmentSpec.ios;
   if (!spec) {
     return { success: false, message: 'iOS action without ios spec', error: 'The spec no longer declares an ios section for this environment.' };
@@ -431,12 +425,11 @@ export async function applyIosAction(params: {
     };
   }
 
-  const adapterResult = getAppStoreConnectAdapter(spec.bundleId);
+  const adapterResult = resolveAppStoreConnectAdapter(ctx, spec.bundleId);
   if ('error' in adapterResult) {
     return { success: false, message: 'App Store Connect connection missing', error: adapterResult.error };
   }
   const adapter = adapterResult.adapter;
-  const environment = envRepo.findByProjectAndName(params.project.id, params.envName);
   const operation = String(params.action.metadata?.operation ?? '');
 
   try {
@@ -444,9 +437,7 @@ export async function applyIosAction(params: {
       case IOS_OPERATIONS.bundleIdRegister: {
         const existing = await adapter.findBundleIdByIdentifier(spec.bundleId);
         const bundle = existing ?? await adapter.registerBundleId(spec.bundleId, spec.appName ?? params.project.name, spec.platform);
-        if (environment) {
-          persistIosBindings(environment.id, (current) => ({ ...current, bundleIdResourceId: bundle.id }));
-        }
+        ctx.mergeIosBindings((current) => ({ ...current, bundleIdResourceId: bundle.id }));
         return {
           success: true,
           message: existing ? `Bundle ID ${spec.bundleId} already registered` : `Registered bundle ID ${spec.bundleId}`,
@@ -456,7 +447,7 @@ export async function applyIosAction(params: {
 
       case IOS_OPERATIONS.capabilitiesEnable: {
         const fromMetadata = params.action.metadata?.bundleIdResourceId;
-        const fromBindings = environment ? parseIosBindings(environment).bundleIdResourceId : undefined;
+        const fromBindings = parseIosBindings(ctx.readIosBindings()).bundleIdResourceId;
         let bundleIdResourceId = typeof fromMetadata === 'string' ? fromMetadata : fromBindings;
         if (!bundleIdResourceId) {
           const bundle = await adapter.findBundleIdByIdentifier(spec.bundleId);
@@ -471,10 +462,14 @@ export async function applyIosAction(params: {
         const result = await adapter.enableCapabilities(bundleIdResourceId, missing);
         const signing = spec.release?.signing;
         let profileGuidance: string | undefined;
-        if (environment && signing?.provider === 'match' && result.enabled.length) {
-          persistIosBindings(environment.id, current => {
-            const previous = current.profileReview?.bundleId === spec.bundleId ? current.profileReview.capabilities : [];
-            return { ...current, profileReview: { bundleId: spec.bundleId, capabilities: [...new Set([...previous, ...result.enabled])].sort() } };
+        if (signing?.provider === 'match' && result.enabled.length) {
+          ctx.mergeIosBindings((current) => {
+            const parsed = parseIosBindings(current);
+            const previous = parsed.profileReview?.bundleId === spec.bundleId ? parsed.profileReview.capabilities : [];
+            return {
+              ...current,
+              profileReview: { bundleId: spec.bundleId, capabilities: [...new Set([...previous, ...result.enabled])].sort() },
+            };
           });
           profileGuidance = matchProfileGuidance(spec.bundleId, signing.gitBranch, result.enabled);
         }
@@ -504,9 +499,7 @@ export async function applyIosAction(params: {
             error: `Apple provides no API to create app records. Create the app in App Store Connect (My Apps -> + -> New App) with bundle ID ${spec.bundleId}, then re-run hv_plan.`,
           };
         }
-        if (environment) {
-          persistIosBindings(environment.id, (current) => ({ ...current, appId: app.id }));
-        }
+        ctx.mergeIosBindings((current) => ({ ...current, appId: app.id }));
         return { success: true, message: `App record found (${app.name})`, data: { appId: app.id } };
       }
 
@@ -519,7 +512,7 @@ export async function applyIosAction(params: {
         const appIdFromMetadata = params.action.metadata?.appId;
         let appId = typeof appIdFromMetadata === 'string' ? appIdFromMetadata : undefined;
         if (!appId) {
-          appId = environment ? parseIosBindings(environment).appId : undefined;
+          appId = parseIosBindings(ctx.readIosBindings()).appId;
         }
         if (!appId) {
           const app = await adapter.findAppByBundleId(spec.bundleId);
@@ -552,18 +545,19 @@ export async function applyIosAction(params: {
           group = result.group;
           created = result.created;
         }
-        if (environment) {
-          persistIosBindings(environment.id, (current) => ({
+        ctx.mergeIosBindings((current) => {
+          const parsed = parseIosBindings(current);
+          return {
             ...current,
             appId,
             testflight: {
               groups: {
-                ...(current.testflight?.groups ?? {}),
+                ...(parsed.testflight?.groups ?? {}),
                 [groupName]: { groupId: group.id },
               },
             },
-          }));
-        }
+          };
+        });
         return {
           success: true,
           message: created ? `Created TestFlight group "${groupName}"` : `TestFlight group "${groupName}" configured`,

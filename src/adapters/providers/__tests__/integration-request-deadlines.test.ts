@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { CloudflareAdapter } from '../cloudflare/cloudflare.adapter.js';
-import { AppStoreConnectAdapter } from '../appstoreconnect/appstoreconnect.adapter.js';
+import { loadAppStorePluginModule } from '../../../test/appstore-plugin-fixture.js';
 
 // #293: a stalled provider connection must not hang a command forever.
 afterEach(() => vi.restoreAllMocks());
@@ -16,6 +16,7 @@ describe('integration request deadlines', () => {
   });
 
   it('App Store Connect requests carry a deadline', async () => {
+    const { AppStoreConnectAdapter } = await loadAppStorePluginModule();
     const signals: unknown[] = [];
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (_input, init) => { signals.push(init?.signal); return Response.json({ data: [] }); });
     const adapter = new AppStoreConnectAdapter();

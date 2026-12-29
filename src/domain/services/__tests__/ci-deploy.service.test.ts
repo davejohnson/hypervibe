@@ -54,7 +54,14 @@ import {
   IOS_RELEASE_REQUIRED_SECRETS,
   MATCH_SIGNING_REQUIRED_SECRETS,
 } from '../ios-release-workflow.service.js';
+import {
+  loadAppStorePluginModule,
+  registerAppStorePluginForTest,
+  unregisterAppStorePluginForTest,
+} from '../../../test/appstore-plugin-fixture.js';
 import type { PlanAction } from '../../plan/plan.types.js';
+
+const appStorePluginMod = await loadAppStorePluginModule();
 
 // Synthetic hosting isolates orchestration safety from removed cloud resource CRUD.
 const fixtureHostingMetadata = providerRegistry.getMetadata('railway')!;
@@ -267,6 +274,8 @@ function syncedBinding(
 }
 
 function configureIosRelease(project: Project) {
+  // Register synchronously using preloaded plugin module
+  void appStorePluginMod;
   const environmentSpec = IOS_ENVIRONMENT_SPEC;
   const ios = environmentSpec.ios!;
   new SpecStore().replace(project, {
@@ -410,7 +419,8 @@ const applyGitHubActionsDeploy = (params: Parameters<typeof applyDeploy>[0]) =>
 describe('ci-deploy.service', () => {
   let tempDir: string;
 
-  beforeEach(() => {
+  beforeEach(async () => {
+    await registerAppStorePluginForTest();
     tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hypervibe-ci-deploy-'));
     SqliteAdapter.resetInstance();
     initializeDatabase(path.join(tempDir, 'hypervibe.db'));
@@ -424,6 +434,7 @@ describe('ci-deploy.service', () => {
   });
 
   afterEach(() => {
+    unregisterAppStorePluginForTest();
     vi.restoreAllMocks();
     SqliteAdapter.resetInstance();
     fs.rmSync(tempDir, { recursive: true, force: true });

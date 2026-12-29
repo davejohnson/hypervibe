@@ -7,11 +7,18 @@ import { ProjectRepository } from '../../../adapters/db/repositories/project.rep
 import { EnvironmentRepository } from '../../../adapters/db/repositories/environment.repository.js';
 import { ConnectionRepository } from '../../../adapters/db/repositories/connection.repository.js';
 import { getSecretStore } from '../../../adapters/secrets/secret-store.js';
-import { AppStoreConnectAdapter } from '../../../adapters/providers/appstoreconnect/appstoreconnect.adapter.js';
 import { environmentSpecSchema } from '../../spec/spec.schema.js';
-import { applyIosAction, isIosAction, planIos } from '../appstore-plan.service.js';
+import { isIosAction } from '../../plan/ios-action.contract.js';
+import {
+  applyIosActionThroughRegistry as applyIosAction,
+  planIosThroughRegistry as planIos,
+} from '../../registry/ios-integration.registry.js';
+import { resetPlugins } from '../../../plugin/index.js';
+import { loadAppStorePluginModule, registerAppStorePluginForTest } from '../../../test/appstore-plugin-fixture.js';
 import type { Project } from '../../entities/project.entity.js';
 import type { Environment } from '../../entities/environment.entity.js';
+
+const { AppStoreConnectAdapter } = await loadAppStorePluginModule();
 
 const BUNDLE = 'com.example.app';
 
@@ -36,7 +43,9 @@ describe('appstore-plan.service', () => {
   let project: Project;
   let environment: Environment;
 
-  beforeEach(() => {
+  beforeEach(async () => {
+    resetPlugins();
+    await registerAppStorePluginForTest();
     tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hypervibe-ios-plan-'));
     SqliteAdapter.resetInstance();
     initializeDatabase(path.join(tempDir, 'hypervibe.db'));
@@ -45,6 +54,7 @@ describe('appstore-plan.service', () => {
   });
 
   afterEach(() => {
+    resetPlugins();
     vi.restoreAllMocks();
     SqliteAdapter.resetInstance();
     fs.rmSync(tempDir, { recursive: true, force: true });
@@ -70,7 +80,7 @@ describe('appstore-plan.service', () => {
     vi.spyOn(AppStoreConnectAdapter.prototype, 'getBundleIdCapabilities').mockResolvedValue(state.capabilities ?? []);
     vi.spyOn(AppStoreConnectAdapter.prototype, 'findAppByBundleId').mockResolvedValue(state.app ?? null);
     vi.spyOn(AppStoreConnectAdapter.prototype, 'listBetaGroups').mockResolvedValue((state.groups ?? []) as never);
-    vi.spyOn(AppStoreConnectAdapter.prototype, 'listBetaTesters').mockImplementation(async (options) => {
+    vi.spyOn(AppStoreConnectAdapter.prototype, 'listBetaTesters').mockImplementation(async (options?: { groupId?: string }) => {
       const emails = state.testersByGroup?.[options?.groupId ?? ''] ?? [];
       return emails.map((email, index) => ({ id: `tester-${index}`, email }));
     });
@@ -349,7 +359,7 @@ describe('appstore-plan.service', () => {
         .mockResolvedValue({ id: 'grp-1', name: 'External Testers', isInternal: false });
       vi.spyOn(AppStoreConnectAdapter.prototype, 'listBetaTesters').mockResolvedValue([]);
       const getOrCreateTester = vi.spyOn(AppStoreConnectAdapter.prototype, 'getOrCreateBetaTester')
-        .mockImplementation(async (input) => ({ tester: { id: `tester-${input.email}`, email: input.email }, created: true }));
+        .mockImplementation(async (input: { email: string }) => ({ tester: { id: `tester-${input.email}`, email: input.email }, created: true }));
 
       const result = await applyIosAction({
         project,

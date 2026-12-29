@@ -312,12 +312,6 @@ describe('connection guidance', () => {
         'rk_live_',
         'Webhook Endpoints',
       ],
-      appstoreconnect: [
-        'https://appstoreconnect.apple.com/access/integrations/api',
-        'Team Key',
-        'App Manager',
-        'Admin role',
-      ],
       'aws-secrets': [
         'https://docs.aws.amazon.com/secretsmanager/',
         'secretsmanager:GetSecretValue',

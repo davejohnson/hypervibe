@@ -1,15 +1,41 @@
-import { z } from 'zod';
-import { createSign, createPrivateKey } from 'crypto';
-import { providerRegistry } from '../../../domain/registry/provider.registry.js';
+import { createSign, createPrivateKey } from 'node:crypto';
+import type { HypervibePluginSdk } from '@hypervibe/hypervibe/plugin';
 
-// Credentials schema for App Store Connect API
-export const AppStoreConnectCredentialsSchema = z.object({
-  keyId: z.string().min(1, 'Key ID is required'),
-  issuerId: z.string().min(1, 'Issuer ID is required'),
-  privateKey: z.string().min(1, 'Private key (p8 contents) is required'),
-});
+export interface AppStoreConnectCredentials {
+  keyId: string;
+  issuerId: string;
+  privateKey: string;
+}
 
-export type AppStoreConnectCredentials = z.infer<typeof AppStoreConnectCredentialsSchema>;
+export function createAppStoreConnectCredentialsSchema(z: HypervibePluginSdk['z']) {
+  return z.object({
+    keyId: z.string().min(1, 'Key ID is required'),
+    issuerId: z.string().min(1, 'Issuer ID is required'),
+    privateKey: z.string().min(1, 'Private key (p8 contents) is required'),
+  });
+}
+
+export function parseAppStoreConnectCredentials(
+  input: unknown
+): { success: true; data: AppStoreConnectCredentials } | { success: false; error: string } {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) {
+    return { success: false, error: 'App Store Connect credentials must be an object with keyId, issuerId, and privateKey.' };
+  }
+  const obj = input as Record<string, unknown>;
+  if (typeof obj.keyId !== 'string' || !obj.keyId.length) {
+    return { success: false, error: 'Key ID is required' };
+  }
+  if (typeof obj.issuerId !== 'string' || !obj.issuerId.length) {
+    return { success: false, error: 'Issuer ID is required' };
+  }
+  if (typeof obj.privateKey !== 'string' || !obj.privateKey.length) {
+    return { success: false, error: 'Private key (p8 contents) is required' };
+  }
+  return {
+    success: true,
+    data: { keyId: obj.keyId, issuerId: obj.issuerId, privateKey: obj.privateKey },
+  };
+}
 
 export interface AppStoreConnectBuild {
   id: string;
@@ -80,62 +106,191 @@ const APP_STORE_CONNECT_API = 'https://api.appstoreconnect.apple.com/v1';
 const APP_STORE_CONNECT_PAGE_LIMIT = 200;
 const MAX_APP_STORE_CONNECT_PAGES = 1_000;
 
-const paginationLinksSchema = z.object({
-  next: z.string().url().nullable().optional(),
-}).passthrough();
+type ParsedResult<T> = { success: true; data: T } | { success: false };
 
-const betaGroupResourceSchema = z.object({
-  id: z.string().min(1),
-  attributes: z.object({
-    name: z.string().min(1),
-    isInternalGroup: z.boolean(),
-    hasAccessToAllBuilds: z.boolean().nullable().optional(),
-    publicLinkEnabled: z.boolean().nullable().optional(),
-    publicLink: z.string().nullable().optional(),
-    publicLinkLimit: z.number().int().nullable().optional(),
-    feedbackEnabled: z.boolean().nullable().optional(),
-  }).passthrough(),
-}).passthrough();
+interface RawBetaGroupResource {
+  id: string;
+  attributes: {
+    name: string;
+    isInternalGroup: boolean;
+    hasAccessToAllBuilds?: boolean | null;
+    publicLinkEnabled?: boolean | null;
+    publicLink?: string | null;
+    publicLinkLimit?: number | null;
+    feedbackEnabled?: boolean | null;
+  };
+}
 
-const betaGroupListResponseSchema = z.object({
-  data: z.array(betaGroupResourceSchema),
-  links: paginationLinksSchema.optional(),
-}).passthrough();
+interface RawBundleIdResource {
+  id: string;
+  attributes: {
+    identifier: string;
+    name: string;
+    platform: string;
+  };
+}
 
-const betaGroupResponseSchema = z.object({
-  data: betaGroupResourceSchema,
-}).passthrough();
+interface RawReviewSubmissionResource {
+  id: string;
+  attributes: {
+    state: string;
+    platform: string;
+  };
+}
 
-const bundleIdResourceSchema = z.object({
-  id: z.string().min(1),
-  attributes: z.object({
-    identifier: z.string().min(1),
-    name: z.string().min(1),
-    platform: z.string().min(1),
-  }).passthrough(),
-}).passthrough();
+function isObjectRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value && typeof value === 'object' && !Array.isArray(value));
+}
 
-const bundleIdListResponseSchema = z.object({
-  data: z.array(bundleIdResourceSchema),
-  links: paginationLinksSchema.optional(),
-}).passthrough();
+function isNonEmptyString(value: unknown): value is string {
+  return typeof value === 'string' && value.length > 0;
+}
 
-const reviewSubmissionResourceSchema = z.object({
-  id: z.string().min(1),
-  attributes: z.object({
-    state: z.string().min(1),
-    platform: z.string().min(1),
-  }).passthrough(),
-}).passthrough();
+function isOptionalNullableBoolean(value: unknown): value is boolean | null | undefined {
+  return value === undefined || value === null || typeof value === 'boolean';
+}
 
-const reviewSubmissionListResponseSchema = z.object({
-  data: z.array(reviewSubmissionResourceSchema),
-  links: paginationLinksSchema.optional(),
-}).passthrough();
+function isOptionalNullableString(value: unknown): value is string | null | undefined {
+  return value === undefined || value === null || typeof value === 'string';
+}
 
-const reviewSubmissionResponseSchema = z.object({
-  data: reviewSubmissionResourceSchema,
-}).passthrough();
+function isOptionalNullableInt(value: unknown): value is number | null | undefined {
+  return value === undefined || value === null || (typeof value === 'number' && Number.isInteger(value));
+}
+
+function parsePaginationLinks(raw: unknown): ParsedResult<{ next?: string | null } | undefined> {
+  if (raw === undefined) return { success: true, data: undefined };
+  if (!isObjectRecord(raw)) return { success: false };
+  const next = raw.next;
+  if (next === undefined || next === null) return { success: true, data: { next } };
+  if (typeof next !== 'string') return { success: false };
+  try {
+    new URL(next);
+  } catch {
+    return { success: false };
+  }
+  return { success: true, data: { next } };
+}
+
+function parseBetaGroupResource(raw: unknown): ParsedResult<RawBetaGroupResource> {
+  if (!isObjectRecord(raw) || !isNonEmptyString(raw.id) || !isObjectRecord(raw.attributes)) {
+    return { success: false };
+  }
+  const attrs = raw.attributes;
+  if (
+    !isNonEmptyString(attrs.name)
+    || typeof attrs.isInternalGroup !== 'boolean'
+    || !isOptionalNullableBoolean(attrs.hasAccessToAllBuilds)
+    || !isOptionalNullableBoolean(attrs.publicLinkEnabled)
+    || !isOptionalNullableString(attrs.publicLink)
+    || !isOptionalNullableInt(attrs.publicLinkLimit)
+    || !isOptionalNullableBoolean(attrs.feedbackEnabled)
+  ) {
+    return { success: false };
+  }
+  return {
+    success: true,
+    data: {
+      id: raw.id,
+      attributes: {
+        name: attrs.name,
+        isInternalGroup: attrs.isInternalGroup,
+        hasAccessToAllBuilds: attrs.hasAccessToAllBuilds,
+        publicLinkEnabled: attrs.publicLinkEnabled,
+        publicLink: attrs.publicLink,
+        publicLinkLimit: attrs.publicLinkLimit,
+        feedbackEnabled: attrs.feedbackEnabled,
+      },
+    },
+  };
+}
+
+function parseBundleIdResource(raw: unknown): ParsedResult<RawBundleIdResource> {
+  if (!isObjectRecord(raw) || !isNonEmptyString(raw.id) || !isObjectRecord(raw.attributes)) {
+    return { success: false };
+  }
+  const attrs = raw.attributes;
+  if (!isNonEmptyString(attrs.identifier) || !isNonEmptyString(attrs.name) || !isNonEmptyString(attrs.platform)) {
+    return { success: false };
+  }
+  return {
+    success: true,
+    data: {
+      id: raw.id,
+      attributes: {
+        identifier: attrs.identifier,
+        name: attrs.name,
+        platform: attrs.platform,
+      },
+    },
+  };
+}
+
+function parseReviewSubmissionResource(raw: unknown): ParsedResult<RawReviewSubmissionResource> {
+  if (!isObjectRecord(raw) || !isNonEmptyString(raw.id) || !isObjectRecord(raw.attributes)) {
+    return { success: false };
+  }
+  const attrs = raw.attributes;
+  if (!isNonEmptyString(attrs.state) || !isNonEmptyString(attrs.platform)) {
+    return { success: false };
+  }
+  return {
+    success: true,
+    data: {
+      id: raw.id,
+      attributes: {
+        state: attrs.state,
+        platform: attrs.platform,
+      },
+    },
+  };
+}
+
+function parseListResponse<T>(
+  raw: unknown,
+  parseItem: (item: unknown) => ParsedResult<T>
+): ParsedResult<{ data: T[]; links?: { next?: string | null } }> {
+  if (!isObjectRecord(raw) || !Array.isArray(raw.data)) return { success: false };
+  const links = parsePaginationLinks(raw.links);
+  if (!links.success) return { success: false };
+  const items: T[] = [];
+  for (const entry of raw.data) {
+    const parsed = parseItem(entry);
+    if (!parsed.success) return { success: false };
+    items.push(parsed.data);
+  }
+  return { success: true, data: { data: items, links: links.data } };
+}
+
+function parseSingleResponse<T>(
+  raw: unknown,
+  parseItem: (item: unknown) => ParsedResult<T>
+): ParsedResult<{ data: T }> {
+  if (!isObjectRecord(raw)) return { success: false };
+  const parsed = parseItem(raw.data);
+  if (!parsed.success) return { success: false };
+  return { success: true, data: { data: parsed.data } };
+}
+
+const betaGroupListResponseSchema = {
+  safeParse: (raw: unknown) => parseListResponse(raw, parseBetaGroupResource),
+};
+
+const betaGroupResponseSchema = {
+  safeParse: (raw: unknown) => parseSingleResponse(raw, parseBetaGroupResource),
+};
+
+const bundleIdListResponseSchema = {
+  safeParse: (raw: unknown) => parseListResponse(raw, parseBundleIdResource),
+};
+
+const reviewSubmissionListResponseSchema = {
+  safeParse: (raw: unknown) => parseListResponse(raw, parseReviewSubmissionResource),
+};
+
+const reviewSubmissionResponseSchema = {
+  safeParse: (raw: unknown) => parseSingleResponse(raw, parseReviewSubmissionResource),
+};
 
 function malformedResponse(context: string): Error {
   return new Error(
@@ -156,7 +311,7 @@ function requireUniqueResourceIds<T extends { id: string }>(resources: T[], cont
   return resources;
 }
 
-function mapBetaGroup(resource: z.infer<typeof betaGroupResourceSchema>): AppStoreBetaGroup {
+function mapBetaGroup(resource: RawBetaGroupResource): AppStoreBetaGroup {
   return {
     id: resource.id,
     name: resource.attributes.name,
@@ -169,7 +324,7 @@ function mapBetaGroup(resource: z.infer<typeof betaGroupResourceSchema>): AppSto
   };
 }
 
-function mapBundleId(resource: z.infer<typeof bundleIdResourceSchema>): {
+function mapBundleId(resource: RawBundleIdResource): {
   id: string;
   identifier: string;
   name: string;
@@ -183,7 +338,7 @@ function mapBundleId(resource: z.infer<typeof bundleIdResourceSchema>): {
   };
 }
 
-function mapReviewSubmission(resource: z.infer<typeof reviewSubmissionResourceSchema>): ReviewSubmission {
+function mapReviewSubmission(resource: RawReviewSubmissionResource): ReviewSubmission {
   return {
     id: resource.id,
     state: resource.attributes.state,
@@ -1208,18 +1363,3 @@ function derToRaw(derSig: Buffer): Buffer {
   s.copy(raw, 64 - s.length);
   return raw;
 }
-
-// Self-register with provider registry
-providerRegistry.register({
-  metadata: {
-    name: 'appstoreconnect',
-    displayName: 'App Store Connect',
-    category: 'appstore',
-    credentialsSchema: AppStoreConnectCredentialsSchema,
-  },
-  factory: (credentials) => {
-    const adapter = new AppStoreConnectAdapter();
-    adapter.connect(credentials as AppStoreConnectCredentials);
-    return adapter;
-  },
-});

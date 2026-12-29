@@ -8,7 +8,7 @@ import {
   GITHUB_INFRASTRUCTURE_ACTION_ID,
   GITHUB_INFRASTRUCTURE_OPERATION,
 } from '../../domain/services/github-infrastructure.service.js';
-import { IOS_OPERATIONS } from '../../domain/services/appstore-plan.service.js';
+import { IOS_OPERATIONS } from '../../domain/plan/ios-action.contract.js';
 import { QUEUE_OPERATIONS } from '../../domain/services/queue-plan.service.js';
 import { STORAGE_OPERATIONS } from '../../domain/services/storage-plan.service.js';
 import {
