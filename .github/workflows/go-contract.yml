@@ -6,6 +6,8 @@ on:
       - "go/**"
       - "test/runtime/**"
       - "src/adapters/db/**"
+      - "src/domain/spec/**"
+      - "src/application/__tests__/fixtures/legacy-railway-app-*/**"
       - "tsconfig*.json"
       - ".github/workflows/go-contract.yml"
       - ".node-version"
@@ -39,7 +41,11 @@ jobs:
         run: |
           go -C go build -o "$RUNNER_TEMP/hypervibe" ./cmd/hypervibe
           node test/runtime/inspect.mjs "$RUNNER_TEMP/hypervibe"
-      - name: Read disposable databases created by the shipping SQLite adapter
+      - name: Build the TypeScript file readers and SQLite adapter for compatibility checks
         run: |
-          node node_modules/typescript/bin/tsc -p tsconfig.build.json --noCheck --declaration false --declarationMap false --sourceMap false --outDir .build/sqlite-source
-          node test/runtime/sqlite.mjs "$RUNNER_TEMP/hypervibe"
+          node node_modules/typescript/bin/tsc -p tsconfig.build.json --noCheck --declaration false --declarationMap false --sourceMap false --outDir .build/runtime-source
+          cp package.json .build/package.json
+      - name: Read disposable databases created by the shipping SQLite adapter
+        run: node test/runtime/sqlite.mjs "$RUNNER_TEMP/hypervibe"
+      - name: Compare checkout summaries with the shipping spec and bindings readers
+        run: node test/runtime/project.mjs "$RUNNER_TEMP/hypervibe"

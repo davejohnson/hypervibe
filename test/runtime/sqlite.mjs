@@ -14,7 +14,7 @@ const dir = mkdtempSync(path.join(tmpdir(), 'hv-sqlite-'));
 const env = { ...getDefaultEnvironment(), HOME: dir, USERPROFILE: dir, HYPERVIBE_DATA_DIR: dir };
 process.env.HYPERVIBE_DATA_DIR = dir;
 process.env.HYPERVIBE_SECRET_KEY = '00'.repeat(32);
-const { initializeDatabase, SqliteAdapter } = await import('../../.build/sqlite-source/adapters/db/sqlite.adapter.js');
+const { initializeDatabase, SqliteAdapter } = await import('../../.build/runtime-source/adapters/db/sqlite.adapter.js');
 const client = new Client({ name: 'sqlite-contract', version: '1' });
 
 function snapshot() {

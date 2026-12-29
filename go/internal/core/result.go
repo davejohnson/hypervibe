@@ -10,9 +10,13 @@ import (
 
 type Result struct {
 	OK               bool         `json:"ok"`
-	Data             *catalog     `json:"data,omitempty"`
+	Data             readData     `json:"data,omitempty"`
 	Error            *failure     `json:"error,omitempty"`
 	AgentInstruction *instruction `json:"agentInstruction,omitempty"`
+}
+
+type readData interface {
+	text() string
 }
 
 type catalog struct {
@@ -137,8 +141,12 @@ func (r Result) Text() (string, error) {
 		}
 		return strings.Join(lines, "\n"), nil
 	}
+	return r.Data.text(), nil
+}
+
+func (c catalog) text() string {
 	var lines []string
-	for _, p := range r.Data.Providers {
+	for _, p := range c.Providers {
 		label := string(p.Provider) + " · " + p.DisplayName
 		if len(p.Connections) == 0 {
 			lines = append(lines, label+" · no saved connection")
@@ -151,5 +159,5 @@ func (r Result) Text() (string, error) {
 			lines = append(lines, label+" · "+scope+" · saved status "+c.Status)
 		}
 	}
-	return strings.Join(lines, "\n"), nil
+	return strings.Join(lines, "\n")
 }

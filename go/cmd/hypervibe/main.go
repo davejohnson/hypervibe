@@ -23,12 +23,21 @@ func main() {
 }
 
 func run(ctx context.Context, args []string, in io.Reader, out io.Writer) (int, error) {
-	cmd, err := core.Inspect()
-	if err != nil {
-		return 1, fmt.Errorf("prepare inspection: %w", err)
+	var commands []core.ReadCommand
+	names := make(map[string]bool)
+	for _, build := range []func() (core.ReadCommand, error){core.Inspect, core.Spec} {
+		cmd, err := build()
+		if err != nil {
+			return 1, fmt.Errorf("prepare read command: %w", err)
+		}
+		if names[cmd.Name] {
+			return 1, fmt.Errorf("duplicate command %q", cmd.Name)
+		}
+		names[cmd.Name] = true
+		commands = append(commands, cmd)
 	}
 	if len(args) == 0 || len(args) == 1 && args[0] == "mcp" {
-		if err := serve(ctx, cmd); err != nil {
+		if err := serve(ctx, commands); err != nil {
 			return 1, fmt.Errorf("serve MCP: %w", err)
 		}
 		return 0, nil
@@ -36,14 +45,25 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) (int, 
 	if len(args) == 1 && args[0] == "--version" {
 		return printLine(out, version)
 	}
-	if len(args) == 1 && args[0] == "--help" || len(args) == 2 && args[0] == cmd.Name && args[1] == "--help" {
-		return printLine(out, "Hypervibe "+version+"\n"+cmd.Description+
-			"\n  hypervibe "+cmd.Name+" [--input -] [--json] [--non-interactive]\n  hypervibe mcp")
+	help := "Hypervibe " + version
+	for _, cmd := range commands {
+		input := "[--input -]"
+		if len(cmd.Schema.Required) > 0 {
+			input = "--input -"
+		}
+		usage := cmd.Description + "\n  hypervibe " + cmd.Name + " " + input + " [--json] [--non-interactive]"
+		if args[0] == cmd.Name {
+			if len(args) == 2 && args[1] == "--help" {
+				return printLine(out, "Hypervibe "+version+"\n"+usage)
+			}
+			return runCLI(ctx, cmd, args[1:], in, out)
+		}
+		help += "\n" + usage
 	}
-	if args[0] != cmd.Name {
-		return 2, errors.New("unknown command. Run hypervibe --help")
+	if len(args) == 1 && args[0] == "--help" {
+		return printLine(out, help+"\n  hypervibe mcp")
 	}
-	return runCLI(ctx, cmd, args[1:], in, out)
+	return 2, errors.New("unknown command. Run hypervibe --help")
 }
 
 func printLine(out io.Writer, line string) (int, error) {
@@ -103,8 +123,15 @@ func runCLI(ctx context.Context, cmd core.ReadCommand, args []string, in io.Read
 	return 0, nil
 }
 
-func serve(ctx context.Context, cmd core.ReadCommand) error {
+func serve(ctx context.Context, commands []core.ReadCommand) error {
 	server := mcp.NewServer(&mcp.Implementation{Name: "hypervibe", Version: version}, nil)
+	for _, cmd := range commands {
+		addReadTool(server, cmd)
+	}
+	return server.Run(ctx, &mcp.StdioTransport{})
+}
+
+func addReadTool(server *mcp.Server, cmd core.ReadCommand) {
 	// The raw handler lets the shared decoder return the same structured
 	// validation errors as the CLI, even for unrecognized arguments.
 	server.AddTool(&mcp.Tool{
@@ -125,5 +152,4 @@ func serve(ctx context.Context, cmd core.ReadCommand) error {
 			Content: []mcp.Content{&mcp.TextContent{Text: text}},
 		}, nil
 	})
-	return server.Run(ctx, &mcp.StdioTransport{})
 }
