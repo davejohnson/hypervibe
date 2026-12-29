@@ -1,4 +1,4 @@
-import { classifyErrorToDiagnostic, type FailureDiagnostic } from '../errors/failure-diagnostic.js';
+import { classifyErrorToDiagnostic, isTransientFailureDiagnostic, type FailureDiagnostic } from '../errors/failure-diagnostic.js';
 import { collaborationCanonicalEnvironment, repositoryEnvironmentGuidance, repositoryOwnershipIssue } from '../spec/repository-environment.js';
 import {
   nextStepNotice,
@@ -388,11 +388,30 @@ export class PlanService {
 
     try {
       const runtimeConfigurationKeys = runtimeRolloutConfigurationKeys(environment, provider);
-      const observed = options.observedHosting ?? await adapter.observe(environment, {
+      const observeContext = {
         desiredServiceNames: Object.keys(environmentSpec.services),
         databaseEnvAliases: Object.fromEntries(Object.entries(environmentSpec.services).map(([name, service]) => [name, service.databaseEnvAliases ?? {}])),
         ...(Object.keys(runtimeConfigurationKeys).length ? { runtimeConfigurationKeys } : {}),
-      });
+      };
+      let observed: ObservedState;
+      if (options.observedHosting) {
+        observed = options.observedHosting;
+      } else {
+        const maxObserveAttempts = 3;
+        let lastObserved: ObservedState | undefined;
+        for (let attempt = 1; ; attempt++) {
+          try {
+            lastObserved = await adapter.observe(environment, observeContext);
+            break;
+          } catch (error) {
+            const diagnostic = classifyErrorToDiagnostic(error, { provider, operation: 'observe_hosting' });
+            const retryableTransport = diagnostic.category === 'network' || diagnostic.category === 'timeout';
+            if (!retryableTransport || attempt >= maxObserveAttempts) throw error;
+            await new Promise((resolve) => setTimeout(resolve, 150 * attempt));
+          }
+        }
+        observed = lastObserved!;
+      }
       const reportedCompleteness = observed.completeness;
       const providerHasSeparateEnvironment = providerRegistry
         .getMetadata(provider)
@@ -1035,17 +1054,45 @@ export class PlanService {
       bindings: parseHostingBindings(environment), expectedSource: this.expectedDeploySource(project, environmentName, environmentSpec), pauseAutoDeploy });
   }
 
+  private transientObservationFailure(
+    provider: string,
+    observed: ObservedState | null | undefined
+  ): { error: string; errorCode: 'PROVIDER_ERROR'; diagnostic: FailureDiagnostic; hint: string } | undefined {
+    if (!observed || observed.completeness?.project !== 'unknown' || observed.completeness?.environment !== 'unknown') {
+      return undefined;
+    }
+    const diagnostic = observed.diagnostics?.find(isTransientFailureDiagnostic);
+    if (!diagnostic) return undefined;
+    if (this.providerPreflight([provider]).length > 0) return undefined;
+    const causeParts = [
+      diagnostic.category === 'rate_limit' ? 'rate limit' : diagnostic.category,
+      diagnostic.httpStatus !== undefined ? `HTTP ${diagnostic.httpStatus}` : undefined,
+      diagnostic.causeCode,
+    ].filter(Boolean).join(', ');
+    const wait = diagnostic.category === 'rate_limit' && diagnostic.retryAfterSeconds !== undefined && diagnostic.retryAfterSeconds > 0
+      ? ` after waiting about ${diagnostic.retryAfterSeconds} seconds`
+      : '';
+    return {
+      error: `Could not read live ${provider} state (${causeParts}), so the plan could not be computed. ${observed.warnings[0] ?? ''}`.trim(),
+      errorCode: 'PROVIDER_ERROR',
+      diagnostic,
+      hint: `This looks like a temporary ${provider} read failure, not a missing or invalid credential. Retry hv_plan${wait} without replacing your saved connection.`,
+    };
+  }
+
   private async planNativeAutoDeployStage(project: Project, environmentName: string, spec: EnvironmentSpec,
-    specResult: SpecResult, scope: 'full' | 'pause-autodeploy'): Promise<EnvironmentPlan | { error: string } | { observedHosting: ObservedState }> {
+    specResult: SpecResult, scope: 'full' | 'pause-autodeploy'): Promise<EnvironmentPlan | { error: string; errorCode?: 'VALIDATION' | 'PROVIDER_ERROR'; diagnostic?: FailureDiagnostic; hint?: string } | { observedHosting: ObservedState }> {
     const environment = this.envRepo.findByProjectAndName(project.id, environmentName);
     if (!environment) return { error: `Import the existing ${spec.hosting.provider} project, environment and service bindings for "${environmentName}" before changing automatic deployment.` };
     const { observed, warnings } = await this.observeEnvironment(project, environment, spec, { hostingOnly: true });
+    const transient = this.transientObservationFailure(spec.hosting.provider, observed);
+    if (transient) return transient;
     const pause = scope === 'pause-autodeploy';
     const { actions } = this.nativeDeploySourcePlan(project, environmentName, environment, spec, observed, pause);
     if (!pause && !actions.length && observed) return { observedHosting: observed };
-    const blocked = this.providerPreflight([spec.hosting.provider]);
+    const blocked: Array<PlanBlock & { reason: string }> = this.providerPreflight([spec.hosting.provider]);
     for (const action of actions.filter(candidate => candidate.metadata?.blockedReason)) {
-      blocked.push({ provider: spec.hosting.provider, policy: 'hard', reason: action.reason });
+      blocked.push({ category: 'prerequisite', provider: spec.hosting.provider, policy: 'hard', reason: action.reason });
     }
     const document: PlanRunDocument = { kind: 'hv_plan', scope, environmentName, specRevision: specResult.revision,
       observedFingerprint: null, actions, warnings };
@@ -1669,7 +1716,7 @@ export class PlanService {
     return this.planSecrets(projectWithSpecGitRemoteUrl(project, current.spec), environmentName, current, {}, values);
   }
 
-  private async planSecrets(project: Project, environmentName: string, specResult: SpecResult, options: PlanOptions, privatePair?: Record<string, string>): Promise<EnvironmentPlan | { error: string }> {
+  private async planSecrets(project: Project, environmentName: string, specResult: SpecResult, options: PlanOptions, privatePair?: Record<string, string>): Promise<EnvironmentPlan | { error: string; errorCode?: 'VALIDATION' | 'PROVIDER_ERROR'; diagnostic?: FailureDiagnostic; hint?: string }> {
     const spec = specResult.spec;
     const environmentSpec = spec.environments[environmentName];
     const keys = Object.keys(privatePair ?? options.secretRefs ?? {}).sort();
@@ -1692,6 +1739,8 @@ export class PlanService {
       return { error: `${environmentSpec.hosting.provider} does not yet support verified secret-only updates without restarting workloads.` };
     }
     const { observed, warnings } = await this.observeEnvironment(project, environment, environmentSpec, { hostingOnly: true });
+    const transient = this.transientObservationFailure(environmentSpec.hosting.provider, observed);
+    if (transient) return transient;
     let evidence: ReturnType<typeof scopedSecretObservation>;
     try { evidence = scopedSecretObservation(environment, environmentSpec, observed, keys); }
     catch (error) { return { error: error instanceof Error ? error.message : 'Secret destinations could not be verified.' }; }
@@ -1743,7 +1792,7 @@ export class PlanService {
     project: Project,
     environmentName: string,
     options?: PlanOptions
-  ): Promise<EnvironmentPlan | { error: string }> {
+  ): Promise<EnvironmentPlan | { error: string; errorCode?: 'VALIDATION' | 'PROVIDER_ERROR'; diagnostic?: FailureDiagnostic; hint?: string }> {
     const reservedError = reservedRuntimeEnvError(options?.envVarOverrides);
     if (reservedError) return { error: reservedError };
     const specResult = this.specStore.get(project);
@@ -2090,6 +2139,8 @@ export class PlanService {
       && observedHosting.environmentId === effectiveBindingRecord.environmentId && observedHosting.provider === boundHostingProvider;
     const { observed, warnings: observeWarnings } = await this.observeEnvironment(projectForPlan, environmentForObserve, environmentSpec,
       reuseHosting ? { observedHosting } : {});
+    const transientHostingFailure = this.transientObservationFailure(environmentSpec.hosting.provider, observed);
+    if (transientHostingFailure) return transientHostingFailure;
     if (sharedProjectBinding.bindings && observed?.completeness?.project === 'complete'
       && (!observed.projectExists || observed.projectId !== sharedProjectBinding.bindings.projectId)) {
       return { error: `The shared project ${sharedProjectBinding.bindings.projectId} could not be verified for ${environmentName}. Reconcile its project binding before planning changes.` };
