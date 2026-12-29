@@ -170,50 +170,64 @@ export function createPluginConnectContext(
     ...base,
 
     async saveVerifiedConnection(params) {
-      assertAllowedProvider(params.provider);
-      const registered = providerRegistry.get(params.provider);
+      // Snapshot primitive inputs once so caller mutation during async verification cannot switch providers or scopes.
+      const provider = String(params.provider);
+      const credentialsSource = params.credentialsSource ?? 'plugin';
+      assertAllowedProvider(provider);
+      const registered = providerRegistry.get(provider);
       if (!registered) {
-        return { ok: false, error: `Provider "${params.provider}" is not registered.` };
+        return { ok: false, error: `Provider "${provider}" is not registered.` };
       }
       const normalizedScope = normalizeConnectionScope(params.scope) ?? undefined;
-      const parsed = registered.metadata.credentialsSchema.safeParse(params.credentials);
-      if (!parsed.success) {
-        return { ok: false, error: `Invalid ${params.provider} credentials: ${parsed.error.issues[0]?.message ?? 'schema validation failed'}.` };
-      }
       const secretValues: string[] = [];
       const collectSecrets = (value: unknown): void => {
         if (typeof value === 'string' && value.length > 0) secretValues.push(value);
         else if (value && typeof value === 'object') Object.values(value).forEach(collectSecrets);
       };
+      // Collect raw credentials BEFORE schema parsing so custom validator messages can never disclose secrets.
       collectSecrets(params.credentials);
-      collectSecrets(parsed.data);
       const scrub = (text: string): string => redactSensitiveString(redactExactValues(text, secretValues));
+
+      const parsed = registered.metadata.credentialsSchema.safeParse(params.credentials);
+      if (!parsed.success) {
+        return { ok: false, error: scrub(`Invalid ${provider} credentials: ${parsed.error.issues[0]?.message ?? 'schema validation failed'}.`) };
+      }
+      collectSecrets(parsed.data);
 
       // Snapshot the current row BEFORE awaiting live provider verification so a concurrent
       // credential rotation or replacement cannot be overwritten or misattributed (OWASP A08).
-      const expectedConnection = ctx.repos.connections.findByProviderAndScope(params.provider, normalizedScope ?? null);
+      const expectedConnection = ctx.repos.connections.findByProviderAndScope(provider, normalizedScope ?? null);
 
       // Verify live with the provider adapter (including scope and async factory support)
       // BEFORE persisting or marking verified (OWASP A01/A07).
-      let adapter: { verify?: (scope?: string) => Promise<{ success: boolean; error?: string }> };
+      let adapter: { verify?: (scope?: string) => Promise<unknown> };
       try {
         adapter = await registered.factory(parsed.data) as {
-          verify?: (scope?: string) => Promise<{ success: boolean; error?: string }>;
+          verify?: (scope?: string) => Promise<unknown>;
         };
       } catch (error) {
         return { ok: false, error: scrub(describeError(error)) };
       }
       if (!adapter || typeof adapter.verify !== 'function') {
-        return { ok: false, error: `Provider "${params.provider}" does not implement credential verification.` };
+        return { ok: false, error: `Provider "${provider}" does not implement credential verification.` };
       }
-      let check: { success: boolean; error?: string };
+      let check: unknown;
       try {
         check = await adapter.verify(normalizedScope);
       } catch (error) {
         return { ok: false, error: scrub(describeError(error)) };
       }
-      if (!check.success) {
-        return { ok: false, error: scrub(check.error ?? `${params.provider} rejected the supplied credentials.`) };
+      if (!check || typeof check !== 'object' || (check as { success?: unknown }).success !== true) {
+        const rawError = check && typeof check === 'object' && typeof (check as { error?: unknown }).error === 'string'
+          ? (check as { error: string }).error
+          : `${provider} rejected the supplied credentials.`;
+        return { ok: false, error: scrub(rawError) };
+      }
+
+      // Recheck exact provider registration identity immediately before persisting so a plugin
+      // removed or replaced while verification was in flight cannot save credentials (OWASP A01).
+      if (providerRegistry.get(provider) !== registered) {
+        return { ok: false, error: `Provider "${provider}" is no longer active.` };
       }
 
       // Encrypt the exact verified parsed payload (without re-running schema transforms) and commit
@@ -221,22 +235,22 @@ export function createPluginConnectContext(
       const encoded = registered.credentialStorage ? registered.credentialStorage.encode(parsed.data) : parsed.data;
       const credentialsEncrypted = ctx.secretStore.encryptObject(encoded);
       const saved = ctx.repos.connections.upsertVerifiedIfUnchanged(
-        { provider: params.provider, scope: normalizedScope ?? null, credentialsEncrypted },
+        { provider, scope: normalizedScope ?? null, credentialsEncrypted },
         expectedConnection,
         {
           action: 'connection.verified',
           resourceType: 'connection',
           details: redactExactValues({
-            provider: params.provider,
+            provider,
             scope: normalizedScope ?? null,
-            credentialsSource: params.credentialsSource ?? 'plugin',
+            credentialsSource,
           }, secretValues),
         }
       );
       if (!saved) {
         return {
           ok: false,
-          error: `The saved ${params.provider} connection changed during verification. Retry against its current state.`,
+          error: `The saved ${provider} connection changed during verification. Retry against its current state.`,
         };
       }
       return { ok: true, id: saved.id };

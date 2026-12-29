@@ -296,6 +296,11 @@ describe('Plugin API v4: version gates, provider metadata seams, and authoritati
           provider: 'cloudflare',
           providerPin: AUTHORITATIVE_CLOUDFLARE_PROVIDER_PIN,
           registrar: registrarSpy,
+          dnsObservation: {
+            observeZone: async () => ({ status: 'absent' as const }),
+            observeRecordSets: async () => ({ status: 'absent' as const }),
+            discoverZones: async () => [],
+          },
         },
       }), { isEnabledOnDisk: () => enabledOnDisk });
 
@@ -307,9 +312,14 @@ describe('Plugin API v4: version gates, provider metadata seams, and authoritati
       });
       expect(registrarSpy).toHaveBeenCalledTimes(1);
 
-      // Out-of-band removal on disk immediately revokes the Cloudflare integration
+      // Cached Cloudflare transports also fail closed immediately after out-of-band removal
+      const cachedDnsTransport = getActiveCloudflareIntegration()!.dnsObservation!;
       enabledOnDisk = false;
       expect(hasActiveCloudflareIntegration()).toBe(false);
+      expect(() => cachedDnsTransport.observeZone(
+        { provider: 'cloudflare', zoneId: 'a'.repeat(32), zoneName: 'example.com', scope: { accountId: 'b'.repeat(32) } },
+        'tok'
+      )).toThrow(/no longer active/);
       expect(resolveCloudflareRegistrarTransportThroughRegistry('example.com')).toMatchObject({
         pluginMissing: true,
         error: expect.stringContaining(`hypervibe plugin add ${CLOUDFLARE_PLUGIN_PACKAGE}`),
@@ -419,6 +429,14 @@ describe('Cloudflare capability detector (spec + persisted bindings)', () => {
     });
     expect(cloudflareUsageReasonsForEnvironment(legacyRailwayEmail)).toContain('legacy_sendgrid_dns');
 
+    const legacyRailwayMaintenance = environmentSpecSchema.parse({
+      hosting: { provider: 'railway' },
+      domain: 'legacy.example.com',
+      maintenance: { enabled: true },
+      services: { web: {} },
+    });
+    expect(cloudflareUsageReasonsForEnvironment(legacyRailwayMaintenance)).toContain('maintenance_edge_worker');
+
     const plainGcp = environmentSpecSchema.parse({
       hosting: { provider: 'cloudrun', region: 'us-central1' },
       services: { web: {} },
@@ -432,7 +450,7 @@ describe('Cloudflare capability detector (spec + persisted bindings)', () => {
         },
         domainRedirects: { zoneId: ZONE_ID, accountId: ACCOUNT_ID, managedHosts: ['www.example.com'] },
         domainRegistrations: { 'example.com': { domain: 'example.com', provider: 'cloudflare', status: 'in_progress' } },
-        maintenanceEdge: { workerName: 'maint' },
+        maintenance: { edge: { hostname: 'legacy.example.com', scriptName: 'maint' } },
       },
     })).toEqual(expect.arrayContaining([
       'persisted_dns_binding',
@@ -442,6 +460,11 @@ describe('Cloudflare capability detector (spec + persisted bindings)', () => {
       'persisted_registrar_binding',
       'persisted_edge_binding',
     ]));
+    expect(cloudflareUsageReasonsForEnvironment(plainGcp, {
+      platformBindings: {
+        maintenance: { pendingEdge: { hostname: 'legacy.example.com', scriptName: 'maint-next' } },
+      },
+    })).toContain('persisted_edge_binding');
   });
 });
 
@@ -609,6 +632,136 @@ describe('Plugin trust hardening: live credential verification, rollback revocat
     expect(ctx.secretStore.decryptObject(current.credentialsEncrypted)).toEqual({ apiKey: 'newer-rotated-key' });
   });
 
+  it('saveVerifiedConnection rejects truthy non-boolean success, scrubs schema errors, prevents provider mutation, and blocks saves if the plugin is removed mid-verify', async () => {
+    let releaseVerify!: () => void;
+    const verifyGate = new Promise<void>((resolve) => { releaseVerify = resolve; });
+    let verifyReturn: unknown = { success: 'false' };
+
+    registerPlugin(baseV4Plugin({
+      name: '@test/save-hardening',
+      providers: [
+        {
+          name: 'hard-prov-a',
+          displayName: 'Hard Prov A',
+          category: 'email',
+          credentialsSchema: z.object({
+            apiKey: z.string().superRefine((val, ctx) => {
+              if (!val.startsWith('ok_')) {
+                ctx.addIssue({ code: z.ZodIssueCode.custom, message: `Rejected token ${val}` });
+              }
+            }),
+          }),
+          factory: () => ({
+            verify: async (scope?: string) => {
+              if (scope === 'wait-revoke' || scope === 'wait-mutate') await verifyGate;
+              return verifyReturn;
+            },
+          }),
+          guidance: {
+            setupMethod: 'manual',
+            displayName: 'Hard Prov A',
+            tokenType: 'API key',
+            setupUrl: 'https://example.test',
+            permissions: ['read'],
+            credentialExample: 'hv_connections provider="hard-prov-a" action="connect"',
+          },
+        },
+        {
+          name: 'hard-prov-b',
+          displayName: 'Hard Prov B',
+          category: 'email',
+          credentialsSchema: z.object({ apiKey: z.string().min(1) }),
+          factory: () => ({ verify: async () => ({ success: true }) }),
+          guidance: {
+            setupMethod: 'manual',
+            displayName: 'Hard Prov B',
+            tokenType: 'API key',
+            setupUrl: 'https://example.test',
+            permissions: ['read'],
+            credentialExample: 'hv_connections provider="hard-prov-b" action="connect"',
+          },
+        },
+      ],
+    }));
+
+    const ctx = createCommandContext();
+    const connectCtx = createPluginConnectContext(ctx, '@test/save-hardening', new Set(['hard-prov-a', 'hard-prov-b']));
+
+    // 1. Custom schema validator echoing the secret MUST be scrubbed before returning
+    const schemaErr = await connectCtx.saveVerifiedConnection({
+      provider: 'hard-prov-a',
+      credentials: { apiKey: 'super-secret-leaked-value-999' },
+    });
+    expect(schemaErr.ok).toBe(false);
+    if (!schemaErr.ok) {
+      expect(schemaErr.error).not.toContain('super-secret-leaked-value-999');
+    }
+
+    // 2. Non-boolean truthy `{ success: 'false' }` MUST be rejected
+    verifyReturn = { success: 'false' };
+    const truthyReject = await connectCtx.saveVerifiedConnection({
+      provider: 'hard-prov-a',
+      credentials: { apiKey: 'ok_truthy_test' },
+    });
+    expect(truthyReject).toMatchObject({ ok: false });
+    expect(ctx.repos.connections.findAll()).toHaveLength(0);
+
+    // 3. Mutating params.provider mid-verify cannot redirect the saved credential to another provider
+    verifyReturn = { success: true };
+    const mutableParams = {
+      provider: 'hard-prov-a',
+      scope: 'wait-mutate',
+      credentials: { apiKey: 'ok_mutable_provider' },
+    };
+    const mutatePromise = connectCtx.saveVerifiedConnection(mutableParams);
+    await Promise.resolve();
+    mutableParams.provider = 'hard-prov-b';
+    releaseVerify();
+    const mutateRes = await mutatePromise;
+    expect(mutateRes).toMatchObject({ ok: true });
+    expect(ctx.repos.connections.findByProviderAndScope('hard-prov-a', 'wait-mutate')?.status).toBe('verified');
+    expect(ctx.repos.connections.findByProviderAndScope('hard-prov-b', 'wait-mutate')).toBeNull();
+
+    // 4. Removing the plugin while verify() is pending MUST block persistence
+    let releaseRevoke!: () => void;
+    const revokeGate = new Promise<void>((resolve) => { releaseRevoke = resolve; });
+    unregisterPlugin('@test/save-hardening');
+    registerPlugin(baseV4Plugin({
+      name: '@test/save-hardening',
+      providers: [{
+        name: 'hard-prov-a',
+        displayName: 'Hard Prov A',
+        category: 'email',
+        credentialsSchema: z.object({ apiKey: z.string().min(1) }),
+        factory: () => ({
+          verify: async () => {
+            await revokeGate;
+            return { success: true };
+          },
+        }),
+        guidance: {
+          setupMethod: 'manual',
+          displayName: 'Hard Prov A',
+          tokenType: 'API key',
+          setupUrl: 'https://example.test',
+          permissions: ['read'],
+          credentialExample: 'hv_connections provider="hard-prov-a" action="connect"',
+        },
+      }],
+    }));
+    const revokePromise = connectCtx.saveVerifiedConnection({
+      provider: 'hard-prov-a',
+      scope: 'wait-revoke',
+      credentials: { apiKey: 'ok_revoked_midflight' },
+    });
+    await Promise.resolve();
+    unregisterPlugin('@test/save-hardening');
+    releaseRevoke();
+    const revokeRes = await revokePromise;
+    expect(revokeRes).toMatchObject({ ok: false, error: expect.stringContaining('no longer active') });
+    expect(ctx.repos.connections.findByProviderAndScope('hard-prov-a', 'wait-revoke')).toBeNull();
+  });
+
   it('revokes providerRegistry factory, inspection, and every cached plugin lookup independently on out-of-band removal', async () => {
     const inspectSpy = vi.fn(async () => ({ items: [] }));
     const registerOne = (isEnabled: () => boolean) => registerPlugin(baseV4Plugin({
@@ -664,6 +817,13 @@ describe('Plugin trust hardening: live credential verification, rollback revocat
     enabled = false;
     expect(providerRegistry.get('live-prov')).toBeUndefined();
     expect(providerRegistry.has('live-prov')).toBe(false);
+    expect(() => staleProvider.factory({ apiToken: 'tok' })).toThrow(/no longer active/);
+    await expect(staleProvider.inspection!.inspect({}, { resource: 'zone', limit: 10 })).rejects.toThrow(/no longer active/);
+    expect(inspectSpy).not.toHaveBeenCalled();
+
+    // Re-registering a newer version under the same plugin name MUST NOT revive stale v1 factory/inspector closures
+    enabled = true;
+    registerOne(() => enabled);
     expect(() => staleProvider.factory({ apiToken: 'tok' })).toThrow(/no longer active/);
     await expect(staleProvider.inspection!.inspect({}, { resource: 'zone', limit: 10 })).rejects.toThrow(/no longer active/);
     expect(inspectSpy).not.toHaveBeenCalled();

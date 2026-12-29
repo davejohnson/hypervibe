@@ -43,7 +43,7 @@ export function createTestmailPlugin(sdk: HypervibePluginSdk): HypervibePlugin {
   const credentialsSchema = createTestmailCredentialsSchema(z);
 
   return definePlugin({
-    apiVersion: 1,
+    apiVersion: 4,
     name: '@hypervibe/plugin-testmail',
     version: '0.1.0',
     description: 'Temporary non-production test inboxes via Testmail.app for verifying signup, password-reset, and notification emails.',

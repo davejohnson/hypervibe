@@ -144,6 +144,7 @@ export type CloudflareUsageReason =
   | 'legacy_sendgrid_dns'
   | 'domain_target_worker'
   | 'edge_domain_worker'
+  | 'maintenance_edge_worker'
   | 'persisted_dns_binding'
   | 'persisted_email_dns_binding'
   | 'persisted_email_forwarding_binding'
@@ -185,6 +186,7 @@ export function cloudflareUsageReasonsForEnvironment(
   }
   if (envSpec.domainTarget) reasons.add('domain_target_worker');
   if (envSpec.edgeDomain) reasons.add('edge_domain_worker');
+  if (envSpec.maintenance?.enabled === true && envSpec.domain) reasons.add('maintenance_edge_worker');
 
   const bindings = asRecord(environment?.platformBindings);
   if (bindings) {
@@ -223,10 +225,14 @@ export function cloudflareUsageReasonsForEnvironment(
         }
       }
     }
+    const maintenance = asRecord(bindings.maintenance);
     if (
-      asRecord(bindings.maintenanceEdge)
-      || asRecord(bindings.trafficEdge)
+      asRecord(maintenance?.edge)
+      || asRecord(maintenance?.pendingEdge)
+      || asRecord(bindings.edgeDomain)
       || asRecord(bindings.domainHandoff)
+      || asRecord(bindings.domainHandoffRoute)
+      || asRecord(bindings.domainHandoffIncoming)
     ) {
       reasons.add('persisted_edge_binding');
     }
