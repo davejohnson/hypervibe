@@ -6,6 +6,8 @@ import { resolveDevOpsSelection } from '../domain/spec/devops-selection.js';
 import { connectionSetupDetails, connectionSetupOptions, connectionVerificationMessage } from '../domain/services/connection-guidance.js';
 import { HvError } from './results.js';
 import { devOpsProviderRegistry } from '../domain/registry/devops.registry.js';
+import { hasActiveIosIntegration } from '../domain/registry/ios-integration.registry.js';
+import { missingAppStorePluginMessage } from '../domain/plan/ios-action.contract.js';
 import { providerRegistry } from '../domain/registry/provider.registry.js';
 import { cloudflareScopeHintsForDomain } from '../domain/services/domain-scope.js';
 import { hasSendGridEmail } from '../domain/services/infrastructure-engine-selection.js';
@@ -111,6 +113,15 @@ export function requiredConnectionChecklist(ctx: CommandContext, spec: ProjectSp
   const items = Array.from(required.values())
     .sort((a, b) => a.provider.localeCompare(b.provider))
     .flatMap((entry): ChecklistItem[] => {
+      if (entry.provider === 'appstoreconnect' && !hasActiveIosIntegration()) {
+        return [{
+          provider: entry.provider,
+          status: 'plugin_missing',
+          ...(entry.scopeHints[0] ? { scope: entry.scopeHints[0] } : {}),
+          ...summarizeUses(entry.uses),
+          guidance: missingAppStorePluginMessage(),
+        }];
+      }
       const connectionProviders = providerRegistry.connectionProviders(entry.provider);
       const { gcpProjectId, scopeHints } = entry;
       if (gcpProjectId) {

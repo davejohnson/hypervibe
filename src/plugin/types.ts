@@ -1,13 +1,19 @@
 import type { z } from 'zod';
+import type { AppStoreSubmitInput } from '../application/appstore-submit.js';
 import type { LocalConnectResult, ConnectContext } from '../application/local-connect-page.js';
 import type { PastePageSpec } from '../application/local-paste-page.js';
+import type { CommandEnvelope, ErrorCode } from '../application/results.js';
+import type { Environment } from '../domain/entities/environment.entity.js';
+import type { Project } from '../domain/entities/project.entity.js';
+import type { PlanAction } from '../domain/plan/plan.types.js';
+import type { AppStoreSubmissionClient } from '../domain/registry/ios-integration.registry.js';
 import type { ProviderCategory, ProviderIntegrationEvidence } from '../domain/registry/provider.registry.js';
 import type { ConnectionGuidance } from '../domain/services/connection-guidance.js';
 import type { CredentialRole } from '../domain/services/connection-roles.js';
 import type { EnvironmentSpec, ServiceSpec } from '../domain/spec/spec.schema.js';
 
-export const HYPERVIBE_PLUGIN_API_VERSION = 2 as const;
-export const SUPPORTED_PLUGIN_API_VERSIONS = [1, 2] as const;
+export const HYPERVIBE_PLUGIN_API_VERSION = 3 as const;
+export const SUPPORTED_PLUGIN_API_VERSIONS = [1, 2, 3] as const;
 export type HypervibePluginApiVersion = (typeof SUPPORTED_PLUGIN_API_VERSIONS)[number];
 
 /**
@@ -36,6 +42,12 @@ export type PluginDecryptedCredentials<T = Record<string, unknown>> =
   | { kind: 'ok'; credentials: T }
   | { kind: 'unreadable' };
 
+export type PluginVerifiedConnectionResolution<T = Record<string, unknown>> =
+  | { kind: 'ok'; credentials: T; connection: PluginConnectionSummary }
+  | { kind: 'missing'; error: string }
+  | { kind: 'unverified'; error: string; connection: PluginConnectionSummary }
+  | { kind: 'unreadable'; error: string; connection: PluginConnectionSummary };
+
 export interface PluginEnvironmentInspection {
   hasSpec: boolean;
   exists: boolean;
@@ -59,6 +71,11 @@ export interface PluginReadContext {
   listConnections(provider?: string): PluginConnectionSummary[];
   /** Decrypt only a connection belonging to a provider declared by this plugin. */
   decryptConnection<T = Record<string, unknown>>(connection: PluginConnectionSummary): PluginDecryptedCredentials<T>;
+  /** Host-owned preferred verified connection resolver (scope-aware, verified-only). */
+  resolveVerifiedConnection<T = Record<string, unknown>>(
+    provider: string,
+    scopeHint?: string
+  ): PluginVerifiedConnectionResolution<T>;
   /** Read-only project resolution. */
   resolveProject(projectRef?: string): PluginProjectSummary | null;
   /** Read-only environment lookup from the project's spec (for non-production guardrails, etc.). */
@@ -284,6 +301,63 @@ export interface HypervibePluginServiceExtension {
   }) => PluginServiceCostContribution;
 }
 
+export interface PluginCommandContext extends PluginReadContext {
+  commandSuccess(data: unknown, options?: { hint?: string; next?: string[]; warnings?: string[] }): CommandEnvelope;
+  commandError(code: ErrorCode, message: string, options?: { details?: unknown; hint?: string; next?: string[]; warnings?: string[] }): CommandEnvelope;
+  throwError(code: ErrorCode, message: string, options?: { details?: unknown; hint?: string; next?: string[]; warnings?: string[] }): never;
+  describeError(error: unknown): string;
+  ignoredOptionWarnings(commandId: string, selectedMode: string, options: Record<string, unknown>): string[] | undefined;
+  /** Available only to the registered App Store Connect plugin so core owns submission verification and confirmation. */
+  submitAppStoreRelease?: (input: AppStoreSubmitInput) => Promise<CommandEnvelope>;
+}
+
+export interface HypervibePluginCommand {
+  /** Stable command ID (must match /^hv_[a-z][a-z0-9_]{1,47}$/ and must not collide with built-ins). */
+  name: string;
+  description: string;
+  /** Optional formatted heading shown in CLI/MCP text output (e.g. "APP STORE STATUS"). */
+  presentationLabel?: string;
+  /** Explicit access classification; required so read-only vs mutating commands are never inferred. */
+  access: 'read' | 'write';
+  /** Zod input fields created with sdk.z. Confirmation fields must be plain optional booleans. */
+  inputShape: Record<string, z.ZodTypeAny>;
+  execute: (
+    ctx: PluginCommandContext,
+    args: Record<string, unknown>
+  ) => Promise<CommandEnvelope> | CommandEnvelope;
+}
+
+/** Read-only iOS binding context bound by core to the single target environment during hv_plan. */
+export interface PluginIosPlanContext extends PluginReadContext {
+  readIosBindings(): Record<string, unknown>;
+}
+
+/** Writable iOS binding context bound by core to the single resolved target environment during hv_apply. */
+export interface PluginIosApplyContext extends PluginIosPlanContext {
+  mergeIosBindings(patch: (current: Record<string, unknown>) => Record<string, unknown>): void;
+}
+
+export interface HypervibePluginIosIntegration {
+  provider: 'appstoreconnect';
+  packageName?: string;
+  plan(
+    ctx: PluginIosPlanContext,
+    params: { project: Project; environmentSpec: EnvironmentSpec; environment: Environment | null }
+  ): Promise<{ actions: PlanAction[]; warnings: string[] }>;
+  applyAction(
+    ctx: PluginIosApplyContext,
+    params: { project: Project; envName: string; environmentSpec: EnvironmentSpec; action: PlanAction }
+  ): Promise<{ success: boolean; status?: 'pending' | 'blocked'; message: string; error?: string; data?: Record<string, unknown> }>;
+  ciSecrets(
+    ctx: PluginReadContext,
+    params: { environmentSpec: EnvironmentSpec }
+  ): { secrets: Array<{ name: string; value: string }>; error?: string };
+  submissionClient(
+    ctx: PluginReadContext,
+    scopeHint?: string
+  ): { client: AppStoreSubmissionClient } | { error: string; connectionMissing?: true };
+}
+
 export interface HypervibePlugin {
   apiVersion: HypervibePluginApiVersion;
   name: string;
@@ -291,8 +365,12 @@ export interface HypervibePlugin {
   description: string;
   providers?: HypervibePluginProvider[];
   logSources?: HypervibePluginLogSource[];
-  /** Declarative service extensions (requires apiVersion 2). */
+  /** Declarative service extensions (requires apiVersion 2+). */
   serviceExtensions?: HypervibePluginServiceExtension[];
+  /** Opt-in MCP and CLI commands contributed by the plugin (requires apiVersion 3+). */
+  commands?: HypervibePluginCommand[];
+  /** Narrow App Store Connect iOS lifecycle and submission adapter (requires apiVersion 3+). */
+  iosIntegration?: HypervibePluginIosIntegration;
   /** Short operating guidance appended to hypervibe://guidance only when this plugin is loaded. */
   skill?: string;
 }

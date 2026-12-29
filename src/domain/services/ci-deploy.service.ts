@@ -33,7 +33,8 @@ import {
   iosReleaseWorkflowPath,
   iosBuildCredentialsEnvironment,
 } from './ios-release-workflow.service.js';
-import { getVerifiedAppStoreConnectCredentials } from './appstore-ops.service.js';
+import './appstore-builtin-bridge.js';
+import { resolveAppStoreCiSecretsThroughRegistry } from '../registry/ios-integration.registry.js';
 import { proposeGitHubInfrastructureFiles } from './github-infrastructure.service.js';
 import { connectionSetupDetails, formatConnectionGuidance, savedGitHubKeyTooNarrowHint } from './connection-guidance.js';
 import { resolveExternalDatabaseUrl } from './database-ops.service.js';
@@ -545,16 +546,7 @@ function appStoreSecretsForGitHubActions(environmentSpec: EnvironmentSpec): {
   secrets: ProviderSecret[];
   error?: string;
 } {
-  if (!environmentSpec.ios?.release || environmentSpec.ios.release.promoteFrom) return { secrets: [] };
-  const resolved = getVerifiedAppStoreConnectCredentials(environmentSpec.ios.bundleId);
-  if ('error' in resolved) return { secrets: [], error: resolved.error };
-  return {
-    secrets: [
-      { name: 'APP_STORE_CONNECT_KEY_ID', value: resolved.credentials.keyId },
-      { name: 'APP_STORE_CONNECT_ISSUER_ID', value: resolved.credentials.issuerId },
-      { name: 'APP_STORE_CONNECT_PRIVATE_KEY', value: resolved.credentials.privateKey },
-    ],
-  };
+  return resolveAppStoreCiSecretsThroughRegistry({ environmentSpec });
 }
 
 function requiredIosBuildSecrets(environmentSpec: EnvironmentSpec): string[] {

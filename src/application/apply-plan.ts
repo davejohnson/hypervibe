@@ -52,7 +52,7 @@ import {
   applyCloudflareDomainRegistration,
   isCloudflareDomainRegistrationAction,
 } from '../domain/services/domain-registration.service.js';
-import { applyIosAction } from '../domain/services/appstore-plan.service.js';
+import { applyIosActionThroughRegistry } from '../domain/registry/ios-integration.registry.js';
 import { applyQueueAction } from '../domain/services/queue-plan.service.js';
 import { resolveQueueEnvVars } from '../domain/services/queue-env.js';
 import { applyStorageAction, resolveStorageServiceEnvVars } from '../domain/services/storage-plan.service.js';
@@ -1732,7 +1732,7 @@ export async function executePlanApply(ctx: CommandContext, params: {
       return applyGitHubNativeSetting({ action });
     }
     if (capability === 'appstore.mutate') {
-      return applyIosAction({ project: applyProject, envName, environmentSpec: envSpec, action });
+      return applyIosActionThroughRegistry({ project: applyProject, envName, environmentSpec: envSpec, action });
     }
     if (capability === 'queue.mutate') {
       return applyQueueAction({ project: applyProject, envName, environmentSpec: envSpec, action });

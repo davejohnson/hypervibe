@@ -47,7 +47,7 @@ import { diffEnvironment } from '../domain/plan/diff.engine.js';
 import { requiresActionConfirmation, type PlanAction } from '../domain/plan/plan.types.js';
 /** Nothing was applied and the saved plan can no longer be used: planning again is read-only and gets its own review. */
 const FRESH_PLAN = continueWith({ command: 'hv_plan', doing: 'making a fresh plan because the saved one can no longer be applied' });
-import { planIos } from '../domain/services/appstore-plan.service.js';
+import { planIosThroughRegistry } from '../domain/registry/ios-integration.registry.js';
 import { planCache } from '../domain/services/cache-plan.service.js';
 import { planDatabaseResilience } from '../domain/services/database-resilience-plan.service.js';
 import { planQueues } from '../domain/services/queue-plan.service.js';
@@ -1843,7 +1843,7 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
 
       // iOS drift (identity + TestFlight) when the environment declares it.
       const ios = envSpec.ios
-        ? await planIos({ project: projectForStatus, environmentSpec: envSpec, environment })
+        ? await planIosThroughRegistry({ project: projectForStatus, environmentSpec: envSpec, environment })
         : { actions: [] as PlanAction[], warnings: [] as string[] };
       const iosDrift = ios.actions.filter((action) => action.type !== 'noop');
 

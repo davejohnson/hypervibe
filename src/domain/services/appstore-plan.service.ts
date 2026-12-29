@@ -7,7 +7,10 @@ import type { Environment } from '../entities/environment.entity.js';
 import type { Project } from '../entities/project.entity.js';
 import type { EnvironmentSpec, IosSpec, IosTestflightGroupSpec } from '../spec/spec.schema.js';
 import type { PlanAction, PlanFieldDiff } from '../plan/plan.types.js';
+import { IOS_OPERATIONS, isIosAction } from '../plan/ios-action.contract.js';
 import { addTestersToGroup, getAppStoreConnectAdapter } from './appstore-ops.service.js';
+
+export { IOS_OPERATIONS, isIosAction };
 
 /**
  * Planner + apply handlers for the per-environment `ios` spec section:
@@ -19,16 +22,6 @@ import { addTestersToGroup, getAppStoreConnectAdapter } from './appstore-ops.ser
  * Convergence is additive-only: capabilities are never disabled and testers
  * are never removed; live extras are reported as unmanaged.
  */
-
-export const IOS_OPERATIONS = {
-  bundleIdRegister: 'iosBundleIdRegister',
-  capabilitiesEnable: 'iosCapabilitiesEnable',
-  appRecord: 'iosAppRecord',
-  betaGroupEnsure: 'iosBetaGroupEnsure',
-  groupTestersEnsure: 'iosGroupTestersEnsure',
-} as const;
-
-const IOS_OPERATION_SET = new Set<string>(Object.values(IOS_OPERATIONS));
 
 const envRepo = new EnvironmentRepository();
 
@@ -401,11 +394,6 @@ export async function planIos(params: {
 
 export function matchProfileGuidance(bundleId: string, branch: string, capabilities: string[]): string {
   return `Check the App Store signing profile for ${bundleId} after changes to ${capabilities.join(', ')}. If it lacks these entitlements, use write access to the signing repository and run fastlane match appstore --app_identifier ${bundleId} --force --git_branch=${branch}. CI uses read-only access.`;
-}
-
-export function isIosAction(action: PlanAction): boolean {
-  const operation = action.metadata?.operation;
-  return typeof operation === 'string' && IOS_OPERATION_SET.has(operation);
 }
 
 function persistIosBindings(environmentId: string, patch: (current: IosBindings) => IosBindings): void {

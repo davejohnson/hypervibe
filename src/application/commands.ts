@@ -33,6 +33,8 @@ import { registerHvCloudConnectionsTools } from '../tools/hv-cloud-connections.t
 import { registerHvCloudSecretsTools } from '../tools/hv-cloud-secrets.tools.js';
 import { registerBackupFile } from './backup-file.js';
 import { registerCloudRequestCommands } from './cloud-requests.js';
+import { getPluginCommand, getPluginCommands } from '../plugin/registry.js';
+import { createPluginCommandContext } from '../plugin/runtime-context.js';
 
 /** Commands use the classic public schema API for CLI parsing and guidance. */
 export type CommandInputShape = Record<string, z.ZodType>;
@@ -95,7 +97,8 @@ export interface CommandRegistrar {
     inputShape: Args,
     handler: (
       args: z.infer<z.ZodObject<Args>>
-    ) => Promise<CommandEnvelope> | CommandEnvelope
+    ) => Promise<CommandEnvelope> | CommandEnvelope,
+    options?: { access?: CommandAccess }
   ): unknown;
 }
 
@@ -144,7 +147,8 @@ export class CommandRegistry implements CommandRegistrar {
     inputShape: Args,
     handler: (
       args: z.infer<z.ZodObject<Args>>
-    ) => Promise<CommandEnvelope> | CommandEnvelope
+    ) => Promise<CommandEnvelope> | CommandEnvelope,
+    options?: { access?: CommandAccess }
   ): void {
     if (this.definitions.has(name)) {
       throw new Error(`Duplicate Hypervibe command: ${name}`);
@@ -164,6 +168,7 @@ export class CommandRegistry implements CommandRegistrar {
     const execute = (input: Record<string, unknown>) => name === 'hv_plan'
       ? checkoutPreview.run(true, () => runHandler(input)) : runHandler(input);
     const context = this.context;
+    const access: CommandAccess = options?.access ?? (READ_ONLY_COMMANDS.has(name) ? 'read' : 'write');
     this.definitions.set(name, {
       id: name,
       cliPath: cliPathForCommand(name),
@@ -172,7 +177,7 @@ export class CommandRegistry implements CommandRegistrar {
       inputSchema,
       // Anything not proven read-only is classified as write so future
       // interfaces cannot accidentally grant mutation through a loose policy.
-      access: READ_ONLY_COMMANDS.has(name) ? 'read' : 'write',
+      access,
       // Waiting only reads the local review. The usual command wrapper can renew a GitHub sign-in.
       execute: context && name !== 'hv_review_wait'
         ? wrapCommandHandler(input => withEnvironmentNames(context, name, input, scoped => withProductionCheckout(context, name, scoped, () => execute(scoped))))
@@ -247,6 +252,29 @@ export function createCommandRegistry(ctx: CommandContext, readCloudLogin?: Clou
   registerHvCloudSecretsTools(registry, ctx);
   registerHvCloudConnectionsTools(registry, ctx);
   registerCloudRequestCommands(registry, ctx);
+
+  for (const entry of getPluginCommands()) {
+    if (registry.get(entry.command.name)) continue;
+    registry.register(
+      entry.command.name,
+      entry.command.description,
+      entry.command.inputShape,
+      (args) => {
+        const current = getPluginCommand(entry.command.name);
+        if (!current || current.pluginName !== entry.pluginName || current.command !== entry.command) {
+          return commandError(
+            'UNSUPPORTED',
+            `Command "${entry.command.name}" is unavailable because plugin "${entry.pluginName}" is no longer loaded.`
+          );
+        }
+        return current.command.execute(
+          createPluginCommandContext(ctx, current.allowedProviders, { allowAppStoreSubmit: current.allowAppStoreSubmit }),
+          args
+        );
+      },
+      { access: entry.command.access }
+    );
+  }
 
   return registry;
 }

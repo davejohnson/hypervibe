@@ -1,18 +1,27 @@
 import { ConnectionRepository } from '../adapters/db/repositories/connection.repository.js';
+import { ignoredOptionWarnings } from '../application/command-options.js';
 import type { CommandContext } from '../application/context.js';
 import { servePastePage } from '../application/local-paste-page.js';
 import { requestingAgent } from '../application/requesting-agent.js';
-import { connectionSetupDetails, connectionSetupOptions, connectionVerificationMessage } from '../domain/services/connection-guidance.js';
+import { commandError, commandSuccess, describeError, HvError } from '../application/results.js';
+import { connectionSetupDetails, connectionSetupOptions, connectionVerificationMessage, formatConnectionGuidance } from '../domain/services/connection-guidance.js';
 import { saveConnection } from '../domain/services/connection-ops.service.js';
 import { SpecStore } from '../domain/spec/spec.store.js';
 import { redactExactValues } from '../utils/redact-exact-values.js';
 import type {
+  PluginCommandContext,
   PluginConnectContext,
   PluginConnectionSummary,
   PluginDecryptedCredentials,
   PluginEnvironmentInspection,
   PluginReadContext,
+  PluginVerifiedConnectionResolution,
 } from './types.js';
+export {
+  createPluginIosApplyContext,
+  createPluginIosPlanContext,
+  createStandalonePluginReadContext,
+} from './standalone-context.js';
 
 /**
  * Create a read-only, provider-scoped context for cooperative plugins (used by `hv_logs`).
@@ -53,6 +62,46 @@ export function createPluginReadContext(
         return { kind: 'ok', credentials: ctx.secretStore.decryptObject<T>(record.credentialsEncrypted) };
       } catch {
         return { kind: 'unreadable' };
+      }
+    },
+
+    resolveVerifiedConnection<T = Record<string, unknown>>(
+      provider: string,
+      scopeHint?: string
+    ): PluginVerifiedConnectionResolution<T> {
+      assertAllowedProvider(provider);
+      const record = ctx.repos.connections.findPreferredMatch(provider, scopeHint);
+      if (!record) {
+        return {
+          kind: 'missing',
+          error: `No verified ${provider} connection found. ${formatConnectionGuidance(provider, { scope: scopeHint })}`,
+        };
+      }
+      const summary: PluginConnectionSummary = {
+        id: record.id,
+        provider: record.provider,
+        scope: record.scope,
+        status: record.status,
+      };
+      if (record.status !== 'verified') {
+        return {
+          kind: 'unverified',
+          error: connectionVerificationMessage(record),
+          connection: summary,
+        };
+      }
+      try {
+        return {
+          kind: 'ok',
+          credentials: ctx.secretStore.decryptObject<T>(record.credentialsEncrypted),
+          connection: summary,
+        };
+      } catch {
+        return {
+          kind: 'unreadable',
+          error: `Saved ${provider} connection could not be decrypted. Reconnect it before continuing.`,
+          connection: summary,
+        };
       }
     },
 
@@ -151,5 +200,34 @@ export function createPluginConnectContext(
       });
       return { ...result, connectionSetup: setup };
     },
+  };
+}
+
+/**
+ * Create a scoped command execution context for plugin-contributed MCP/CLI commands.
+ */
+export function createPluginCommandContext(
+  ctx: CommandContext,
+  allowedProviders: ReadonlySet<string>,
+  options: { allowAppStoreSubmit?: boolean } = {}
+): PluginCommandContext {
+  const base = createPluginReadContext(ctx, allowedProviders);
+  return {
+    ...base,
+    commandSuccess,
+    commandError,
+    throwError(code, message, errOptions): never {
+      throw new HvError(code, message, errOptions);
+    },
+    describeError,
+    ignoredOptionWarnings,
+    ...(options.allowAppStoreSubmit
+      ? {
+        submitAppStoreRelease: async (input) => {
+          const { submitAppStoreRelease } = await import('../application/appstore-submit.js');
+          return submitAppStoreRelease(ctx, input);
+        },
+      }
+      : {}),
   };
 }

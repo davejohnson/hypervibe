@@ -87,7 +87,9 @@ import {
 } from '../services/managed-ci.service.js';
 import { environmentUsesManagedCi, resolveDevOpsSelection } from '../spec/devops-selection.js';
 import { devOpsProviderRegistry } from '../registry/devops.registry.js';
-import { planIos } from '../services/appstore-plan.service.js';
+import '../services/appstore-builtin-bridge.js';
+import { hasActiveIosIntegration, planIosThroughRegistry } from '../registry/ios-integration.registry.js';
+import { missingAppStorePluginMessage } from './ios-action.contract.js';
 import { planQueues } from '../services/queue-plan.service.js';
 import { resolveQueueEnvVars } from '../services/queue-env.js';
 import {
@@ -912,8 +914,8 @@ export class PlanService {
   }
 
   /** Connections that must exist+verify before apply can run. */
-  preflight(environmentSpec: EnvironmentSpec, environmentName?: string, projectSpec?: ProjectSpec): Array<{ provider: string; reason: string; scope?: string; policy?: 'hard' | 'action-scoped-if-independent-actions'; requiredCredentialKeys?: string[] }> {
-    const blocked: Array<{ provider: string; reason: string; scope?: string; policy?: 'hard' | 'action-scoped-if-independent-actions'; requiredCredentialKeys?: string[] }> = [];
+  preflight(environmentSpec: EnvironmentSpec, environmentName?: string, projectSpec?: ProjectSpec): Array<{ category?: 'connection' | 'prerequisite'; provider: string; reason: string; scope?: string; policy?: 'hard' | 'action-scoped-if-independent-actions'; requiredCredentialKeys?: string[] }> {
+    const blocked: Array<{ category?: 'connection' | 'prerequisite'; provider: string; reason: string; scope?: string; policy?: 'hard' | 'action-scoped-if-independent-actions'; requiredCredentialKeys?: string[] }> = [];
     const required: Array<{ provider: string; scopeHints?: string[] }> = [
       { provider: environmentSpec.hosting.provider },
     ];
@@ -937,10 +939,19 @@ export class PlanService {
       }
     }
     if (environmentSpec.ios) {
-      required.push({
-        provider: 'appstoreconnect',
-        scopeHints: [environmentSpec.ios.bundleId],
-      });
+      if (!hasActiveIosIntegration()) {
+        blocked.push({
+          category: 'prerequisite',
+          provider: 'appstoreconnect',
+          policy: 'hard',
+          reason: missingAppStorePluginMessage(),
+        });
+      } else {
+        required.push({
+          provider: 'appstoreconnect',
+          scopeHints: [environmentSpec.ios.bundleId],
+        });
+      }
     }
     if (environmentSpec.payments?.stripe) {
       required.push({
@@ -2860,7 +2871,7 @@ export class PlanService {
 
     // iOS actions go last: the executor aborts remaining actions after a
     // failure, and an Apple-side failure must never block hosting convergence.
-    const ios = await planIos({ project: projectForPlan, environmentSpec, environment });
+    const ios = await planIosThroughRegistry({ project: projectForPlan, environmentSpec, environment });
     actions.push(...ios.actions);
     actions.push(...githubConfirmationActions);
 
