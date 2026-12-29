@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+
+	"github.com/davejohnson/hypervibe/go/internal/state"
 )
 
 type Result struct {
@@ -18,12 +20,12 @@ type catalog struct {
 }
 
 type entry struct {
-	Provider        selector   `json:"provider"`
-	DisplayName     string     `json:"displayName"`
-	Category        string     `json:"category"`
-	Resources       []string   `json:"resources"`
-	InspectionModes []mode     `json:"inspectionModes"`
-	Connections     []struct{} `json:"connections"`
+	Provider        selector           `json:"provider"`
+	DisplayName     string             `json:"displayName"`
+	Category        string             `json:"category"`
+	Resources       []string           `json:"resources"`
+	InspectionModes []mode             `json:"inspectionModes"`
+	Connections     []state.Connection `json:"connections"`
 }
 
 type mode struct {
@@ -72,16 +74,20 @@ type setup struct {
 	SetupMethod string   `json:"setupMethod"`
 }
 
-func discovery(providers registry) Result {
+func discovery(providers registry, saved map[string][]state.Connection) Result {
 	data := &catalog{}
 	for _, name := range providers.names() {
+		connections := saved[string(name)]
+		if saved == nil {
+			connections = []state.Connection{}
+		}
 		data.Providers = append(data.Providers, entry{
 			Provider: name, DisplayName: providers.byName[name].displayName, Category: "deployment", Resources: []string{"connection"},
 			InspectionModes: []mode{{
 				Mode: "connection", Resource: "connection", Default: true,
 				Required: []string{"provider"}, Optional: []string{"resource", "scope"},
 			}},
-			Connections: []struct{}{},
+			Connections: connections,
 		})
 	}
 	return Result{OK: true, Data: data}
@@ -133,7 +139,17 @@ func (r Result) Text() (string, error) {
 	}
 	var lines []string
 	for _, p := range r.Data.Providers {
-		lines = append(lines, string(p.Provider)+" · "+p.DisplayName+" · no saved connection")
+		label := string(p.Provider) + " · " + p.DisplayName
+		if len(p.Connections) == 0 {
+			lines = append(lines, label+" · no saved connection")
+		}
+		for _, c := range p.Connections {
+			scope := "global"
+			if c.Scope != nil {
+				scope = *c.Scope
+			}
+			lines = append(lines, label+" · "+scope+" · saved status "+c.Status)
+		}
 	}
 	return strings.Join(lines, "\n"), nil
 }

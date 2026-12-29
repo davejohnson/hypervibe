@@ -7,12 +7,11 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"os"
-	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
 
+	"github.com/davejohnson/hypervibe/go/internal/state"
 	"github.com/google/jsonschema-go/jsonschema"
 )
 
@@ -49,11 +48,9 @@ func Inspect() (ReadCommand, error) {
 		"aws":      {"Amazon Web Services", "sign-in", regexp.MustCompile(`^[0-9]{12}$`)},
 		"azure":    {"Microsoft Azure", "sign-in", regexp.MustCompile(`(?i)^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$`)},
 	}
-	// These token patterns from redact-sensitive-string.ts also fit inside
-	// cloud project IDs. Reject the whole target instead of rewriting its scope.
-	catalog := registry{providers, regexp.MustCompile(`\b(glpat-[a-z0-9-]{20,}|(sk-ant-|xox[abprs]-)[a-z0-9-]{16,})`)}
-	return readCommand(inspectName, "List available cloud providers in a fresh data directory. "+
-		"This read-only Go candidate cannot open existing state or contact providers.", catalog.inspect)
+	catalog := registry{byName: providers, state: state.NewReader()}
+	return readCommand(inspectName, "Omit all inputs to list saved cloud connection statuses. "+
+		"This read-only Go candidate cannot verify live access or load plugins.", catalog.inspect)
 }
 
 type inspectInput struct {
@@ -100,7 +97,7 @@ type provider struct {
 
 type registry struct {
 	byName map[selector]provider
-	token  *regexp.Regexp
+	state  *state.Reader
 }
 
 func (providers registry) names() []selector {
@@ -126,18 +123,26 @@ func (providers registry) inspect(ctx context.Context, input inspectInput) Resul
 	if ctx.Err() != nil {
 		return stop("INTERNAL", "Inspection was cancelled.", details{})
 	}
-	if !freshState() {
-		return stop("UNSUPPORTED", "Cannot establish fresh local state. Use the installed Hypervibe to inspect existing connections and plugins.", details{})
+	var names []string
+	for _, name := range providers.names() {
+		names = append(names, string(name))
+	}
+	saved, err := providers.state.Connections(ctx, names)
+	if err != nil {
+		return stop("UNSUPPORTED", "Cannot safely read this local state. Preserve the files and inspect them with the installed Hypervibe.", details{})
 	}
 	if input.Provider == "" {
-		return discovery(providers)
+		return discovery(providers, saved)
+	}
+	if saved != nil {
+		return stop("UNSUPPORTED", "A saved status cannot verify current access. Use the installed Hypervibe for provider checks.", details{})
 	}
 	p, ok := providers.byName[input.Provider]
 	if !ok {
 		return stop("VALIDATION", "Choose one of the available providers.", details{Providers: providers.names()})
 	}
 	// Only typed account identifiers may be echoed in setup and retry inputs.
-	if scope := string(input.Scope); scope != "" && (!p.scope.MatchString(scope) || providers.token.MatchString(scope)) {
+	if scope := string(input.Scope); scope != "" && (!p.scope.MatchString(scope) || !providers.state.SafeScope(scope)) {
 		return stop("VALIDATION", "Use a cloud account or project identifier for this provider.", details{})
 	}
 	if input.Resource != "" && input.Resource != "connection" {
@@ -147,26 +152,4 @@ func (providers registry) inspect(ctx context.Context, input inspectInput) Resul
 		return correction(connectionInput{Provider: input.Provider, Scope: input.Scope, Resource: input.Resource})
 	}
 	return missing(setup{input.Provider, input.Scope, p.displayName, p.setupMethod})
-}
-
-// A database, configured plugins or an unreadable path cannot establish
-// missing access. Recheck each request since an MCP session can outlive setup.
-func freshState() bool {
-	dir := strings.TrimSpace(os.Getenv("HYPERVIBE_DATA_DIR"))
-	if dir == "" {
-		home, err := os.UserHomeDir()
-		if err != nil {
-			return false
-		}
-		dir = filepath.Join(home, ".hypervibe")
-	}
-	info, err := os.Lstat(dir)
-	if errors.Is(err, os.ErrNotExist) {
-		return true
-	}
-	if err != nil || !info.IsDir() {
-		return false
-	}
-	files, err := os.ReadDir(dir)
-	return err == nil && len(files) == 0
 }

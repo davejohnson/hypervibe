@@ -5,6 +5,8 @@ on:
     paths:
       - "go/**"
       - "test/runtime/**"
+      - "src/adapters/db/**"
+      - "tsconfig*.json"
       - ".github/workflows/go-contract.yml"
       - ".node-version"
       - "package*.json"
@@ -37,3 +39,7 @@ jobs:
         run: |
           go -C go build -o "$RUNNER_TEMP/hypervibe" ./cmd/hypervibe
           node test/runtime/inspect.mjs "$RUNNER_TEMP/hypervibe"
+      - name: Read disposable databases created by the shipping SQLite adapter
+        run: |
+          node node_modules/typescript/bin/tsc -p tsconfig.build.json --noCheck --declaration false --declarationMap false --sourceMap false --outDir .build/sqlite-source
+          node test/runtime/sqlite.mjs "$RUNNER_TEMP/hypervibe"
