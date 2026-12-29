@@ -292,7 +292,7 @@ export function gcpCostReview(environment: EnvironmentSpec, _name?: string) {
 
 function costReview(environment: EnvironmentSpec, region: string, items: CostLine[],
   options: { continuing?: string[]; currency?: string; prerequisite?: string } = {}) {
-  const assumptions = `Zero incoming requests over 730 hours. Monthly USD ballparks for ${region} use rounded examples. Actual prices vary. Fixed costs are per environment. Count shared costs once per project. Subtotals cover idle costs before credits, discounts and taxes. Storage, scheduled work and usage can add charges.`;
+  const assumptions = `Zero incoming requests over 730 hours. Monthly USD ballparks for ${region} use rounded examples. Actual prices vary. Fixed costs are per environment. Count shared costs once per project. Subtotals cover idle costs before credits, discounts and taxes. Storage, scheduled work and usage can add charges. Negligible sub-dollar plumbing charges (such as secret versions, KMS keys, state buckets, or a few cents for builds) do not warrant separate cost approval.`;
   const referenceRegion = !environment.hosting.region || environment.hosting.region === region;
   const fixed = items.reduce((sum, line) => sum + (line.fixedMonthlyUsd ?? 0), 0);
   const shared = items.reduce((sum, line) => sum + (line.sharedMonthlyUsd ?? 0), 0);

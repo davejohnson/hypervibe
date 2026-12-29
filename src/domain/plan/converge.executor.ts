@@ -104,7 +104,12 @@ const planActionSchema: z.ZodType<PlanAction> = z.object({
       && (sharedStep !== 'server' || (action.billable === true && action.requiresConfirm === true));
     if (!honest) ctx.addIssue({ code: 'custom', path: ['metadata', 'step'], message: 'A shared database step must be shown as what it does.' });
   }
-  if (billableDataResource && action.type === 'create' && action.billable !== true && !onExistingSharedServer) {
+  const isProjectStateApiSetup = (action: Pick<PlanAction, 'id' | 'type' | 'metadata'>): boolean => {
+    if (action.id !== 'project-state:setup' || action.type !== 'create') return false;
+    const segment = engineSegmentOf(action);
+    return Boolean(segment?.addresses?.length && segment.addresses.every((address) => address.startsWith('google_project_service.')));
+  };
+  if (billableDataResource && action.type === 'create' && action.billable !== true && !onExistingSharedServer && !isProjectStateApiSetup(action)) {
     ctx.addIssue({
       code: 'custom',
       path: ['billable'],
@@ -608,10 +613,11 @@ export const planRunDocumentSchema = z.object({
     const review = projectStateReviewSchema.safeParse(management).data;
     const action = document.actions[0];
     const segment = action && engineSegmentOf(action);
+    const apiOnlySetup = Boolean(segment?.addresses?.length && segment.addresses.every(address => address.startsWith('google_project_service.')));
     const exact = action && review && document.actions.length === 1 && action.requiresConfirm === true && action.verified === true && action.resource.kind === 'storage'
       && (review.step !== 'setup' ? action.id === 'project-state:' + review.step && action.type === 'update' && !segment
         : review.setupPlanId && (action.id === 'project-state:bind' && action.type === 'update' && !segment
-          || action.id === 'project-state:setup' && action.type === 'create' && action.billable === true && segment?.id === 'opentofu:' + review.setupPlanId));
+          || action.id === 'project-state:setup' && action.type === 'create' && (action.billable === true || apiOnlySetup) && segment?.id === 'opentofu:' + review.setupPlanId));
     if (!exact || document.overrides || document.sourceCommitSha || document.inputRequired?.length || document.integrationFingerprints || document.lockEnvironmentIds?.length)
       ctx.addIssue({ code: 'custom', message: 'Project state requires its exact reviewed setup or transfer action.' });
     return;

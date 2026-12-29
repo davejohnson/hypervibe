@@ -1084,8 +1084,9 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
           });
         }
         const pending = planned.actions.filter((action) => action.type !== 'noop');
+        const isProjectStateSetup = pending.length > 0 && pending.every((action) => action.id.startsWith('project-state:'));
         const desired = specResult.spec.environments[environmentName];
-        const costs = desired && engine?.costReview(desired, environmentName, specResult.spec);
+        const costs = isProjectStateSetup ? undefined : desired && engine?.costReview(desired, environmentName, specResult.spec);
         const domains = planned.customDomains ?? (planned.customDomain ? [planned.customDomain] : []);
         const waiting = domains.filter(item => item.status === 'pending').map(item => item.name);
         const cloudflareDrift = scope !== 'teardown' && selected
@@ -1139,6 +1140,8 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
           hint: waiting.length && !pending.length
             ? `HTTPS is still pending for ${waiting.join(', ')}. Use hv_launch to release the app, or hv_plan to check an existing release.`
             : pending.length === 0 ? review?.hint ?? 'No infrastructure changes are needed.'
+            : isProjectStateSetup
+              ? `One-time shared state setup (typically pennies per month for encrypted state storage, no app workloads yet). After approval, call hv_apply with planId and confirmActions exactly ${JSON.stringify(planned.confirmActions)}, then run hv_plan again to preview the deployment.`
             : planned.confirmActions.length
               ? `Review the changes with the user, then hv_apply with planId and confirmActions exactly ${JSON.stringify(planned.confirmActions)}.`
               : 'Review the changes, then hv_apply with planId.',

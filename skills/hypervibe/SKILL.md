@@ -57,9 +57,14 @@ or dashboard steps.
    Stop on a destination mismatch. Never convert a release into a migration.
    **For infrastructure changes**, express desired state via `hv_spec`, then run `hv_plan`
    (prefer `compact=true` for routine `hv_plan`/`hv_apply`/`hv_deploy`/`hv_status`).
-   Present chosen resources, practical changes, zero-traffic cost estimates
-   (noting unknown/shared costs), and any consequential actions in plain words,
-   plus the clickable `reviewUrl` (or `htmlPath` fallback; `hypervibe diagram`
+   Read-only previews (`hv_plan`, `hv_status`, `hv_inspect`, connection previews)
+   never create billed resources—run them directly without asking about cost.
+   Present chosen resources, practical changes, meaningful monthly spend
+   (compute, databases, caches, load balancers, paid domains; noting unknown or
+   shared costs), and any consequential actions in plain words—never stop to ask
+   whether pennies or sub-dollar plumbing charges (such as ~$0.06/month Secret
+   Manager or KMS key versions, state storage, or build cents) are acceptable—plus
+   the clickable `reviewUrl` (or `htmlPath` fallback; `hypervibe diagram`
    for terminal maps; `hv_runs action="report"` to reopen saved plans).
    - Where chat approval is allowed and given for that exact plan, use the chat
      continuation directly.
