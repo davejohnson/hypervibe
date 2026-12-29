@@ -58,9 +58,13 @@ export function approvalGuidance(command: string, id: string, data: Fields, inpu
       agentInstruction: { action: 'continue', message: 'Share the review link so the user can approve this plan in their browser. '
         + wait + 'When approved, ' + lower(browser) } };
   }
+  const isPaidOneTimeQuery = command === 'hv_plan' && input.scope === 'spend';
+  const summaryPrompt = isPaidOneTimeQuery
+    ? 'Show the user this plan in chat. Explain what it reads, its maximum query cost, and what needs their OK. '
+    : 'Show the user this plan in chat. Explain what it adds, changes and deletes, any meaningful monthly spend (compute, databases, caches, load balancers — skip asking separately about pennies or sub-dollar plumbing like secret versions, KMS keys, state storage, or build cents), and what needs their OK. ';
   return {
     hint: 'The user can approve in chat or on the review page. After chat approval, ' + lower(chat) + ' After browser approval, ' + lower(browser),
-    agentInstruction: { action: 'continue', message: 'Show the user this plan in chat. Explain what it adds, changes and deletes, any meaningful monthly spend (compute, databases, caches, load balancers — skip asking separately about pennies or sub-dollar plumbing like secret versions, KMS keys, state storage, or build cents), and what needs their OK. '
+    agentInstruction: { action: 'continue', message: summaryPrompt
       + (data.accessChanges ? 'Explain the planned access changes and any changes in declared secret recipients before asking for approval. ' : '')
       + 'Also share the review link, which shows the same plan. They can approve in either place. '
       + 'Skip the wait if the user already approved this exact plan in chat. Only while undecided, call hv_review_wait with waitForApproval. '

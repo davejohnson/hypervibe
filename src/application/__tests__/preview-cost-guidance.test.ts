@@ -10,6 +10,7 @@ import { approvalGuidance } from '../command-review.js';
 import * as infrastructure from '../infrastructure-engine.js';
 import * as launch from '../launch.js';
 import { gcpCostReview, awsCostReview, azureCostReview } from '../environment-costs.js';
+import { projectStateCostEstimate } from '../project-management-state.js';
 import { ConvergeExecutor, type PlanRunDocument } from '../../domain/plan/converge.executor.js';
 import { SpecStore } from '../../domain/spec/spec.store.js';
 import { environmentSpecSchema } from '../../domain/spec/spec.schema.js';
@@ -114,6 +115,83 @@ describe('issue #1297: stop asking about sub-dollar plumbing costs during previe
     const badRun = ctx.repos.runs.create({ projectId: project.id, environmentId: env.id, type: 'plan', plan: unbilledStorageDoc as unknown as Record<string, unknown> });
     ctx.repos.runs.updateStatus(badRun.id, 'succeeded');
     expect(new ConvergeExecutor().loadPlan(badRun.id)).toHaveProperty('error');
+
+    // Counterexample: malformed null address must return an invalid-plan error (never throw) and AWS must not qualify.
+    const nullAddrDoc: PlanRunDocument = {
+      ...apiDoc,
+      actions: [{
+        ...apiDoc.actions[0]!,
+        metadata: {
+          engineSegment: {
+            ...(apiDoc.actions[0]!.metadata!.engineSegment as Record<string, unknown>),
+            addresses: [null as unknown as string],
+          },
+        },
+      }],
+    };
+    const nullRun = ctx.repos.runs.create({ projectId: project.id, environmentId: env.id, type: 'plan', plan: nullAddrDoc as unknown as Record<string, unknown> });
+    ctx.repos.runs.updateStatus(nullRun.id, 'succeeded');
+    expect(new ConvergeExecutor().loadPlan(nullRun.id)).toHaveProperty('error');
+
+    const awsSpoofDoc: PlanRunDocument = {
+      ...apiDoc,
+      actions: [{
+        ...apiDoc.actions[0]!,
+        resource: { ...apiDoc.actions[0]!.resource, provider: 'aws' },
+      }],
+    };
+    const awsRun = ctx.repos.runs.create({ projectId: project.id, environmentId: env.id, type: 'plan', plan: awsSpoofDoc as unknown as Record<string, unknown> });
+    ctx.repos.runs.updateStatus(awsRun.id, 'succeeded');
+    expect(new ConvergeExecutor().loadPlan(awsRun.id)).toHaveProperty('error');
+  });
+
+  it('uses provider-specific project-state cost estimates (AWS KMS ~$1/mo, GCP/Azure pennies, free API/transfer/reuse $0) and preserves explicit spend-query cost guidance', async () => {
+    expect(projectStateCostEstimate('aws', { id: 'project-state:setup', type: 'create', billable: true })?.estimate).toMatch(/\$1\/month/);
+    expect(projectStateCostEstimate('gcp', { id: 'project-state:setup', type: 'create', billable: true })?.estimate).toMatch(/pennies/i);
+    expect(projectStateCostEstimate('gcp', { id: 'project-state:setup', type: 'create', billable: false })).toBeUndefined();
+    expect(projectStateCostEstimate('gcp', { id: 'project-state:transfer', type: 'update', billable: false })).toBeUndefined();
+    expect(projectStateCostEstimate('aws', { id: 'project-state:reuse', type: 'update', billable: false })).toBeUndefined();
+
+    // Paid one-time spend queries (e.g. AWS Cost Explorer up to $0.04) keep explicit query-cost disclosure.
+    const planId = '6f1c2b1e-8f0a-4c56-9d55-0d1f3a6f6a10';
+    const spendGuidance = approvalGuidance('hv_plan', planId, { planId, confirmActions: ['spend:aws'] }, { scope: 'spend' }, { digest: 'ab'.repeat(32) })!;
+    expect(spendGuidance.agentInstruction.message).toMatch(/maximum query cost/i);
+    expect(spendGuidance.agentInstruction.message).not.toMatch(/skip asking separately about pennies/i);
+
+    // Free project-state transfer step must not claim storage/key charges or "no app workloads yet".
+    const ctx = createCommandContext();
+    const commands = createCommandRegistry(ctx);
+    const project = ctx.repos.projects.create({ name: 'demo', defaultPlatform: 'cloudrun', gitRemoteUrl: 'https://github.com/acme/demo.git' });
+    new SpecStore().replace(project, {
+      version: 1,
+      project: project.name,
+      gitRemoteUrl: project.gitRemoteUrl,
+      environments: { staging: { hosting: { provider: 'cloudrun', region: 'us-central1', managementState: 'project' }, services: { web: {} } } },
+    });
+    vi.spyOn(infrastructure, 'planInfrastructureEngine').mockResolvedValue({
+      planRunId: 'plan-transfer-1',
+      environmentName: 'staging',
+      specRevision: 1,
+      actions: [{
+        id: 'project-state:transfer',
+        type: 'update',
+        resource: { kind: 'storage', name: 'hv-state-demo', provider: 'gcp' },
+        verified: true,
+        requiresConfirm: true,
+        reason: 'Move the reviewed encrypted infrastructure state to hv-state-demo.',
+      }],
+      confirmActions: ['project-state:transfer'],
+      warnings: [],
+    });
+    const transferRes = await commands.execute('hv_plan', { project: project.name, env: 'staging' }) as {
+      ok: boolean;
+      hint?: string;
+      data?: { costReview?: unknown };
+    };
+    expect(transferRes.ok).toBe(true);
+    expect(transferRes.data?.costReview).toBeUndefined();
+    expect(transferRes.hint).toMatch(/no new storage or key charges/i);
+    expect(transferRes.hint).not.toMatch(/no app workloads yet/i);
   });
 
   it('omits unrelated full-app costReview on project-state:setup plans in hv_plan and uses calm shared-state plumbing guidance', async () => {
