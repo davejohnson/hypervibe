@@ -33,7 +33,7 @@ async function fixture(options: {
   malformedEnvironmentInventory?: boolean; environmentInventoryFailure?: boolean;
   productionAutoDeploy?: boolean; productionCanEnable?: boolean; productionConfigSource?: Record<string, unknown>;
   hideDisabledTrigger?: boolean; loseUpdateReply?: boolean; ignoreUpdate?: boolean; denyStatus?: boolean;
-  afterUpdate?: () => void;
+  afterUpdate?: (instance: { id: string }) => void;
   loseReleaseReply?: boolean; releaseStatuses?: string[]; releaseReceipt?: Record<string, unknown>;
   rejectCommit?: boolean; releaseErrorEnvelope?: { body: Record<string, unknown>; status?: number };
 } = {}) {
@@ -97,7 +97,9 @@ async function fixture(options: {
       mutations.push('serviceInstanceAutoDeployUpdate');
       if (input.projectId !== projectId || input.serviceId !== serviceId || !autoDeploy.has(input.environmentId)) throw new Error('Invalid target');
       if (!options.ignoreUpdate) autoDeploy.set(input.environmentId, input.enabled);
-      options.afterUpdate?.();
+      const instance = instances.find(row => row.environmentId === input.environmentId);
+      if (!instance) throw new Error('Missing service instance');
+      options.afterUpdate?.(instance);
       return { enabled: input.enabled };
     },
     serviceInstanceDeployV2: (args: { serviceId: string; environmentId: string; commitSha: string }) => {
@@ -308,6 +310,18 @@ describe('GitHub autodeploy on a shared Railway service', () => {
     expect(f.errors).toEqual([]);
   });
 
+  it('verifies a pause when Railway removes the only branch evidence without authorizing another write', async () => {
+    const f = await fixture({ hideDisabledTrigger: true, loseUpdateReply: true });
+    expect(await f.adapter.setServiceAutoDeploy(disable)).toMatchObject({ success: true });
+    const observed = (await f.adapter.observe(f.production)).services[0];
+    expect(observed.source).toEqual({ repo: source.repo });
+    expect(observed.autoDeployEnabled).toBe(false);
+    expect(await f.adapter.setServiceAutoDeploy({ ...disable, enabled: true })).toMatchObject({ success: false });
+    expect(await f.adapter.releaseNativeCommit({ ...target, ...source, commitSha: releaseSha })).toMatchObject({ status: 'blocked' });
+    expect(f.mutations).toEqual(['serviceInstanceAutoDeployUpdate']);
+    expect(f.errors).toEqual([]);
+  });
+
   it('recovers a lost write reply by readback and avoids another write on retry', async () => {
     const f = await fixture({ loseUpdateReply: true, productionCanEnable: false });
     expect(await f.adapter.setServiceAutoDeploy(disable)).toMatchObject({ success: true });
@@ -351,6 +365,9 @@ describe('GitHub autodeploy on a shared Railway service', () => {
   });
 
   it('requires the setting and the same linked branch on readback, even after acknowledgement', async () => {
+    const replaced = await fixture({ hideDisabledTrigger: true, afterUpdate: instance => { instance.id = 'replacement-instance'; } });
+    expect(await replaced.adapter.setServiceAutoDeploy(disable)).toMatchObject({ success: false });
+    expect(replaced.mutations).toEqual(['serviceInstanceAutoDeployUpdate']);
     const unchanged = await fixture({ ignoreUpdate: true });
     expect(await unchanged.adapter.setServiceAutoDeploy(disable)).toMatchObject({ success: false });
     expect(unchanged.mutations).toEqual(['serviceInstanceAutoDeployUpdate']);

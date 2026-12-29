@@ -53,8 +53,10 @@ automatic releases before a policy change lands, run `hv_plan` with
 `scope="pause-autodeploy"` from the published production branch, review its
 service targets and apply that plan. Check the switches in
 `hv_status.deploySource.autoDeployByService`. Each service should read
-`false` before merging the policy change. An unknown value needs a fresh
-provider check. Set `deploy.autoDeploy=false` in the environment's published
+`false` before merging the policy change. Railway may omit the trigger branch
+after a pause. Use the explicit switch result. An unknown value needs a fresh
+provider check. Re-enabling pushes or releasing manually requires Railway to
+confirm the branch again. Set `deploy.autoDeploy=false` in the environment's published
 spec to keep this policy. A later explicit `hv_deploy` releases the reviewed
 branch commit for that environment.
 

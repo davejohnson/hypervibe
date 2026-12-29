@@ -1791,6 +1791,8 @@ function diffDeploySource(
     return `Deploy source repo is ${live.source?.repo}, expected ${expected.repo}`;
   }
   if (!live.source?.branch) {
+    // A paused trigger can disappear. Reconnecting the same repository could undo the pause.
+    if (live.autoDeployEnabled === false && live.sourceState === 'connected') return;
     return `Deploy source branch is not recorded (expected ${expected.branch}); reconnect the deploy source`;
   }
   if (live.source?.branch && live.source.branch !== expected.branch) {

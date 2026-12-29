@@ -131,6 +131,7 @@ import { reservedRuntimeEnvError } from '../services/runtime-env-policy.js';
 import { inspectEmailSenderReadiness, type EmailSenderReadiness } from '../services/email-sender-readiness.service.js';
 import {
   desiredNativeAutoDeploy,
+  pausedSourceBlocker,
   isProviderNativeDeploySourceAction,
   planProviderNativeDeploySources,
 } from '../services/provider-native-deploy-source.service.js';
@@ -2411,6 +2412,8 @@ export class PlanService {
     });
     const databaseScopeBinding = await planDatabaseScopeBinding({ spec: environmentSpec, environment,
       components: local.components, project: projectForPlan, adapterFactory, databaseBindings: this.componentRepo });
+    const pauseBlock = scope === 'full' && pausedSourceBlocker(environmentSpec, observed);
+    if (pauseBlock) return { error: pauseBlock };
     const nativeDeploySources = this.nativeDeploySourcePlan(projectForPlan, environmentName, environment, environmentSpec, observed);
     if (desiredNativeAutoDeploy(environmentSpec) !== undefined && nativeDeploySources.actions.length) {
       return { error: 'The provider-native deployment setting or target changed during planning. Run hv_plan again to review the trigger before other changes.' };

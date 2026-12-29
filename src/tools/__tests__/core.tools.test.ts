@@ -3877,7 +3877,7 @@ describe('hv_plan / hv_status / hv_apply', () => {
     await t.close();
   });
 
-  async function nativeRailwayFixture(switches: Record<string, boolean | null>, desired?: boolean) {
+  async function nativeRailwayFixture(switches: Record<string, boolean | null>, desired?: boolean, hideBranch = false) {
     const t = await makeClient();
     const name = 'native-push-status';
     const repo = 'davejohnson/' + name;
@@ -3901,18 +3901,19 @@ describe('hv_plan / hv_status / hv_apply', () => {
         services: Object.fromEntries(names.map(key => [key, { serviceId: 'svc-' + key }])),
       },
     });
-    mockObserved({
+    const observe = (values: Record<string, boolean | null>) => mockObserved({
       provider: 'railway', observedAt: new Date().toISOString(), projectExists: true,
       projectId: 'rp-1', environmentId: 'rail-env-1', partial: false, warnings: [], databases: [],
-      services: Object.entries(switches).map(([key, enabled]) => ({
+      services: Object.entries(values).map(([key, enabled]) => ({
         name: key, externalId: 'svc-' + key, workloadKind: 'web', customDomains: [],
-        config: { startCommand: 'npm start' }, source: { repo, branch: 'main' }, sourceState: 'connected',
+        config: { startCommand: 'npm start' }, source: hideBranch ? { repo } : { repo, branch: 'main' }, sourceState: 'connected',
         ...(enabled !== null ? { autoDeployEnabled: enabled } : {}),
         envVarKeys: [], envVarHashes: {}, status: 'running',
       })),
     });
 
-    return { t, name, repo };
+    observe(switches);
+    return { t, name, repo, observe };
   }
 
   it.each<{ switches: Record<string, boolean | null>; reported: boolean | null }>([
@@ -3928,6 +3929,48 @@ describe('hv_plan / hv_status / hv_apply', () => {
     expect(status.data.deploySource.observed.web).toBe(repo + '@main');
     expect(status.data.deploySource.pushToDeploy).toBe(reported);
     expect(status.data.deploySource.autoDeployByService).toEqual(switches);
+    await t.close();
+  });
+
+  it('reports a verified disabled switch without a branch and cannot use it to enable pushes', async () => {
+    const { t, name, repo } = await nativeRailwayFixture({ web: false }, true, true);
+    const target = { project: name, env: 'production' };
+    const status = await t.call('hv_status', target);
+    expect(status.data.deploySource).toMatchObject({ observed: { web: repo }, autoDeployByService: { web: false }, pushToDeploy: false });
+    const pause = await t.call('hv_plan', { ...target, scope: 'pause-autodeploy' });
+    expect(pause.data).toMatchObject({ actions: [], blocked: [] });
+    const enable = await t.call('hv_plan', target);
+    expect(enable.data.blocked.length).toBeGreaterThan(0);
+    await t.close();
+  });
+
+  it('blocks a full plan and an earlier connection action until an undeclared push policy is made explicit', async () => {
+    const { t, name, observe } = await nativeRailwayFixture({ web: null }, undefined, true);
+    // New environments receive an explicit default. An upgraded installation can still omit the policy.
+    const legacy = await t.call('hv_spec', { project: name, spec: { environments: { production: { deploy: { autoDeploy: null } } } } });
+    expect(legacy.ok).toBe(true);
+    expect((await t.call('hv_spec', { project: name })).data.spec.environments.production.deploy.autoDeploy).toBeUndefined();
+    const target = { project: name, env: 'production' };
+    const prior = await t.call('hv_plan', target);
+    expect(prior.data.actions).toContainEqual(expect.objectContaining({ id: 'service:web', type: 'update' }));
+    observe({ web: false });
+    const applied = await t.call('hv_apply', { project: name, planId: prior.data.planId });
+    expect(applied).toMatchObject({ ok: false, error: { message: expect.stringContaining('autoDeploy') } });
+    expect(await t.call('hv_plan', target)).toMatchObject({ ok: false, error: { message: expect.stringContaining('autoDeploy') } });
+    const recorded = await t.call('hv_spec', { project: name, spec: { environments: { production: { deploy: { autoDeploy: false } } } } });
+    expect(recorded.ok).toBe(true);
+    const repaired = await t.call('hv_plan', target);
+    expect(repaired.ok).toBe(true);
+    expect(repaired.data.actions).not.toContainEqual(expect.objectContaining({ id: 'service:web', type: 'update' }));
+    await t.close();
+  });
+
+  it('does not reconnect a paused source with no branch during an ordinary manual plan', async () => {
+    const { t, name } = await nativeRailwayFixture({ web: false }, false, true);
+    const plan = await t.call('hv_plan', { project: name, env: 'production' });
+    expect(plan.ok).toBe(true);
+    expect(plan.data.actions.filter((action: { resource: { kind: string }; type: string }) =>
+      action.resource.kind === 'service' && action.type !== 'noop')).toEqual([]);
     await t.close();
   });
 
