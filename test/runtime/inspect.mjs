@@ -59,6 +59,10 @@ async function inspect(input, code, action) {
     const text = response.content.filter(item => item.type === 'text').map(item => item.text).join('\n');
     assert(result.agentInstruction.message && text.includes(result.agentInstruction.message),
       `${label} missing agent instruction in MCP text`);
+    if (action === 'continue') {
+      const call = result.error.details.suggestedCall;
+      assert(text.includes(JSON.stringify(call)), `${label} missing exact retry in MCP text`);
+    }
   }
   return result;
 }

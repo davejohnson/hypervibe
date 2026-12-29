@@ -1,7 +1,7 @@
 # Rewriting the Hypervibe core in Go
 
-Implementation plan. TypeScript still ships. The first deliverable is an
-executable test of the [agent handoff contract](../connection-form-links.md#agent-handoff-contract).
+Implementation plan. TypeScript still ships. A separate Go candidate exercises
+the first read-only cases of the [agent handoff contract](../connection-form-links.md#agent-handoff-contract).
 
 The goal is to catch mistakes an agent can make when changing Hypervibe
 before they reach an app. A user asking to inspect one account should never
@@ -24,8 +24,8 @@ Start with three mistakes that span different boundaries.
 | A correction changes account or adds approval | Construct a retry from the permitted read fields only | Both interfaces return the exact scoped call. Following it once stops at missing access |
 | An unknown observation becomes permission to create | Require positive evidence of absence before admitting a create action | Replay a timeout beside a confirmed absence and count planned actions and writes |
 
-The first two cases run today against the packaged CLI and MCP server. The
-third belongs to the planner milestone. Reassess the design if the same
+The first two cases run against both the packaged runtime and the Go candidate.
+The third belongs to the planner milestone. Reassess the design if the same
 mistakes still pass, or preventing one requires editing both interfaces.
 
 ## Shape of the Go core
@@ -47,7 +47,32 @@ mistakes still pass, or preventing one requires editing both interfaces.
   copying optional integrations into Go or freezing their count in tests.
   A missing required extension must block the affected plan.
 
-## First executable test
+## Run the read-only candidate
+
+From the repository root, use Go 1.27 or later. The module uses Go's strict
+JSON decoder and the official MCP SDK. The executable needs no Node runtime.
+
+```sh
+go -C go vet ./...
+go -C go test -race ./...
+go -C go build -o ../.build/hypervibe ./cmd/hypervibe
+.build/hypervibe --help
+HYPERVIBE_DATA_DIR="$(mktemp -d)" .build/hypervibe inspect --json
+```
+
+The candidate lists connection inspection for Cloud Run, AWS and Azure.
+Use `inspect --input - --json` with one JSON object on stdin. The equivalent
+MCP tool is `hv_inspect` over `hypervibe mcp`. Both accept an empty object for
+discovery. For a connection, supply `provider` and optionally `scope` and
+`resource: "connection"`. Scope accepts a Google project ID, AWS account ID
+or Azure subscription ID. Repository scopes are outside this increment.
+
+The candidate checks for an absent or empty data directory on every call.
+It stops on existing or unreadable state. It cannot read accounts, load
+plugins, sign in, contact providers, make plans or write infrastructure.
+Keep existing installations and agent registrations on TypeScript.
+
+## Check both interfaces
 
 Run the [packaged test](../../src/__tests__/packaged-mcp.test.ts) with the
 repository dependencies installed. It builds a fresh tarball and runs the
@@ -61,7 +86,7 @@ For a built checkout or a native candidate, pass the entry point directly.
 
 ```sh
 node test/runtime/inspect.mjs dist/index.js
-node test/runtime/inspect.mjs /path/to/hypervibe
+node test/runtime/inspect.mjs .build/hypervibe
 ```
 
 The runner uses temporary state and the repository's MCP client. It exercises
@@ -73,10 +98,11 @@ These checks establish only the behaviors they exercise.
 
 ## Order of work
 
-1. **Read-only Go candidate.** Start with version, help, MCP initialization
-   and the inspection cases above. Expose only implemented operations in the
-   candidate. Run the same checks against both builds in CI alongside
-   `go vet` and race-enabled Go tests. Keep the candidate out of installers.
+1. **Read-only Go candidate.** Version, help, MCP initialization and the
+   inspection cases above run separately from the shipping package. The
+   [Go check](../../.github/workflows/go-contract.yml) runs the shared
+   contract, `go vet` and race-enabled tests on changes to the candidate
+   and its test inputs. Keep the candidate out of installers.
 2. **Existing projects.** Read copies of current and historical SQLite state,
    specs, bindings, receipts and synthetic encrypted credentials. Prove that
    corrupt, unknown and ambiguous state stops safely. Test upgrades and returning
