@@ -1,0 +1,39 @@
+name: Go candidate
+
+on:
+  pull_request:
+    paths:
+      - "go/**"
+      - "test/runtime/**"
+      - ".github/workflows/go-contract.yml"
+      - ".node-version"
+      - "package*.json"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  inspect:
+    name: Go CLI and MCP contract
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: go/go.sum
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: ".node-version"
+          cache: npm
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+      - run: go -C go vet ./...
+      - run: go -C go test -race ./...
+      - name: Exercise the native executable through both interfaces
+        run: |
+          go -C go build -o "$RUNNER_TEMP/hypervibe" ./cmd/hypervibe
+          node test/runtime/inspect.mjs "$RUNNER_TEMP/hypervibe"
