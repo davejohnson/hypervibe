@@ -1,4 +1,5 @@
 import { localConnectionRoleInputs } from '../../../domain/services/connection-roles.js';
+import type { FailureDiagnostic } from '../../../domain/errors/failure-diagnostic.js';
 import { nativeDatabaseConnectivity } from '../../../domain/registry/database-connectivity.js';
 import { railwayDeploySource } from './railway-deploy-source.js';
 import {
@@ -7121,6 +7122,7 @@ export class RailwayAdapter implements
     const credentialConsumers: DatabaseCredentialConsumer[] = [];
     const caches: ObservedCache[] = [];
     const storage: ObservedStorage[] = [];
+    const diagnostics: FailureDiagnostic[] = [];
     let databaseObservationComplete = true;
     let cacheObservationComplete = true;
 
@@ -7306,7 +7308,13 @@ export class RailwayAdapter implements
         cachedSource: bindings.services?.[observedServiceName]?.source,
       });
       const autoDeploy = sourceObservation.state === 'connected' || instanceSourceRepo || instance.source?.repo || configuredSource?.repo
-        ? await readRailwayAutoDeploy(this.client, { projectId, environmentId, serviceId: node.id }) : undefined;
+        ? await readRailwayAutoDeploy(this.client, { projectId, environmentId, serviceId: node.id }, {
+            maxAttempts: 3,
+            onDiagnostic: (diagnostic) => {
+              if (diagnostics.length < 50) diagnostics.push(diagnostic);
+            },
+          })
+        : undefined;
       const source = autoDeploy?.source ?? sourceObservation.source;
       const sourceState = autoDeploy ? 'connected' : sourceObservation.state;
       if (sourceState === 'unknown') {
@@ -7431,6 +7439,7 @@ export class RailwayAdapter implements
       },
       partial,
       warnings,
+      ...(diagnostics.length > 0 ? { diagnostics } : {}),
     };
   }
 

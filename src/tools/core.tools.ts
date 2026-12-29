@@ -1185,7 +1185,11 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
         ...(envRoot && scope !== 'retained-cleanup' && includeEnvFile !== false ? { localSecretFiles: [path.join(envRoot, `.env.${plannedEnvironment}`), path.join(envRoot, '.env')] } : {}),
       });
       if ('error' in result) {
-        return commandError('VALIDATION', result.error, { next: ['hv_spec'] });
+        return commandError(result.errorCode ?? 'VALIDATION', result.error, {
+          ...(result.diagnostic ? { details: { diagnostic: result.diagnostic } } : {}),
+          ...(result.hint ? { hint: result.hint } : {}),
+          next: result.errorCode === 'PROVIDER_ERROR' ? ['hv_plan'] : ['hv_spec'],
+        });
       }
       const dnsReview = (dns: Pick<typeof result, 'planRunId' | 'environmentName' | 'specRevision' | 'warnings' | 'actions'>) => {
         const pendingDns = dns.actions.filter(action => action.type !== 'noop');
@@ -1632,6 +1636,7 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
             ...github.blocked,
           ];
           const drift = actions.filter((action) => action.type !== 'noop');
+          const statusConnectionBlocks = classifyPlanBlocks(blocked).connections;
           return commandSuccess({
             environment: envName,
             coverage: { repositoryFiles: 'included', repositorySettings: 'included', runtime: 'outside repository status' },
@@ -1643,15 +1648,17 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
             drift: drift.map(({ metadata: _metadata, ...action }) => action),
             unmanaged: [],
             blocked,
-            ...(blocked.length > 0 ? connectionRecoveryDetails(blocked, { project: project.name, gitRemoteUrl: project.gitRemoteUrl }) : {}),
+            ...(statusConnectionBlocks.length > 0 ? connectionRecoveryDetails(statusConnectionBlocks, { project: project.name, gitRemoteUrl: project.gitRemoteUrl }) : {}),
           }, {
             warnings: github.warnings,
-            hint: blocked.length > 0
-              ? connectionRecoveryHint(blocked, { project: project.name, gitRemoteUrl: project.gitRemoteUrl, after: 'Then rerun hv_status or hv_plan.' })
+            hint: statusConnectionBlocks.length > 0
+              ? connectionRecoveryHint(statusConnectionBlocks, { project: project.name, gitRemoteUrl: project.gitRemoteUrl, after: 'Then rerun hv_status or hv_plan.' })
+              : blocked.length > 0
+                ? blocked.map((entry) => entry.reason).filter(Boolean).join(' ')
               : drift.length > 0
                 ? 'Run hv_plan to get an executable plan for this drift.'
                 : 'Repository infrastructure is in sync.',
-            next: blocked.length > 0 ? ['hv_connections'] : drift.length > 0 ? ['hv_plan'] : undefined,
+            next: statusConnectionBlocks.length > 0 ? ['hv_connections'] : drift.length > 0 ? ['hv_plan'] : undefined,
           });
         }
         return commandError('NOT_FOUND', `Spec has no environment "${envName}".`, {
@@ -2003,7 +2010,9 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
           inputRequired: delegatedSecrets.inputRequired.length > 0 ? delegatedSecrets.inputRequired : undefined,
           secretBlockers: delegatedSecrets.blockers.length > 0 ? delegatedSecrets.blockers : undefined,
           blocked,
-          ...(blocked.length > 0 ? connectionRecoveryDetails(blocked, { project: project.name, gitRemoteUrl: project.gitRemoteUrl }) : {}),
+          ...(classifyPlanBlocks(blocked).connections.length > 0
+            ? connectionRecoveryDetails(classifyPlanBlocks(blocked).connections, { project: project.name, gitRemoteUrl: project.gitRemoteUrl })
+            : {}),
           ...(iosStatus ? { ios: iosStatus } : {}),
           deploySource: {
             strategy: deployStrategy,
@@ -2019,12 +2028,14 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
         },
         {
           warnings: [...warnings, ...cloudflareStatusDrift.warnings, ...maintenance.warnings, ...nativeDeploySources.warnings, ...diff.warnings, ...cache.warnings, ...databaseResilience.warnings, ...sourceWarnings, ...ciDeploy.warnings, ...appliedSpecHash.warnings, ...ios.warnings, ...queues.warnings, ...storage.warnings, ...delegatedSecrets.warnings, ...stripeSync.warnings, ...email.warnings],
-          hint: blocked.length > 0
-            ? connectionRecoveryHint(blocked, {
+          hint: classifyPlanBlocks(blocked).connections.length > 0
+            ? connectionRecoveryHint(classifyPlanBlocks(blocked).connections, {
               project: project.name,
               gitRemoteUrl: project.gitRemoteUrl,
               after: 'After the connection verifies, rerun hv_status or hv_plan. Do not ask to run hv_plan for DNS/domain drift until the required connection is verified.',
             })
+            : blocked.length > 0
+              ? blocked.map((entry) => entry.reason).filter(Boolean).join(' ')
             : sourceWarnings.length > 0
               ? `Fix ${hostingMetadata?.displayName ?? envSpec.hosting.provider} native repository access and contributor permissions, then rerun hv_status or hv_plan.`
               : deployStrategy === 'branch' && deployTrigger === 'ci' && (ciNeedsSync || ciDeploy.error)
@@ -2046,8 +2057,10 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
                 : databaseRuntimeUnknown
                   ? 'Database consumer activation or retirement evidence is unsupported or incomplete. Review databaseConsumers; configuration, fresh SQL authentication and application operation remain separate checks.'
                   : 'Configuration is in sync, but runtime health is unverified. Use hv_health for HTTP services and hv_logs source="service" errorsOnly=true for workers.',
-          next: blocked.length > 0
+          next: classifyPlanBlocks(blocked).connections.length > 0
             ? ['hv_connections']
+            : blocked.length > 0
+              ? ['hv_plan']
             : sourceWarnings.length === 0 && delegatedSecrets.inputRequired.length === 0 && delegatedSecrets.blockers.length === 0
               && deployStrategy === 'branch' && deployTrigger === 'ci' && !ciNeedsSync && !ciDeploy.error && appliedSpecHashDrift.length > 0
               ? appliedContractState === 'unverified' ? ['hv_status', 'hv_plan'] : ['hv_plan', 'hv_apply']

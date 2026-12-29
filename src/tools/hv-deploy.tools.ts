@@ -286,7 +286,14 @@ export function registerHvDeployTools(commands: CommandRegistrar, ctx: CommandCo
         ...(secretRefs && Object.keys(secretRefs).length > 0 ? { secretRefs } : {}),
       });
       if ('error' in planned) {
-        return commandError('VALIDATION', planned.error, { next: ['hv_spec'] });
+        const isProviderError = planned.errorCode === 'PROVIDER_ERROR';
+        return commandError(planned.errorCode ?? 'VALIDATION', planned.error, {
+          ...(planned.diagnostic ? { details: { diagnostic: planned.diagnostic } } : {}),
+          ...(planned.hint
+            ? { hint: isProviderError ? planned.hint.replace(/\bhv_plan\b/g, 'hv_deploy') : planned.hint }
+            : {}),
+          next: isProviderError ? ['hv_deploy'] : ['hv_spec'],
+        });
       }
       const deploySourceStage = planned.actions.length > 0
         && planned.actions.every(isProviderNativeDeploySourceAction);

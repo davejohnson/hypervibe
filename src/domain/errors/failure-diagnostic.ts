@@ -193,6 +193,13 @@ export class FailureDiagnosticError extends Error {
   }
 }
 
+const MESSAGE_NETWORK_CAUSE_PATTERN = /\b(ECONNRESET|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|ECONNREFUSED|ECONNABORTED|EHOSTUNREACH|ENETUNREACH|EPIPE)\b/;
+
+function extractNetworkCauseCodeFromMessage(message: string): NetworkCauseCode | undefined {
+  const match = MESSAGE_NETWORK_CAUSE_PATTERN.exec(message);
+  return match?.[1] as NetworkCauseCode | undefined;
+}
+
 const GENERIC_ERROR_NAMES = new Set([
   'Error',
   'TypeError',
@@ -274,7 +281,11 @@ export function classifyErrorToDiagnostic(
   const operation = normalizeOperationOrStage(context.operation, 'operation');
   const stage = context.stage ? normalizeOperationOrStage(context.stage, 'stage') : undefined;
   const summary = boundDiagnosticSummary(context.summary);
-  const causeCode = extractNetworkCauseCode(error);
+  const causeCode = extractNetworkCauseCode(error)
+    ?? (error instanceof Error ? extractNetworkCauseCodeFromMessage(error.message) : undefined);
+  const fetchTransportError = causeCode === undefined
+    && error instanceof Error
+    && /\b(?:fetch failed|socket hang up)\b/i.test(error.message);
 
   const record = error && typeof error === 'object' ? error as Record<string, unknown> : {};
   const metadata = record.$metadata && typeof record.$metadata === 'object'
@@ -323,6 +334,8 @@ export function classifyErrorToDiagnostic(
     if (causeCode === 'ABORT_ERR') category = 'cancelled';
     else if (TIMEOUT_CAUSE_CODES.has(causeCode)) category = 'timeout';
     else category = 'network';
+  } else if (fetchTransportError) {
+    category = 'network';
   }
 
   return failureDiagnostic({
@@ -415,6 +428,13 @@ export function isTransientFailureDiagnostic(diagnostic: FailureDiagnostic | und
     && diagnostic.httpStatus !== undefined
     && diagnostic.httpStatus >= 500
     && diagnostic.httpStatus <= 599;
+}
+
+/** True when a read-only transport failure can be retried briefly without violating a provider Retry-After delay. */
+export function isRetryableTransportDiagnostic(diagnostic: FailureDiagnostic | undefined): boolean {
+  if (!diagnostic) return false;
+  if (diagnostic.retryAfterSeconds !== undefined && diagnostic.retryAfterSeconds > 0) return false;
+  return diagnostic.category === 'network' || diagnostic.category === 'timeout';
 }
 
 /** Code-only subset of a FailureDiagnostic safe for durable audit records. */
