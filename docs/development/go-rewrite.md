@@ -16,16 +16,17 @@ in a disposable build and show that a test fails for the intended reason.
 Compare the same change in both implementations. Record any mistake that gets
 through, the affected users and the regression test that now prevents it.
 
-Start with three mistakes that span different boundaries.
+Check mistakes that span different boundaries.
 
 | Mistake | Protection | Evidence |
 | --- | --- | --- |
 | A misspelled selector becomes an unscoped read | Decode strictly before choosing the operation | CLI and MCP reject the typo and tell the agent to stop |
 | A correction changes account or adds approval | Construct a retry from the permitted read fields only | Both interfaces return the exact scoped call. Following it once stops at missing access |
 | An unknown observation becomes permission to create | Require positive evidence of absence before admitting a create action | Replay a timeout beside a confirmed absence and count planned actions and writes |
+| A proposed disk unlocks its attachment | Only a verified prerequisite can satisfy a dependency | Compare the exact lookups and actions before and after the disk is bound |
 
 The first two cases run against both the packaged runtime and the Go candidate.
-The third runs against the TypeScript and Go service volume planners.
+The last two run against the TypeScript and Go service volume planners.
 Reassess the design if the same mistakes still pass, or preventing one
 requires editing both interfaces.
 
@@ -187,9 +188,27 @@ The [replays](../../go/internal/planner/volume_test.go) check the expected
 decisions in Go. The integration command below sends the same synthetic
 inputs to the [TypeScript comparison](../../test/runtime/volume-plan.mjs).
 It checks scoped reads, blockers, action identity, cost and confirmation
-flags, and counts provider writes. An unverified, blocked TypeScript update
-corresponds to a Go blocker with no action. This does not test live disks,
-staged mounts, deployment dependencies or apply.
+flags, and counts provider writes. An unverified, blocked TypeScript proposal
+corresponds to a Go blocker with no action.
+
+### Ordering volume components
+
+For a [staged mount](../service-volumes.md), the [Go planner](../../go/internal/planner/components.go)
+checks the complete dependency graph and each retained identity before the
+first lookup. It reads a dependent only when every prerequisite is already
+verified in this plan. A proposed change or local finalization requires a
+new plan. A ready shared prerequisite can satisfy a dependency without
+giving the app ownership.
+
+The [component cases](../../go/internal/planner/components_test.go) compare
+lookup order and action IDs, including their dependency lists. They exercise
+an attachment that needs both storage and networking, plus permissions that
+depend on attachment. Invalid graphs permit no reads. A failed lookup leaves
+independent work visible. Cancellation discards the whole result.
+
+These checks start from a resolved provider, project, environment, service
+and mount. They do not cover extra provider placement coordinates, multiple
+services, live disks, deployment ordering or apply.
 
 ## Check both interfaces
 

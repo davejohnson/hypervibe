@@ -7,9 +7,11 @@ import (
 	"strings"
 )
 
-// VolumeTarget is the resolved scope for a single, non-staged service mount.
+// VolumeTarget is the resolved scope for one service mount. Component is
+// empty for a single disk and part of the lookup identity for staged mounts.
 type VolumeTarget struct {
 	Provider, ProjectID, EnvironmentID, ServiceID, MountPath string
+	Component                                                string
 }
 
 type BindingState string
@@ -57,6 +59,7 @@ type VolumeOperation string
 
 const (
 	CreateVolume   VolumeOperation = "create"
+	UpdateVolume   VolumeOperation = "update"
 	FinalizeVolume VolumeOperation = "finalize"
 	NoopVolume     VolumeOperation = "noop"
 )
@@ -89,44 +92,62 @@ func (d VolumeDecision) Blocker() string {
 	return ""
 }
 
+func (t VolumeTarget) validMount(name string) bool {
+	for _, value := range []string{name, t.Provider, t.ProjectID, t.EnvironmentID, t.ServiceID, t.MountPath} {
+		if strings.TrimSpace(value) == "" {
+			return false
+		}
+	}
+	return t.Component == ""
+}
+
+func (b VolumeBinding) validFor(target VolumeTarget) bool {
+	switch b.State {
+	case Unbound:
+		return b.Target == (VolumeTarget{}) && b.ExternalID == ""
+	case Creating:
+		return b.Target == target && b.ExternalID == ""
+	case Bound, Identified:
+		return b.Target == target && strings.TrimSpace(b.ExternalID) != ""
+	default:
+		return false
+	}
+}
+
 // PlanVolume requires an existing service and a desired mount. A retained
 // identity can only be verified or finalized, never replaced or adopted.
 func PlanVolume(ctx context.Context, name string, target VolumeTarget, binding VolumeBinding, observe ObserveVolume) VolumeDecision {
-	for _, value := range []string{name, target.Provider, target.ProjectID, target.EnvironmentID, target.ServiceID, target.MountPath} {
-		if strings.TrimSpace(value) == "" {
-			return VolumeDecision{}
-		}
-	}
-	switch binding.State {
-	case Unbound:
-		if binding.Target != (VolumeTarget{}) || binding.ExternalID != "" {
-			return VolumeDecision{}
-		}
-	case Bound, Identified:
-		if binding.Target != target || strings.TrimSpace(binding.ExternalID) == "" {
-			return VolumeDecision{}
-		}
-	default:
-		// A creating marker means a write may already have happened.
+	if !target.validMount(name) || !binding.validFor(target) || binding.State == Creating {
 		return VolumeDecision{}
 	}
+	return planVolume(ctx, VolumeAction{ID: "volume:" + name, Target: target, Operation: CreateVolume, Billable: true}, binding, false, observe)
+}
+
+func planVolume(ctx context.Context, action VolumeAction, binding VolumeBinding, shared bool, observe ObserveVolume) VolumeDecision {
 	if observe == nil || ctx.Err() != nil {
 		return VolumeDecision{}
 	}
-	live, err := observe(ctx, target, binding.ExternalID)
-	if err != nil || ctx.Err() != nil || live.target != target {
+	live, err := observe(ctx, action.Target, binding.ExternalID)
+	if err != nil || ctx.Err() != nil || live.target != action.Target || binding.State == Creating {
 		return VolumeDecision{}
 	}
 
-	action := VolumeAction{ID: "volume:" + name, Target: target, ExternalID: binding.ExternalID}
+	action.ExternalID = binding.ExternalID
 	switch {
 	case live.absent && binding.State == Unbound:
-		action.Operation = CreateVolume
-		action.Billable = true
-	case !live.ready || live.externalID == "" || live.externalID != binding.ExternalID:
+		// Only confirmed absence permits the requested operation.
+	case !live.ready || strings.TrimSpace(live.externalID) == "":
+		return VolumeDecision{}
+	case binding.State == Unbound && shared:
+		// An existing shared prerequisite grants no ownership.
+		action.Operation = NoopVolume
+	case live.externalID != binding.ExternalID:
 		return VolumeDecision{}
 	case binding.State == Identified:
 		action.Operation = FinalizeVolume
+		if action.Target.Component == "" {
+			action.Billable = false
+		}
 	case binding.State == Bound:
 		action.Operation = NoopVolume
 	default:
@@ -134,5 +155,6 @@ func PlanVolume(ctx context.Context, name string, target VolumeTarget, binding V
 	}
 	action.RequiresConfirm = action.Operation != NoopVolume
 	action.DataBearing = action.RequiresConfirm
+	action.Billable = action.Billable && action.RequiresConfirm
 	return VolumeDecision{action: action}
 }

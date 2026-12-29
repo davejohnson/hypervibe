@@ -26,55 +26,100 @@ function target(t) {
   return { projectId: t.ProjectID, environmentId: t.EnvironmentID, serviceId: t.ServiceID, mountPath: t.MountPath };
 }
 
+function observation(read) {
+  if (read.State === 'timeout' || read.State === 'denied') throw new Error(read.State);
+  if (read.State === 'unknown') return { state: 'unknown', reason: 'Incomplete response' };
+  if (read.State === 'absent') return { state: 'absent' };
+  return { state: read.State, externalId: read.ExternalID, pendingDeletion: read.PendingDeletion,
+    ...(read.Ready !== null ? { ready: read.Ready } : {}) };
+}
+
+function retained(input) {
+  if (input.Components) {
+    const components = {};
+    for (const [key, binding] of Object.entries(input.Bindings)) {
+      if (binding.State !== 'unbound') components[key] = { state: binding.State, externalId: binding.ExternalID || undefined };
+    }
+    return Object.keys(components).length ? { web: {
+      provider: input.Target.Provider, target: target(input.Target), state: 'staged', components,
+    } } : {};
+  }
+  const { Binding } = input;
+  return Binding.State === 'unbound' ? {} : { web: {
+    provider: Binding.Target.Provider, target: target(Binding.Target), state: Binding.State, externalId: Binding.ExternalID || undefined,
+  } };
+}
+
+function checkAction(action, { Action, Blocker, DependsOn }, name, staged) {
+  assert.equal(action.metadata.blockedReason ?? '', Blocker, name);
+  assert.equal(action.verified, Action !== null, name);
+  assert.deepEqual(action.dependsOn ?? [], DependsOn ?? [], name);
+  if (!Action) {
+    // The staged planner retains the proposed type even when it blocks it.
+    if (!staged) assert.notEqual(action.type, 'create', name);
+    return;
+  }
+  assert.equal(action.id, Action.ID, name);
+  assert.equal(action.resource.provider, Action.Target.Provider, name);
+  assert.deepEqual(action.metadata.target, target(Action.Target), name);
+  assert.equal(action.metadata.component ?? '', Action.Target.Component, name);
+  assert.equal(action.metadata.externalId ?? '', Action.ExternalID, name);
+  const finalize = Action.Operation === 'finalize';
+  assert.equal(action.type, finalize ? 'update' : Action.Operation, name);
+  const operation = staged
+    ? (finalize ? 'serviceVolumeComponentFinalize' : 'serviceVolumeComponentApply')
+    : (finalize ? 'serviceVolumeFinalize' : 'serviceVolumeCreate');
+  assert.equal(action.metadata.operation, operation, name);
+  assert.equal(action.requiresConfirm ?? false, Action.RequiresConfirm, name);
+  assert.equal(action.dataBearing ?? false, Action.DataBearing, name);
+  assert.equal(action.billable ?? false, Action.Billable, name);
+}
+
 const cases = JSON.parse(readFileSync(0, 'utf8'));
 assert.ok(cases.length > 0);
-for (const { Name, Target, Binding, Read, Action, Blocker } of cases) {
+for (const input of cases) {
+  const { Name, Target, Binding, Read, Components, Reads, Decisions, Lookups } = input;
   const provider = Target.Provider;
   const environmentSpec = { hosting: { provider }, services: { web: { workloadKind: 'web', volume: { mountPath: Target.MountPath } } } };
   const environment = { platformBindings: {
     provider, projectId: Target.ProjectID, environmentId: Target.EnvironmentID, services: { web: { serviceId: Target.ServiceID } },
-    serviceVolumes: Binding.State === 'unbound' ? {} : { web: {
-      provider: Binding.Target.Provider, target: target(Binding.Target), state: Binding.State, externalId: Binding.ExternalID || undefined,
-    } },
+    serviceVolumes: retained(input),
   } };
   const reads = [];
   let writes = 0;
   const volumes = {
     async observe(scope, externalId) {
       reads.push({ scope, externalId });
-      if (Read.State === 'timeout' || Read.State === 'denied') throw new Error(Read.State);
-      if (Read.State === 'unknown') return { state: 'unknown', reason: 'Incomplete response' };
-      if (Read.State === 'absent') return { state: 'absent' };
-      return { state: Read.State, externalId: Read.ExternalID, pendingDeletion: Read.PendingDeletion,
-        ...(Read.Ready !== null ? { ready: Read.Ready } : {}) };
+      return observation(Read);
     },
     async create() { writes++; throw new Error('Planning attempted a write'); },
+  };
+  if (Components) volumes.staged = {
+    resolveTarget: async () => target(Target),
+    components: () => Components.map(c => ({
+      key: c.Key, description: c.Description, dependsOn: c.DependsOn,
+      operation: c.Operation, billable: c.Billable, sharedPrerequisite: c.SharedPrerequisite,
+    })),
+    async observeComponent(scope, key) {
+      reads.push({ scope, key });
+      return observation(Reads[key]);
+    },
+    applyComponent: volumes.create,
   };
 
   const serviceVolumes = await observeServiceVolumes({ environment, environmentSpec, volumes });
   const { actions } = planServiceVolumes({ environment, environmentSpec, observed: { serviceVolumes } });
   assert.equal(writes, 0, Name);
+  for (const action of actions) assert.deepEqual(action.resource, { kind: 'volume', name: 'web', provider }, Name);
+  if (Components) {
+    assert.deepEqual(reads, Lookups.map(key => ({ scope: target(Target), key })), Name);
+    assert.deepEqual(actions.map(a => a.id), Decisions.map(d => d.ID), Name);
+    actions.forEach((action, i) => checkAction(action, Decisions[i], Name, true));
+    continue;
+  }
   assert.ok(reads.length <= 1, Name);
   for (const read of reads) assert.deepEqual(read, { scope: target(Target), externalId: Binding.ExternalID || undefined }, Name);
   assert.equal(actions.length, 1, Name);
-  const [action] = actions;
-  assert.deepEqual(action.resource, { kind: 'volume', name: 'web', provider }, Name);
-  assert.equal(action.metadata.blockedReason ?? '', Blocker, Name);
-  assert.equal(action.verified, Action !== null, Name);
-  if (!Action) {
-    assert.notEqual(action.type, 'create', Name);
-    continue;
-  }
-
-  assert.equal(reads.length, 1, Name);
-  assert.equal(action.id, Action.ID, Name);
-  assert.equal(action.resource.provider, Action.Target.Provider, Name);
-  assert.deepEqual(action.metadata.target, target(Action.Target), Name);
-  assert.equal(action.metadata.externalId ?? '', Action.ExternalID, Name);
-  assert.equal(action.type, Action.Operation === 'finalize' ? 'update' : Action.Operation, Name);
-  assert.equal(action.metadata.operation, Action.Operation === 'finalize' ? 'serviceVolumeFinalize' : 'serviceVolumeCreate', Name);
-  assert.equal(action.requiresConfirm ?? false, Action.RequiresConfirm, Name);
-  assert.equal(action.dataBearing ?? false, Action.DataBearing, Name);
-  assert.equal(action.billable ?? false, Action.Billable, Name);
-  assert.deepEqual(action.dependsOn ?? [], [], Name);
+  if (input.Action) assert.equal(reads.length, 1, Name);
+  checkAction(actions[0], input, Name, false);
 }
