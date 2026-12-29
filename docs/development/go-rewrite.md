@@ -25,8 +25,9 @@ Start with three mistakes that span different boundaries.
 | An unknown observation becomes permission to create | Require positive evidence of absence before admitting a create action | Replay a timeout beside a confirmed absence and count planned actions and writes |
 
 The first two cases run against both the packaged runtime and the Go candidate.
-The third belongs to the planner milestone. Reassess the design if the same
-mistakes still pass, or preventing one requires editing both interfaces.
+The third runs against the TypeScript and Go service volume planners.
+Reassess the design if the same mistakes still pass, or preventing one
+requires editing both interfaces.
 
 ## Shape of the Go core
 
@@ -170,6 +171,25 @@ record at 1 MiB. A nonblank override takes precedence. Missing, malformed or
 unsafe keys stop the read. Go never generates a replacement key or changes
 permissions. This checks file and message compatibility only. It does not
 test live credentials, select an account, renew sessions or migrate a store.
+
+### Planning a retained service volume
+
+The [Go planner](../../go/internal/planner/volume.go) handles one desired mount
+on an existing service. It accepts a provider lookup function with no write
+capability. There is no CLI or MCP entry point for supplying observations.
+
+Only an explicitly unbound mount and confirmed absence in the exact scope
+can propose a billable create. A failed lookup, changed identity or unresolved
+write blocks the proposal. An acknowledged disk can be finalized locally
+after verification. A verified bound disk needs no change.
+
+The [replays](../../go/internal/planner/volume_test.go) check the expected
+decisions in Go. The integration command below sends the same synthetic
+inputs to the [TypeScript comparison](../../test/runtime/volume-plan.mjs).
+It checks scoped reads, blockers, action identity, cost and confirmation
+flags, and counts provider writes. An unverified, blocked TypeScript update
+corresponds to a Go blocker with no action. This does not test live disks,
+staged mounts, deployment dependencies or apply.
 
 ## Check both interfaces
 
