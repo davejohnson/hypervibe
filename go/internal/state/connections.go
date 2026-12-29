@@ -43,19 +43,40 @@ func (r *Reader) SafeScope(key string) bool {
 
 // Connections returns nil only for a fresh installation. Existing, empty
 // databases remain distinct from fresh state and from failed reads.
-func (r *Reader) Connections(ctx context.Context, providers []string) (result map[string][]Connection, err error) {
+func (r *Reader) Connections(ctx context.Context, providers []string) (map[string][]Connection, error) {
+	var result map[string][]Connection
+	err := r.withSnapshot(ctx, func(db *sql.DB) error {
+		result = make(map[string][]Connection)
+		for _, provider := range providers {
+			rows, err := r.readProvider(ctx, db, provider)
+			if err != nil {
+				return fmt.Errorf("read local connections: %w", err)
+			}
+			result[provider] = rows
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+// Fresh installations have no snapshot. Never invoke a read with partial
+// state or keep a handle to a previous request's private copy.
+func (r *Reader) withSnapshot(ctx context.Context, read func(*sql.DB) error) (err error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return err
 	}
 	image, err := capture(ctx)
 	if err != nil || image == nil {
-		return nil, err
+		return err
 	}
 	name, store, err := vfs.New(image)
 	if err != nil {
-		return nil, fmt.Errorf("create read-only snapshot: %w", err)
+		return fmt.Errorf("create read-only snapshot: %w", err)
 	}
 	defer func() { err = errors.Join(err, store.Close()) }()
 	// immutable skips WAL recovery. Only use it on our frozen image when
@@ -67,28 +88,21 @@ func (r *Reader) Connections(ctx context.Context, providers []string) (result ma
 	db, err := sql.Open("sqlite", "file:"+database+"?vfs="+name+mode+
 		"&mode=ro&_query_only=on&_pragma=trusted_schema(0)&_pragma=temp_store(MEMORY)")
 	if err != nil {
-		return nil, fmt.Errorf("open connection metadata: %w", err)
+		return fmt.Errorf("open local metadata: %w", err)
 	}
 	defer func() { err = errors.Join(err, db.Close()) }()
 	db.SetMaxOpenConns(1)
 	var integrity string
 	if err := db.QueryRowContext(ctx, "PRAGMA quick_check(1)").Scan(&integrity); err != nil {
-		return nil, fmt.Errorf("check snapshot: %w", err)
+		return fmt.Errorf("check snapshot: %w", err)
 	}
 	if integrity != "ok" {
-		return nil, errors.New("invalid SQLite snapshot")
+		return errors.New("invalid SQLite snapshot")
 	}
 	if err := checkHistory(ctx, db); err != nil {
-		return nil, fmt.Errorf("check local schema: %w", err)
+		return fmt.Errorf("check local schema: %w", err)
 	}
-	result = make(map[string][]Connection)
-	for _, provider := range providers {
-		result[provider], err = r.readProvider(ctx, db, provider)
-		if err != nil {
-			return nil, fmt.Errorf("read local connections: %w", err)
-		}
-	}
-	return result, nil
+	return read(db)
 }
 
 func (r *Reader) readProvider(ctx context.Context, db *sql.DB, provider string) ([]Connection, error) {

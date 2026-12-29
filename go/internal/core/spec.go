@@ -20,8 +20,7 @@ type checkout struct {
 	Summary state.RepositorySummary `json:"repositorySummary"`
 }
 
-func Spec() (ReadCommand, error) {
-	reader := state.NewReader()
+func spec(reader *state.Reader) (ReadCommand, error) {
 	return readCommand("spec", `Read this checkout's summary with {"project":"exact-name"}. No editable spec, live verification or changes.`,
 		func(ctx context.Context, input specInput) Result {
 			if input.Project == "" {

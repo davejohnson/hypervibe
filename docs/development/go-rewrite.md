@@ -120,6 +120,37 @@ summary and leaves unrelated settings and plugin configuration uninterpreted.
 Use the installed TypeScript runtime for a complete editable spec, full
 validation, plugin checks, adoption and changes.
 
+### Reading deployment receipts
+
+Use `runs --input - --json` or `hv_runs` with the exact project name,
+stable environment key and lowercase version 4 UUID of one local `apply` or
+`deploy` attempt.
+For example, this input selects one attempt even after a retry.
+
+```json
+{"action":"get","project":"demo","env":"prod","runId":"aaaaaaaa-bbbb-4ccc-8ddd-000000000001"}
+```
+
+A successful read sets `ok` to true even when the operation failed. Read
+`data.run.status` for the saved outcome. The reader checks that the environment
+belongs to the project and the attempt belongs to both. Missing and out-of-scope
+records return the same error. The reader never switches to the latest attempt.
+
+Receipts preserve append order, status and time. The same step always has the
+same number within an attempt. Step names, results, plans and raw errors stay
+private. A success for one step cannot resolve another step's pending receipt.
+For a successful run, receipt times must fall inside the attempt. Native
+release checkpoints must agree on the commit, target and acknowledged
+deployment. Every recorded infrastructure change in a successful engine
+segment must have succeeded. The reader stops on inconsistent evidence or
+a receipt array over 1 MiB or 4,096 entries.
+
+Only the saved run can establish local success. A pending run with a completion
+time has ended with an unknown outcome. An apply marked interrupted remains
+failed, with `interrupted` set to true. Every non-success status tells the
+agent to stop and report. The candidate cannot verify cloud outcomes, mark a
+run interrupted, wait for changes or restart an operation.
+
 ## Check both interfaces
 
 Run the [packaged test](../../src/__tests__/packaged-mcp.test.ts) with the
@@ -148,7 +179,9 @@ The [SQLite check](../../test/runtime/sqlite.mjs) creates temporary databases
 with the TypeScript adapter and historical schema fixtures. It checks both Go
 interfaces across commits, rollbacks, checkpoints, damage and schema changes.
 It compares file contents, permissions and modification times before and after
-each inspection. The [checkout check](../../test/runtime/project.mjs) compares
+each inspection. Its [receipt cases](../../test/runtime/runs.mjs) use the
+shipping run repository to replay failed attempts, interruptions and retries.
+The [checkout check](../../test/runtime/project.mjs) compares
 both interfaces with the TypeScript readers on a current multi-cloud project
 and an [unchanged Railway fixture](../../src/application/__tests__/fixtures/legacy-railway-app-v0.1.50/spec.json).
 With repository dependencies and the candidate built, run
@@ -167,9 +200,9 @@ node test/runtime/project.mjs .build/hypervibe
    [Go check](../../.github/workflows/go-contract.yml) runs the shared
    contract, `go vet` and race-enabled tests on changes to the candidate
    and its test inputs. Keep the candidate out of installers.
-2. **Existing projects.** Connection discovery and checkout summaries now
-   exercise SQLite history, specs and repository bindings. Next read receipts
-   and synthetic encrypted credentials. Prove that
+2. **Existing projects.** Connection discovery, checkout summaries and run
+   receipts now exercise SQLite history, specs and repository bindings. Next
+   check credential compatibility with synthetic encrypted data. Prove that
    corrupt, unknown and ambiguous state stops safely. Test upgrades and returning
    to the old executable before enabling writes. Preserve access for a second
    operator with their own credentials.

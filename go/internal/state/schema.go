@@ -54,6 +54,12 @@ func checkHistory(ctx context.Context, db *sql.DB) error {
 	if last < 3 {
 		return errors.New("scoped connections are unavailable")
 	}
+	// Migration 4 added the Git remote to projects. Check the definitions
+	// behind the run-to-environment-to-project join, including uniqueness.
+	expected["history"] = "8a5c35bf6a8546d29e97186b6562203ed96829fd625a2f4d49f7e08429d82f5a"
+	if last == 3 {
+		expected["history"] = "19c45664d0e5a1143ed288fda0d65b459871d18d3853114c3dd30fbaa8234f59"
+	}
 	if last >= 13 || last >= 11 && expected["companion"] == "" {
 		expected["apply"] = "6ad704aa92c972c5376789bfe99289cdefe38d454e6310947890d208838a596c"
 	}
@@ -66,7 +72,8 @@ func checkHistory(ctx context.Context, db *sql.DB) error {
 func checkObjects(ctx context.Context, db *sql.DB, expected map[string]string) error {
 	rows, err := db.QueryContext(ctx, `
 		SELECT name, sql FROM sqlite_schema WHERE sql IS NOT NULL AND (
-		  name IN ('connections', 'schema_migrations', 'idx_runs_succeeded_apply_plan', 'idx_runs_running_apply_environment')
+		  name IN ('connections', 'schema_migrations', 'projects', 'environments', 'runs',
+		           'idx_runs_succeeded_apply_plan', 'idx_runs_running_apply_environment')
 		  OR name GLOB 'companion_*' OR name GLOB 'idx_companion_*'
 		  OR name GLOB 'rotation_workflow*' OR name GLOB 'idx_rotation_workflow*'
 		  OR name GLOB 'provider_login_*' OR name GLOB 'idx_provider_login_*'
@@ -84,6 +91,8 @@ func checkObjects(ctx context.Context, db *sql.DB, expected map[string]string) e
 		key := strings.TrimPrefix(name, "idx_")
 		group := "base"
 		switch {
+		case name == "projects" || name == "environments" || name == "runs":
+			group = "history"
 		case strings.HasPrefix(key, "runs_"):
 			group = "apply"
 		case strings.HasPrefix(key, "companion_"):

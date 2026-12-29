@@ -42,13 +42,32 @@ func readCommand[T any](name, description string, handle func(context.Context, T
 
 const inspectName = "inspect"
 
-func Inspect() (ReadCommand, error) {
+// All commands in a server share the same bound on concurrent SQLite reads.
+func ReadCommands() ([]ReadCommand, error) {
+	reader := state.NewReader()
+	var commands []ReadCommand
+	names := make(map[string]bool)
+	for _, build := range []func(*state.Reader) (ReadCommand, error){inspect, spec, runs} {
+		cmd, err := build(reader)
+		if err != nil {
+			return nil, fmt.Errorf("prepare read command: %w", err)
+		}
+		if names[cmd.Name] {
+			return nil, fmt.Errorf("duplicate command %q", cmd.Name)
+		}
+		names[cmd.Name] = true
+		commands = append(commands, cmd)
+	}
+	return commands, nil
+}
+
+func inspect(reader *state.Reader) (ReadCommand, error) {
 	providers := map[selector]provider{
 		"cloudrun": {"GCP Cloud Run", "bootstrap", regexp.MustCompile(`^[a-z][a-z0-9-]{4,28}[a-z0-9]$`)},
 		"aws":      {"Amazon Web Services", "sign-in", regexp.MustCompile(`^[0-9]{12}$`)},
 		"azure":    {"Microsoft Azure", "sign-in", regexp.MustCompile(`(?i)^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$`)},
 	}
-	catalog := registry{byName: providers, state: state.NewReader()}
+	catalog := registry{byName: providers, state: reader}
 	return readCommand(inspectName, "Omit all inputs to list saved cloud connection statuses. "+
 		"This read-only Go candidate cannot verify live access or load plugins.", catalog.inspect)
 }
