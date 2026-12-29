@@ -426,13 +426,19 @@ describe('Cloudflare capability detector (spec + persisted bindings)', () => {
     expect(cloudflareUsageReasonsForEnvironment(plainGcp, {
       platformBindings: {
         domainDns: { zoneId: ZONE_ID, proxied: true },
-        email: { dns: { provider: 'cloudflare', zoneId: ZONE_ID } },
+        email: {
+          dns: { provider: 'cloudflare', zoneId: ZONE_ID },
+          forwarding: { dns: { id: ZONE_ID } },
+        },
+        domainRedirects: { zoneId: ZONE_ID, accountId: ACCOUNT_ID, managedHosts: ['www.example.com'] },
         domainRegistrations: { 'example.com': { domain: 'example.com', provider: 'cloudflare', status: 'in_progress' } },
         maintenanceEdge: { workerName: 'maint' },
       },
     })).toEqual(expect.arrayContaining([
       'persisted_dns_binding',
       'persisted_email_dns_binding',
+      'persisted_email_forwarding_binding',
+      'persisted_redirects_binding',
       'persisted_registrar_binding',
       'persisted_edge_binding',
     ]));
@@ -515,6 +521,169 @@ describe('Plugin trust hardening: live credential verification, rollback revocat
     expect(ctx.secretStore.decryptObject(afterThrow.credentialsEncrypted)).toEqual({ apiKey: 'good-secret-1' });
   });
 
+  it('saveVerifiedConnection passes scope, supports async factories, runs transforms once, and refuses to overwrite a concurrent credential rotation', async () => {
+    let releaseVerify!: () => void;
+    const verifyGate = new Promise<void>((resolve) => { releaseVerify = resolve; });
+    const seenScopes: Array<string | undefined> = [];
+    const seenKeys: string[] = [];
+
+    registerPlugin(baseV4Plugin({
+      providers: [{
+        name: 'async-scoped',
+        displayName: 'Async Scoped',
+        category: 'email',
+        credentialsSchema: z.object({
+          apiKey: z.string().min(4).transform((val) => `${val}-parsed`),
+        }),
+        factory: async (creds) => {
+          const typed = creds as { apiKey: string };
+          seenKeys.push(typed.apiKey);
+          return {
+            verify: async (scope?: string) => {
+              seenScopes.push(scope);
+              if (scope === 'wrong-scope') return { success: false, error: 'Scope mismatch' };
+              if (scope === 'race-scope') await verifyGate;
+              return { success: true };
+            },
+          };
+        },
+        guidance: {
+          setupMethod: 'manual',
+          displayName: 'Async Scoped',
+          tokenType: 'API key',
+          setupUrl: 'https://example.test',
+          permissions: ['read'],
+          credentialExample: 'hv_connections provider="async-scoped" action="connect"',
+        },
+      }],
+    }));
+
+    const ctx = createCommandContext();
+    const connectCtx = createPluginConnectContext(ctx, '@test/plugin-v4', new Set(['async-scoped']));
+
+    // Scope is forwarded to adapter.verify(scope) and rejected scopes fail closed
+    const badScope = await connectCtx.saveVerifiedConnection({
+      provider: 'async-scoped',
+      scope: 'wrong-scope',
+      credentials: { apiKey: 'key1' },
+    });
+    expect(badScope).toEqual({ ok: false, error: 'Scope mismatch' });
+    expect(seenScopes).toEqual(['wrong-scope']);
+
+    // Async factory + single transform (never double-transformed into "-parsed-parsed")
+    const good = await connectCtx.saveVerifiedConnection({
+      provider: 'async-scoped',
+      scope: 'good-scope',
+      credentials: { apiKey: 'key2' },
+    });
+    expect(good).toMatchObject({ ok: true });
+    expect(seenKeys.at(-1)).toBe('key2-parsed');
+    const stored = ctx.repos.connections.findByProviderAndScope('async-scoped', 'good-scope')!;
+    expect(stored.status).toBe('verified');
+    expect(ctx.secretStore.decryptObject(stored.credentialsEncrypted)).toEqual({ apiKey: 'key2-parsed' });
+
+    // Concurrent credential rotation during verify() must NOT be overwritten
+    const pendingSave = connectCtx.saveVerifiedConnection({
+      provider: 'async-scoped',
+      scope: 'race-scope',
+      credentials: { apiKey: 'older-key' },
+    });
+    // Wait a microtask until verify() is parked on verifyGate
+    await Promise.resolve();
+    await Promise.resolve();
+    const rotated = ctx.repos.connections.upsertVerifiedIfUnchanged(
+      {
+        provider: 'async-scoped',
+        scope: 'race-scope',
+        credentialsEncrypted: ctx.secretStore.encryptObject({ apiKey: 'newer-rotated-key' }),
+      },
+      null
+    );
+    expect(rotated).not.toBeNull();
+    releaseVerify();
+
+    const raceOutcome = await pendingSave;
+    expect(raceOutcome).toMatchObject({ ok: false, error: expect.stringContaining('changed during verification') });
+    const current = ctx.repos.connections.findByProviderAndScope('async-scoped', 'race-scope')!;
+    expect(current.id).toBe(rotated!.id);
+    expect(ctx.secretStore.decryptObject(current.credentialsEncrypted)).toEqual({ apiKey: 'newer-rotated-key' });
+  });
+
+  it('revokes providerRegistry factory, inspection, and every cached plugin lookup independently on out-of-band removal', async () => {
+    const inspectSpy = vi.fn(async () => ({ items: [] }));
+    const registerOne = (isEnabled: () => boolean) => registerPlugin(baseV4Plugin({
+      providers: [{
+        name: 'live-prov',
+        displayName: 'Live Prov',
+        category: 'dns',
+        credentialsSchema: z.object({ apiToken: z.string().min(1) }),
+        factory: () => ({ verify: async () => ({ success: true }) }),
+        inspection: {
+          resources: ['zone'],
+          defaultResource: 'zone',
+          selectors: {
+            zone: { mode: 'provider-resource', optional: ['name', 'limit'], list: true, collectionKey: 'zones' },
+          },
+          inspect: inspectSpy,
+        },
+        guidance: {
+          setupMethod: 'manual',
+          displayName: 'Live Prov',
+          tokenType: 'API token',
+          setupUrl: 'https://example.test',
+          permissions: ['read'],
+          credentialExample: 'hv_connections provider="live-prov" action="connect"',
+        },
+        connect: async () => ({ status: 'failed' as const, provider: 'live-prov', scope: '', message: 'cancelled' }),
+      }],
+      logSources: [{
+        name: 'live-logs',
+        description: 'Live logs',
+        read: async () => ({ success: true, data: {} }),
+      }],
+      serviceExtensions: [{
+        name: 'live-ext',
+        description: 'Live ext',
+        hostingProviders: ['cloudrun'],
+        configSchema: z.object({ enabled: z.boolean().optional() }),
+      }],
+      commands: [{
+        name: 'hv_live_ping',
+        description: 'Live ping',
+        access: 'read',
+        inputShape: {},
+        execute: (ctx) => ctx.commandSuccess({ pong: true }),
+      }],
+    }), { isEnabledOnDisk: isEnabled });
+
+    // 1. Direct providerRegistry lookup + stale factory/inspector references fail closed without any prior lookup
+    let enabled = true;
+    registerOne(() => enabled);
+    const staleProvider = providerRegistry.get('live-prov')!;
+    expect(staleProvider).toBeDefined();
+    enabled = false;
+    expect(providerRegistry.get('live-prov')).toBeUndefined();
+    expect(providerRegistry.has('live-prov')).toBe(false);
+    expect(() => staleProvider.factory({ apiToken: 'tok' })).toThrow(/no longer active/);
+    await expect(staleProvider.inspection!.inspect({}, { resource: 'zone', limit: 10 })).rejects.toThrow(/no longer active/);
+    expect(inspectSpy).not.toHaveBeenCalled();
+
+    // 2. Each remaining lookup revokes on its own as the first call after disk removal
+    for (const check of [
+      () => expect(getPluginConnectHandler('live-prov')).toBeUndefined(),
+      () => expect(getPluginLogSource('live-logs')).toBeUndefined(),
+      () => expect(getPluginServiceExtension('live-ext')).toBeUndefined(),
+      () => expect(getPluginCommand('hv_live_ping')).toBeUndefined(),
+    ]) {
+      resetPlugins();
+      enabled = true;
+      registerOne(() => enabled);
+      enabled = false;
+      check();
+      expect(providerRegistry.has('live-prov')).toBe(false);
+    }
+  });
+
   it('preserves disk-liveness revocation after failed upgrade rollback across all cached plugin lookups', async () => {
     const v1Dir = path.join(directory, 'local-v1');
     const v2Dir = path.join(directory, 'local-v2-broken');
@@ -548,7 +717,7 @@ describe('Plugin trust hardening: live credential verification, rollback revocat
               permissions: ['read'],
               credentialExample: 'hv_connections provider="revoke-prov" action="connect"',
             },
-            connect: async () => ({ status: 'cancelled' }),
+            connect: async () => ({ status: 'failed', provider: 'revoke-prov', scope: '', message: 'cancelled' }),
           }],
           logSources: [{
             name: 'revoke-logs',
@@ -613,6 +782,7 @@ describe('Plugin trust hardening: live credential verification, rollback revocat
     // Out-of-band removal on disk MUST still revoke the rolled-back v1 plugin immediately
     fs.writeFileSync(pluginsConfigPath(directory), JSON.stringify({ schema: 1, plugins: [] }), 'utf8');
 
+    expect(providerRegistry.get('revoke-prov')).toBeUndefined();
     expect(getPluginLogSource('revoke-logs')).toBeUndefined();
     expect(getPluginLogSources()).toEqual([]);
     expect(getPluginConnectHandler('revoke-prov')).toBeUndefined();
@@ -621,5 +791,13 @@ describe('Plugin trust hardening: live credential verification, rollback revocat
     expect(getPluginCommand('hv_revoke_ping')).toBeUndefined();
     expect(getPluginCommands()).toEqual([]);
     expect(providerRegistry.has('revoke-prov')).toBe(false);
+
+    // Failed upgrade after another process already removed v1 from plugins.json MUST NOT resurrect v1
+    await installPlugin(v1Dir, { dataDir: directory });
+    expect(providerRegistry.has('revoke-prov')).toBe(true);
+    fs.writeFileSync(pluginsConfigPath(directory), JSON.stringify({ schema: 1, plugins: [] }), 'utf8');
+    await expect(installPlugin(v2Dir, { dataDir: directory })).rejects.toThrow(/conflicts with an existing or reserved command/);
+    expect(providerRegistry.has('revoke-prov')).toBe(false);
+    expect(getPluginCommand('hv_revoke_ping')).toBeUndefined();
   });
 });

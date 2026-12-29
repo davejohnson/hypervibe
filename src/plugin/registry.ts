@@ -488,8 +488,26 @@ export function registerPlugin(plugin: HypervibePlugin, options: RegisterPluginO
             localEnvInputs: combinedLocalEnvInputs,
           },
         },
-        factory: provider.factory,
-        ...(provider.inspection ? { inspection: provider.inspection } : {}),
+        isActive: () => ensurePluginActive(name),
+        factory: (credentials) => {
+          if (!ensurePluginActive(name)) {
+            throw new Error(`Plugin "${name}" is no longer active.`);
+          }
+          return provider.factory(credentials);
+        },
+        ...(provider.inspection
+          ? {
+            inspection: {
+              ...provider.inspection,
+              inspect: async (adapter, request) => {
+                if (!ensurePluginActive(name)) {
+                  throw new Error(`Plugin "${name}" is no longer active.`);
+                }
+                return provider.inspection!.inspect(adapter, request);
+              },
+            },
+          }
+          : {}),
       });
       if (provider.connect) {
         pluginConnectHandlers.set(provider.name, { provider, pluginName: name, allowedProviders });

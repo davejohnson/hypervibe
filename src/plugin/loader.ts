@@ -363,14 +363,16 @@ export async function installPlugin(
   const previousPlugin = getRegisteredPlugin(plugin.name);
 
   if (previousPlugin) unregisterPlugin(plugin.name);
-  const diskEnabledCheck = () => isConfiguredPluginEnabled(plugin.name, dataDir);
+  let committed = false;
+  const diskEnabledCheck = () => !committed || isConfiguredPluginEnabled(plugin.name, dataDir);
   const restorePrevious = () => {
-    if (!previousPlugin) return;
+    // Only restore a previously loaded plugin if plugins.json on disk still has it enabled;
+    // never resurrect a plugin removed out-of-band by another process (OWASP A01/A08).
+    if (!previousPlugin || !previousEntry?.enabled) return;
     try {
-      const prevDiskCheck = previousEntry
-        ? () => isConfiguredPluginEnabled(previousPlugin.name, dataDir)
-        : undefined;
-      registerPlugin(previousPlugin, prevDiskCheck ? { isEnabledOnDisk: prevDiskCheck } : {});
+      registerPlugin(previousPlugin, {
+        isEnabledOnDisk: () => isConfiguredPluginEnabled(previousPlugin.name, dataDir),
+      });
     } catch { /* best-effort restore */ }
   };
   try {
@@ -393,6 +395,7 @@ export async function installPlugin(
   const filtered = config.plugins.filter((entry) => entry.name !== plugin.name);
   try {
     writePluginConfig({ schema: 1, plugins: [...filtered, record] }, dataDir);
+    committed = true;
   } catch (error) {
     unregisterPlugin(plugin.name);
     restorePrevious();

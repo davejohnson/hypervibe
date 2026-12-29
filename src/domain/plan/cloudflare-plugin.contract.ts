@@ -146,6 +146,8 @@ export type CloudflareUsageReason =
   | 'edge_domain_worker'
   | 'persisted_dns_binding'
   | 'persisted_email_dns_binding'
+  | 'persisted_email_forwarding_binding'
+  | 'persisted_redirects_binding'
   | 'persisted_registrar_binding'
   | 'persisted_edge_binding';
 
@@ -198,9 +200,18 @@ export function cloudflareUsageReasonsForEnvironment(
         break;
       }
     }
-    const emailDns = asRecord(asRecord(bindings.email)?.dns);
+    const emailBinding = asRecord(bindings.email);
+    const emailDns = asRecord(emailBinding?.dns);
     if (emailDns?.provider === CLOUDFLARE_PROVIDER) {
       reasons.add('persisted_email_dns_binding');
+    }
+    const emailForwarding = asRecord(emailBinding?.forwarding);
+    if (emailForwarding && Object.keys(emailForwarding).length > 0) {
+      reasons.add('persisted_email_forwarding_binding');
+    }
+    const domainRedirects = asRecord(bindings.domainRedirects);
+    if (domainRedirects && Object.keys(domainRedirects).length > 0) {
+      reasons.add('persisted_redirects_binding');
     }
     const registrations = asRecord(bindings.domainRegistrations);
     if (registrations) {
