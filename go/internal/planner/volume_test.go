@@ -85,22 +85,27 @@ func (r replay) run(t *testing.T) planner.VolumeDecision {
 			(r.Binding.State != planner.Unbound && r.Binding.Target != target) {
 			t.Fatalf("%s: unexpected lookup #%d for %+v, %q", r.Name, reads, target, id)
 		}
-		switch r.Read.State {
-		case "timeout":
-			return planner.VolumeObservation{}, context.DeadlineExceeded
-		case "denied":
-			return planner.VolumeObservation{}, errors.New("permission denied")
-		case "unknown":
-			return planner.VolumeObservation{}, nil
-		case "absent":
-			return target.Absent(), nil
-		case "present":
-			return target.Present(r.Read.ExternalID, r.Read.VolumeStatus), nil
-		default:
-			t.Fatalf("invalid replay %q", r.Read.State)
-			return planner.VolumeObservation{}, nil
-		}
+		return r.Read.observe(t, target)
 	})
+}
+
+func (r volumeRead) observe(t *testing.T, target planner.VolumeTarget) (planner.VolumeObservation, error) {
+	t.Helper()
+	switch r.State {
+	case "timeout":
+		return planner.VolumeObservation{}, context.DeadlineExceeded
+	case "denied":
+		return planner.VolumeObservation{}, errors.New("permission denied")
+	case "unknown":
+		return planner.VolumeObservation{}, nil
+	case "absent":
+		return target.Absent(), nil
+	case "present":
+		return target.Present(r.ExternalID, r.VolumeStatus), nil
+	default:
+		t.Fatalf("invalid replay %q", r.State)
+		return planner.VolumeObservation{}, nil
+	}
 }
 
 func checkBlocked(t *testing.T, decision planner.VolumeDecision) {

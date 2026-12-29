@@ -13,21 +13,55 @@ import (
 	"github.com/davejohnson/hypervibe/go/internal/planner"
 )
 
+type proposal struct {
+	Action  *planner.VolumeAction
+	Blocker string
+}
+
+func describe(d planner.VolumeDecision) proposal {
+	if action, ok := d.Action(); ok {
+		return proposal{Action: &action}
+	}
+	return proposal{Blocker: d.Blocker()}
+}
+
 func TestVolumePlansMatchTypeScript(t *testing.T) {
 	type result struct {
 		replay
-		Action  *planner.VolumeAction
-		Blocker string
+		proposal
 	}
 	var cases []result
 	for _, r := range volumeReplays() {
-		decision := r.run(t)
-		got := result{replay: r, Blocker: decision.Blocker()}
-		if action, ok := decision.Action(); ok {
-			got.Action = &action
+		cases = append(cases, result{r, describe(r.run(t))})
+	}
+	comparePlans(t, cases)
+}
+
+func TestVolumeDependenciesMatchTypeScript(t *testing.T) {
+	type step struct {
+		ID        string
+		DependsOn []string
+		proposal
+	}
+	type result struct {
+		componentReplay
+		Lookups   []string
+		Decisions []step
+	}
+	var cases []result
+	for _, r := range componentReplays() {
+		decisions, reads := r.run(t)
+		got := result{componentReplay: r, Lookups: reads}
+		for _, d := range decisions {
+			got.Decisions = append(got.Decisions, step{d.ID, d.DependsOn, describe(d.Decision)})
 		}
 		cases = append(cases, got)
 	}
+	comparePlans(t, cases)
+}
+
+func comparePlans(t *testing.T, cases any) {
+	t.Helper()
 	input, err := json.Marshal(cases)
 	if err != nil {
 		t.Fatal(err)
