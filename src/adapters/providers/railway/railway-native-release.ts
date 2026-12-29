@@ -1,5 +1,6 @@
 import { ClientError, gql, type GraphQLClient } from 'graphql-request';
 import { z } from 'zod';
+import { classifyErrorToDiagnostic, isRetryableTransportDiagnostic, type FailureDiagnostic } from '../../../domain/errors/failure-diagnostic.js';
 import type {
   NativeCommitReleaseRequest, NativeCommitReleaseResult, NativeRepositoryTarget, ServiceAutoDeployUpdate,
 } from '../../../domain/ports/hosting.port.js';
@@ -29,49 +30,64 @@ const sourceResponse = z.object({
   serviceInstanceAutoDeployStatus: z.object({ enabled: z.boolean(), canEnable: z.boolean() }),
 });
 
-export async function readRailwayAutoDeploy(client: GraphQLClient | null, target: Scope) {
+export async function readRailwayAutoDeploy(
+  client: GraphQLClient | null,
+  target: Scope,
+  options?: { maxAttempts?: number; onDiagnostic?: (diagnostic: FailureDiagnostic) => void }
+) {
   const scope = scopeSchema.safeParse(target);
   if (!client || !scope.success) return undefined;
-  try {
-    const data = sourceResponse.parse(await client.request<unknown>({
-      document: gql`
-        query NativeRepositoryAutoDeploy($projectId: String!, $environmentId: String!, $serviceId: String!) {
-          service(id: $serviceId) { id projectId deletedAt }
-          environment(id: $environmentId, projectId: $projectId) { id projectId deletedAt config(decryptVariables: false) }
-          serviceInstance(serviceId: $serviceId, environmentId: $environmentId) {
-            id serviceId environmentId deletedAt source { repo image }
+  const maxAttempts = Math.max(1, options?.maxAttempts ?? 1);
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      const data = sourceResponse.parse(await client.request<unknown>({
+        document: gql`
+          query NativeRepositoryAutoDeploy($projectId: String!, $environmentId: String!, $serviceId: String!) {
+            service(id: $serviceId) { id projectId deletedAt }
+            environment(id: $environmentId, projectId: $projectId) { id projectId deletedAt config(decryptVariables: false) }
+            serviceInstance(serviceId: $serviceId, environmentId: $environmentId) {
+              id serviceId environmentId deletedAt source { repo image }
+            }
+            deploymentTriggers(projectId: $projectId, environmentId: $environmentId, serviceId: $serviceId, first: 2) {
+              edges { node { id projectId environmentId serviceId repository branch } }
+              pageInfo { hasNextPage }
+            }
+            serviceInstanceAutoDeployStatus(projectId: $projectId, environmentId: $environmentId, serviceId: $serviceId) {
+              enabled canEnable
+            }
           }
-          deploymentTriggers(projectId: $projectId, environmentId: $environmentId, serviceId: $serviceId, first: 2) {
-            edges { node { id projectId environmentId serviceId repository branch } }
-            pageInfo { hasNextPage }
-          }
-          serviceInstanceAutoDeployStatus(projectId: $projectId, environmentId: $environmentId, serviceId: $serviceId) {
-            enabled canEnable
-          }
-        }
-      `, variables: scope.data, signal: AbortSignal.timeout(30_000),
-    }));
-    const { service, environment, serviceInstance: instance, deploymentTriggers } = data;
-    if (service.id !== target.serviceId || service.projectId !== target.projectId
-      || environment.id !== target.environmentId || environment.projectId !== target.projectId
-      || instance.serviceId !== target.serviceId || instance.environmentId !== target.environmentId
-      || deploymentTriggers.edges.some(edge => edge.node.environmentId !== target.environmentId)) return undefined;
+        `, variables: scope.data, signal: AbortSignal.timeout(30_000),
+      }));
+      const { service, environment, serviceInstance: instance, deploymentTriggers } = data;
+      if (service.id !== target.serviceId || service.projectId !== target.projectId
+        || environment.id !== target.environmentId || environment.projectId !== target.projectId
+        || instance.serviceId !== target.serviceId || instance.environmentId !== target.environmentId
+        || deploymentTriggers.edges.some(edge => edge.node.environmentId !== target.environmentId)) return undefined;
 
-    const configured = configuredService.parse(environment.config.services?.[target.serviceId])?.source;
-    if (instance.source?.image || !(instance.source?.repo || configured?.repo)) return undefined;
-    const { source } = railwayDeploySource({
-      ...scope.data, triggers: deploymentTriggers, instanceSourceObserved: true,
-      instanceRepo: instance.source?.repo, configuredSource: configured,
-    });
-    if (!source?.branch || !/^[a-z0-9-]+\/[a-z0-9._-]+$/.test(normalizeRailwayGitRepo(source.repo) ?? '')) return undefined;
-    return {
-      instanceId: instance.id, source: { repo: source.repo, branch: source.branch },
-      ...data.serviceInstanceAutoDeployStatus,
-    };
-  } catch {
-    // The configuration can contain private values. Only verified source fields leave this reader.
-    return undefined;
+      const configured = configuredService.parse(environment.config.services?.[target.serviceId])?.source;
+      if (instance.source?.image || !(instance.source?.repo || configured?.repo)) return undefined;
+      const { source } = railwayDeploySource({
+        ...scope.data, triggers: deploymentTriggers, instanceSourceObserved: true,
+        instanceRepo: instance.source?.repo, configuredSource: configured,
+      });
+      if (!source?.branch || !/^[a-z0-9-]+\/[a-z0-9._-]+$/.test(normalizeRailwayGitRepo(source.repo) ?? '')) return undefined;
+      return {
+        instanceId: instance.id, source: { repo: source.repo, branch: source.branch },
+        ...data.serviceInstanceAutoDeployStatus,
+      };
+    } catch (error) {
+      // The configuration can contain private values. Only bounded diagnostics and verified source fields leave this reader.
+      if (error instanceof z.ZodError) return undefined;
+      const diagnostic = classifyErrorToDiagnostic(error, { provider: 'railway', operation: 'observe_auto_deploy' });
+      if (isRetryableTransportDiagnostic(diagnostic) && attempt < maxAttempts) {
+        await new Promise((resolve) => setTimeout(resolve, 150 * attempt));
+        continue;
+      }
+      options?.onDiagnostic?.(diagnostic);
+      return undefined;
+    }
   }
+  return undefined;
 }
 
 type AutoDeploy = NonNullable<Awaited<ReturnType<typeof readRailwayAutoDeploy>>>;

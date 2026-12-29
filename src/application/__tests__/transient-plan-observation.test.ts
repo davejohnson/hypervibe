@@ -15,6 +15,8 @@ import { SpecStore } from '../../domain/spec/spec.store.js';
 import { createCommandContext } from '../context.js';
 import { CommandRegistry } from '../commands.js';
 import { registerCoreTools } from '../../tools/core.tools.js';
+import { registerHvDeployTools } from '../../tools/hv-deploy.tools.js';
+import { readRailwayAutoDeploy } from '../../adapters/providers/railway/railway-native-release.js';
 
 let dbDir: string;
 
@@ -34,6 +36,7 @@ function setupProject(options: { nativeAutoDeploy?: boolean; verifiedConnection?
   const ctx = createCommandContext();
   const registry = new CommandRegistry();
   registerCoreTools(registry, ctx);
+  registerHvDeployTools(registry, ctx);
 
   const project = new ProjectRepository().create({
     name: 'shop-app',
@@ -275,5 +278,164 @@ describe('issue #1283: transient provider observation failures during hv_plan', 
     expect(res.ok).toBe(true);
     expect(res.data?.connectionSetup?.length).toBeGreaterThan(0);
     expect(res.hint).toMatch(/not connected on this Mac/i);
+  });
+
+  it('never leaks raw provider error text or variables into hv_plan error messages on 429/503/504 responses', async () => {
+    const { registry, project } = setupProject({ nativeAutoDeploy: false, verifiedConnection: true });
+    const canary = 'canary-raw-password-987654';
+    const graphQlError = Object.assign(
+      new Error(`GraphQL Error (Code: 503): {"response":{"status":503},"request":{"variables":{"password":"${canary}"}}}`),
+      { response: { status: 503, headers: new Headers() } }
+    );
+    const observe = vi.fn().mockRejectedValue(graphQlError);
+    vi.spyOn(adapterFactory, 'getProviderAdapter').mockResolvedValue({
+      success: true,
+      adapter: {
+        name: 'railway',
+        capabilities: { supportsObserve: true },
+        observe,
+      } as never,
+    });
+
+    const res = await registry.execute('hv_plan', { project: project.name, env: 'production' }) as {
+      ok: boolean;
+      error?: { code: string; message: string; details?: Record<string, unknown> };
+    };
+
+    expect(observe).toHaveBeenCalledTimes(1);
+    expect(res.ok).toBe(false);
+    expect(res.error?.code).toBe('PROVIDER_ERROR');
+    expect(res.error?.details?.diagnostic).toMatchObject({ category: 'execution', httpStatus: 503 });
+    expect(JSON.stringify(res)).not.toContain(canary);
+  });
+
+  it('respects Retry-After on HTTP 504 timeouts without retrying early and surfaces the wait window in the hint', async () => {
+    const { registry, project } = setupProject({ nativeAutoDeploy: false, verifiedConnection: true });
+    const gatewayTimeout = Object.assign(
+      new Error('HTTP 504 Gateway Timeout'),
+      { response: { status: 504, headers: new Headers({ 'retry-after': '30' }) } }
+    );
+    const observe = vi.fn().mockRejectedValue(gatewayTimeout);
+    vi.spyOn(adapterFactory, 'getProviderAdapter').mockResolvedValue({
+      success: true,
+      adapter: {
+        name: 'railway',
+        capabilities: { supportsObserve: true },
+        observe,
+      } as never,
+    });
+
+    const res = await registry.execute('hv_plan', { project: project.name, env: 'production' }) as {
+      ok: boolean;
+      hint?: string;
+      error?: { code: string; details?: Record<string, unknown> };
+    };
+
+    expect(observe).toHaveBeenCalledTimes(1);
+    expect(res.ok).toBe(false);
+    expect(res.error?.code).toBe('PROVIDER_ERROR');
+    expect(res.error?.details?.diagnostic).toMatchObject({
+      category: 'timeout',
+      httpStatus: 504,
+      retryAfterSeconds: 30,
+    });
+    expect(res.hint).toMatch(/30 seconds/i);
+  });
+
+  it('reports PROVIDER_ERROR without phantom auto-deploy actions when only the secondary auto-deploy read times out', async () => {
+    const canary = 'canary-autodeploy-secret-12345';
+    const capturedDiagnostics: unknown[] = [];
+    const client = {
+      request: vi.fn().mockRejectedValue(
+        Object.assign(new DOMException(`The operation was aborted (${canary})`, 'TimeoutError'))
+      ),
+    };
+    const autoDeploy = await readRailwayAutoDeploy(
+      client as never,
+      { projectId: 'rp-1', environmentId: 're-prod', serviceId: 'svc-web' },
+      { maxAttempts: 2, onDiagnostic: (diagnostic) => capturedDiagnostics.push(diagnostic) }
+    );
+    expect(autoDeploy).toBeUndefined();
+    expect(client.request).toHaveBeenCalledTimes(2);
+    expect(capturedDiagnostics).toEqual([
+      expect.objectContaining({ category: 'timeout', provider: 'railway', operation: 'observe_auto_deploy' }),
+    ]);
+    expect(JSON.stringify(capturedDiagnostics)).not.toContain(canary);
+
+    const { registry, project } = setupProject({ nativeAutoDeploy: true, verifiedConnection: true });
+    const partialObserved = healthyObserved({
+      services: [{
+        name: 'web',
+        externalId: 'svc-web',
+        workloadKind: 'web',
+        config: { startCommand: 'npm start' },
+        customDomains: [],
+        source: { repo: 'acme/shop-app', branch: 'main' },
+        sourceState: 'connected',
+        envVarKeys: [],
+        envVarHashes: {},
+        status: 'running',
+      }],
+      diagnostics: [failureDiagnostic({
+        category: 'timeout',
+        provider: 'railway',
+        operation: 'observe_auto_deploy',
+      })],
+    });
+    vi.spyOn(adapterFactory, 'getProviderAdapter').mockResolvedValue({
+      success: true,
+      adapter: {
+        name: 'railway',
+        capabilities: { supportsObserve: true },
+        observe: vi.fn().mockResolvedValue(partialObserved),
+      } as never,
+    });
+
+    const res = await registry.execute('hv_plan', { project: project.name, env: 'production' }) as {
+      ok: boolean;
+      error?: { code: string; details?: Record<string, unknown> };
+      data?: { actions?: unknown[]; blocked?: unknown[] };
+    };
+
+    expect(res.ok).toBe(false);
+    expect(res.error?.code).toBe('PROVIDER_ERROR');
+    expect(res.error?.details?.connectionSetup).toBeUndefined();
+    expect(res.error?.details?.diagnostic).toMatchObject({
+      category: 'timeout',
+      provider: 'railway',
+      operation: 'observe_auto_deploy',
+    });
+    expect(res.data).toBeUndefined();
+  });
+
+  it('propagates PROVIDER_ERROR, diagnostic, and retry guidance through hv_deploy instead of VALIDATION/hv_spec', async () => {
+    const { registry, project } = setupProject({ nativeAutoDeploy: false, verifiedConnection: true });
+    const observe = vi.fn().mockRejectedValue(new TypeError('fetch failed'));
+    vi.spyOn(adapterFactory, 'getProviderAdapter').mockResolvedValue({
+      success: true,
+      adapter: {
+        name: 'railway',
+        capabilities: { supportsObserve: true },
+        observe,
+      } as never,
+    });
+
+    const res = await registry.execute('hv_deploy', { project: project.name, env: 'production', confirm: true }) as {
+      ok: boolean;
+      hint?: string;
+      next?: string[];
+      error?: { code: string; details?: Record<string, unknown> };
+    };
+
+    expect(observe).toHaveBeenCalledTimes(3);
+    expect(res.ok).toBe(false);
+    expect(res.error?.code).toBe('PROVIDER_ERROR');
+    expect(res.error?.details?.diagnostic).toMatchObject({
+      category: 'network',
+      provider: 'railway',
+      operation: 'observe_hosting',
+    });
+    expect(res.hint).toMatch(/hv_deploy/i);
+    expect(res.next).toEqual(['hv_deploy']);
   });
 });

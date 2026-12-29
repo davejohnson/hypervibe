@@ -1,4 +1,4 @@
-import { classifyErrorToDiagnostic, isTransientFailureDiagnostic, type FailureDiagnostic } from '../errors/failure-diagnostic.js';
+import { classifyErrorToDiagnostic, isRetryableTransportDiagnostic, isTransientFailureDiagnostic, type FailureDiagnostic } from '../errors/failure-diagnostic.js';
 import { collaborationCanonicalEnvironment, repositoryEnvironmentGuidance, repositoryOwnershipIssue } from '../spec/repository-environment.js';
 import {
   nextStepNotice,
@@ -405,8 +405,7 @@ export class PlanService {
             break;
           } catch (error) {
             const diagnostic = classifyErrorToDiagnostic(error, { provider, operation: 'observe_hosting' });
-            const retryableTransport = diagnostic.category === 'network' || diagnostic.category === 'timeout';
-            if (!retryableTransport || attempt >= maxObserveAttempts) throw error;
+            if (!isRetryableTransportDiagnostic(diagnostic) || attempt >= maxObserveAttempts) throw error;
             await new Promise((resolve) => setTimeout(resolve, 150 * attempt));
           }
         }
@@ -1056,9 +1055,14 @@ export class PlanService {
 
   private transientObservationFailure(
     provider: string,
-    observed: ObservedState | null | undefined
+    observed: ObservedState | null | undefined,
+    options: { allowPartialDiagnostic?: boolean } = {}
   ): { error: string; errorCode: 'PROVIDER_ERROR'; diagnostic: FailureDiagnostic; hint: string } | undefined {
-    if (!observed || observed.completeness?.project !== 'unknown' || observed.completeness?.environment !== 'unknown') {
+    if (!observed) return undefined;
+    if (
+      !options.allowPartialDiagnostic
+      && (observed.completeness?.project !== 'unknown' || observed.completeness?.environment !== 'unknown')
+    ) {
       return undefined;
     }
     const diagnostic = observed.diagnostics?.find(isTransientFailureDiagnostic);
@@ -1069,11 +1073,11 @@ export class PlanService {
       diagnostic.httpStatus !== undefined ? `HTTP ${diagnostic.httpStatus}` : undefined,
       diagnostic.causeCode,
     ].filter(Boolean).join(', ');
-    const wait = diagnostic.category === 'rate_limit' && diagnostic.retryAfterSeconds !== undefined && diagnostic.retryAfterSeconds > 0
+    const wait = diagnostic.retryAfterSeconds !== undefined && diagnostic.retryAfterSeconds > 0
       ? ` after waiting about ${diagnostic.retryAfterSeconds} seconds`
       : '';
     return {
-      error: `Could not read live ${provider} state (${causeParts}), so the plan could not be computed. ${observed.warnings[0] ?? ''}`.trim(),
+      error: `Could not read live ${provider} state (${causeParts}), so the plan could not be computed.`,
       errorCode: 'PROVIDER_ERROR',
       diagnostic,
       hint: `This looks like a temporary ${provider} read failure, not a missing or invalid credential. Retry hv_plan${wait} without replacing your saved connection.`,
@@ -1089,6 +1093,10 @@ export class PlanService {
     if (transient) return transient;
     const pause = scope === 'pause-autodeploy';
     const { actions } = this.nativeDeploySourcePlan(project, environmentName, environment, spec, observed, pause);
+    if (actions.some(action => action.metadata?.blockedReason === 'provider_native_auto_deploy_unverified')) {
+      const partialTransient = this.transientObservationFailure(spec.hosting.provider, observed, { allowPartialDiagnostic: true });
+      if (partialTransient) return partialTransient;
+    }
     if (!pause && !actions.length && observed) return { observedHosting: observed };
     const blocked: Array<PlanBlock & { reason: string }> = this.providerPreflight([spec.hosting.provider]);
     for (const action of actions.filter(candidate => candidate.metadata?.blockedReason)) {

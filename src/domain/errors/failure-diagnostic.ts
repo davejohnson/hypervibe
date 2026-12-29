@@ -430,6 +430,13 @@ export function isTransientFailureDiagnostic(diagnostic: FailureDiagnostic | und
     && diagnostic.httpStatus <= 599;
 }
 
+/** True when a read-only transport failure can be retried briefly without violating a provider Retry-After delay. */
+export function isRetryableTransportDiagnostic(diagnostic: FailureDiagnostic | undefined): boolean {
+  if (!diagnostic) return false;
+  if (diagnostic.retryAfterSeconds !== undefined && diagnostic.retryAfterSeconds > 0) return false;
+  return diagnostic.category === 'network' || diagnostic.category === 'timeout';
+}
+
 /** Code-only subset of a FailureDiagnostic safe for durable audit records. */
 export function auditSafeDiagnostic(diagnostic: FailureDiagnostic): Record<string, unknown> {
   return {
