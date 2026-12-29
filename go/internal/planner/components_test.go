@@ -101,7 +101,7 @@ func componentReplays() []componentReplay {
 	return cases
 }
 
-func (r componentReplay) run(t *testing.T) ([]planner.ComponentDecision, []string) {
+func (r componentReplay) run(t *testing.T) (planner.VolumePlan, []string) {
 	t.Helper()
 	var reads []string
 	decisions, err := planner.PlanVolumeComponents(t.Context(), "web", r.Target, r.Components, r.Bindings,
@@ -124,9 +124,9 @@ func (r componentReplay) run(t *testing.T) ([]planner.ComponentDecision, []strin
 func TestVolumeDependencies(t *testing.T) {
 	for _, r := range componentReplays() {
 		t.Run(r.Name, func(t *testing.T) {
-			decisions, reads := r.run(t)
+			plan, reads := r.run(t)
 			var got, wantReads []string
-			for _, d := range decisions {
+			for _, d := range plan.Steps() {
 				key := strings.TrimPrefix(d.ID, "volume:web:")
 				operation := "blocked"
 				if action, ok := d.Decision.Action(); ok {
@@ -174,7 +174,7 @@ func TestInvalidGraphStopsBeforeAnyRead(t *testing.T) {
 					t.Fatal("read before validating entire graph")
 					return planner.VolumeObservation{}, nil
 				})
-			if err == nil || len(got) != 0 {
+			if err == nil || len(got.Steps()) != 0 {
 				t.Fatalf("got %v, %v for invalid graph", got, err)
 			}
 		})
@@ -192,7 +192,7 @@ func TestCancelledGraphDiscardsEarlierProposals(t *testing.T) {
 			}
 			return target.Absent(), nil
 		})
-	if !errors.Is(err, context.Canceled) || len(got) != 0 {
+	if !errors.Is(err, context.Canceled) || len(got.Steps()) != 0 {
 		t.Fatalf("got %v, %v after cancellation", got, err)
 	}
 }
@@ -211,10 +211,10 @@ func TestComponentObservationCannotUnlockAnotherComponent(t *testing.T) {
 			}
 			return present("shared").observe(t, target)
 		})
-	if err != nil || len(got) != 2 {
+	if err != nil || len(got.Steps()) != 2 {
 		t.Fatalf("got %v, %v for cross-component evidence", got, err)
 	}
-	checkBlocked(t, got[0].Decision)
+	checkBlocked(t, got.Steps()[0].Decision)
 }
 
 func TestSharedPrerequisiteNeedsCompleteEvidence(t *testing.T) {
@@ -227,7 +227,8 @@ func TestSharedPrerequisiteNeedsCompleteEvidence(t *testing.T) {
 			r.retain("filesystem", planner.Bound, "disk")
 			r.Reads["filesystem"] = present("disk")
 			r.Reads["network"] = read
-			got, reads := r.run(t)
+			plan, reads := r.run(t)
+			got := plan.Steps()
 			if len(got) != 2 || !slices.Equal(reads, []string{"filesystem", "network"}) {
 				t.Fatalf("expected only the two prerequisites, got %v with reads %v", got, reads)
 			}

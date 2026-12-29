@@ -32,7 +32,7 @@ func TestVolumePlansMatchTypeScript(t *testing.T) {
 	}
 	var cases []result
 	for _, r := range volumeReplays() {
-		cases = append(cases, result{r, describe(r.run(t))})
+		cases = append(cases, result{r, describe(singleDecision(t, r.run(t)))})
 	}
 	comparePlans(t, cases)
 }
@@ -52,10 +52,46 @@ func TestVolumeDependenciesMatchTypeScript(t *testing.T) {
 	for _, r := range componentReplays() {
 		decisions, reads := r.run(t)
 		got := result{componentReplay: r, Lookups: reads}
-		for _, d := range decisions {
+		for _, d := range decisions.Steps() {
 			got.Decisions = append(got.Decisions, step{d.ID, d.DependsOn, describe(d.Decision)})
 		}
 		cases = append(cases, got)
+	}
+	comparePlans(t, cases)
+}
+
+func TestVolumeReviewMatchesTypeScript(t *testing.T) {
+	type result struct {
+		reviewCase
+		Confirmed []string
+		Accepted  bool
+	}
+	original, _ := attachmentPlan().run(t)
+	read := approved(review(t, original, scope()), attach)
+	var cases []result
+	for _, r := range reviewCases() {
+		plan, _ := r.run(t)
+		current := review(t, plan, r.Scope)
+		resultPlan, err := plan.CheckApproval(t.Context(), r.Scope, read)
+		cases = append(cases, result{r, current.Confirmations(), err == nil && len(resultPlan.Changes()) > 0})
+	}
+	comparePlans(t, cases)
+}
+
+func TestSingleVolumeReviewMatchesTypeScript(t *testing.T) {
+	type result struct {
+		replay
+		Scope     planner.ReviewScope
+		Confirmed []string
+		Accepted  bool
+	}
+	inputs := singleReviewCases()
+	read := approved(review(t, inputs[0].run(t), scope()), "volume:web")
+	var cases []result
+	for _, r := range inputs {
+		plan := r.run(t)
+		resultPlan, err := plan.CheckApproval(t.Context(), scope(), read)
+		cases = append(cases, result{r, scope(), review(t, plan, scope()).Confirmations(), err == nil && len(resultPlan.Changes()) > 0})
 	}
 	comparePlans(t, cases)
 }
