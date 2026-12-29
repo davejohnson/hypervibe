@@ -15,6 +15,7 @@ import { dnsHostnameSchema } from '../spec/dns.schema.js';
 
 /** Display facts from the matching Google setup configuration. Never part of the saved approval. */
 export type SetupAccess =
+  | { kind: 'operator'; account: string; role: 'roles/iam.serviceAccountTokenCreator'; target: string }
   | { kind: 'account'; account: string; service: string; environment: string }
   | { kind: 'browser'; account: string; role: 'roles/iap.httpsResourceAccessor'; target: string; region: string }
   | { kind: 'desktop'; account: string; target: string; region: string }

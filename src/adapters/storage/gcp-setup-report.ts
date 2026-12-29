@@ -31,6 +31,10 @@ function record(value: unknown): Record<string, unknown> {
   return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
 }
 
+function userEmail(member: unknown) {
+  return typeof member === 'string' && /^user:([a-zA-Z0-9._+-]+@[a-zA-Z0-9.-]+)$/.exec(member)?.[1];
+}
+
 const signInSettings = z.object({
   name: z.string().regex(/^projects\/\d+\/iap_web\/cloud_run-[a-z]+-[a-z0-9]+[0-9]\/services\/[a-z][a-z0-9-]{0,61}[a-z0-9]$/),
   access_settings: z.tuple([z.object({ oauth_settings: z.tuple([z.object({
@@ -87,7 +91,7 @@ export function setupAccess(report: PlanReport, configuration: unknown): Map<str
       if (!Array.isArray(google) || google.length !== 1 || record(google[0]).project !== project) continue;
       const grant = record(record(resources.google_iap_web_cloud_run_service_iam_member)[browser]);
       const { member, role, location, cloud_run_service_name: service } = grant;
-      const email = typeof member === 'string' && /^user:([a-zA-Z0-9._+-]+@[a-zA-Z0-9.-]+)$/.exec(member)?.[1];
+      const email = userEmail(member);
       if (email && grant.project === project && role === 'roles/iap.httpsResourceAccessor' && grant.condition === undefined
         && typeof service === 'string' && /^[a-z][a-z0-9-]{0,61}[a-z0-9]$/.test(service)
         && typeof location === 'string' && /^[a-z]+-[a-z0-9]+[0-9]$/.test(location) && iapAccessKey(location, service) === browser
@@ -110,6 +114,18 @@ export function setupAccess(report: PlanReport, configuration: unknown): Map<str
       continue;
     }
     const { member, role, condition, service_account_id: target } = resource;
+    // Both the build identity and the human connecting Google can create tokens.
+    // Only the user grant on this connection's deployment account identifies the person.
+    if (report.bootstrapConnection && type === 'google_service_account_iam_member'
+      && role === 'roles/iam.serviceAccountTokenCreator' && condition === undefined) {
+      const deployment = report.bootstrapConnection.deploymentAccount;
+      const user = userEmail(member);
+      if (user && !user.toLowerCase().endsWith('.gserviceaccount.com') && localAccount(deployment)
+        && target === 'projects/' + project + '/serviceAccounts/' + deployment) {
+        details.set(action.id, { kind: 'operator', account: user, role, target: deployment });
+        continue;
+      }
+    }
     if (typeof member !== 'string' || !member.startsWith('serviceAccount:') ||
       typeof role !== 'string' || !/^roles\/[a-zA-Z0-9.]+$/.test(role)) continue;
     const email = member.slice('serviceAccount:'.length);

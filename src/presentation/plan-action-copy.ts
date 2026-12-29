@@ -125,6 +125,10 @@ export function googleAccessCopy(action: PlanReportAction, report?: PlanContext)
   const access = action.setupAccess;
   const target = report?.cloudTarget;
   if (!access || !report || target?.provider !== 'gcp' || action.provider !== 'gcp' || action.type !== 'create' || !action.verified) return;
+  if (access.kind === 'operator') {
+    return { actor: access.account, operation: 'Use the deployment account', title: 'Allow ' + access.account + ' to deploy',
+      effect: 'This Google account can act as ' + access.target + ' with its project permissions.' };
+  }
   if (access.kind === 'desktop' || access.kind === 'probe') {
     if (clientPermission(action)?.kind !== access.kind) return;
     const site = access.target + ' in ' + access.region;

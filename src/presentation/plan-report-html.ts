@@ -535,18 +535,22 @@ export function renderPlanNotices(report: PlanReport) {
 export function renderPlanTarget(report: PlanReport): string {
   const hostname = reportSiteHostname(report.siteHostname);
   const host = targetProvider(report);
-  const renameId = report.setupPurpose === 'google-project-rename' && report.cloudTarget?.provider === 'gcp' && report.cloudTarget.projectId;
+  const googleProject = (report.bootstrapConnection || report.setupPurpose === 'google-project-rename')
+    && report.cloudTarget?.provider === 'gcp' && report.cloudTarget.projectId;
   const pending = proposedActions(report);
   const [only] = pending;
   const browser = pending.length === 1 && only?.setupAccess?.kind === 'browser' && googleAccessCopy(only, report) && only.setupAccess;
+  const operators = pending.flatMap(action => action.setupAccess?.kind === 'operator' && action.verified
+    && action.setupAccess.target === report.bootstrapConnection?.deploymentAccount ? [action.setupAccess.account] : []);
   const marks = planCloudDefinitions([host ?? '', ...report.actions.map(action => action.provider)]);
   return `${marks}<dl class="context plan-target" aria-label="Plan target">${[
     fact('Project', escape(report.project)),
     fact('Environment', report.environment ? escape(report.environment) : undefined),
     fact('Website', hostname ? `<a href="https://${hostname}" target="_blank" rel="noopener noreferrer">${hostname}</a>` : undefined),
     fact('Cloud', host ? cloudLabel(host, true) : undefined),
-    fact('Google project ID', renameId ? escape(renameId) : (browser || pending.some(clientPermission)
+    fact('Google project ID', googleProject ? escape(googleProject) : (browser || pending.some(clientPermission)
       || pending.some(action => setupResource(action)?.operation === 'zone')) && report.target ? escape(report.target) : undefined),
+    fact('Connected as', googleProject && operators.length === 1 ? escape(operators[0]) : undefined),
     fact('Google account', browser ? escape(browser.account) : undefined),
     fact('Service', browser ? escape(browser.target) : undefined),
     fact('Region', browser ? escape(browser.region) : undefined),
