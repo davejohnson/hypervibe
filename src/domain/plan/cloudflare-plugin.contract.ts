@@ -136,7 +136,7 @@ function asRecord(value: unknown): Record<string, unknown> | null {
 export type CloudflareUsageReason =
   | 'dns'
   | 'additional_domain_dns'
-  | 'google_https_lb_dns'
+  | 'https_lb_dns'
   | 'domain_redirects'
   | 'domain_registration'
   | 'turnstile'
@@ -168,7 +168,7 @@ export function cloudflareUsageReasonsForEnvironment(
     reasons.add('additional_domain_dns');
   }
   if (envSpec.googleHttpsLoadBalancer?.dns?.provider === CLOUDFLARE_PROVIDER) {
-    reasons.add('google_https_lb_dns');
+    reasons.add('https_lb_dns');
   }
   if (envSpec.domainRedirects && envSpec.domainRedirects.length > 0) {
     reasons.add('domain_redirects');
