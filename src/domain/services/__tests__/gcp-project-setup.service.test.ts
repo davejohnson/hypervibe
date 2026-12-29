@@ -5,11 +5,12 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { composeGcpProjectConfiguration, getGcpProjectSetupContribution, runGcpProjectSetup, type GcpProjectSetupParams } from '../gcp-project-setup.service.js';
+import { composeGcpProjectConfiguration, getGcpProjectSetupContribution, runGcpProjectSetup, type GcpProjectSetupDependencies, type GcpProjectSetupParams } from '../gcp-project-setup.service.js';
 import { buildGcpBootstrapConfiguration, buildGcpPreparationConfiguration } from '../../../adapters/providers/gcp/tofu/gcp-setup.backend.js';
 import { buildCiReleaseConfiguration } from '../../../adapters/providers/gcp/tofu/gcp-ci.backend.js';
 import type { EngineConfiguration } from '../../ports/infrastructure-engine.port.js';
-import type { EnginePlanResult } from '../../../adapters/engine/opentofu/engine.js';
+import { exactIntegerField, type EnginePlanResult } from '../../../adapters/engine/opentofu/engine.js';
+import { publicZone } from '../../../adapters/providers/gcp/tofu/public-zone.js';
 import { parseEnginePlan, translateEnginePlan } from '../../../adapters/engine/opentofu/plan-mapping.js';
 import { engineStatePaths, ensureEngineStateDirectories } from '../../../adapters/engine/opentofu/workspace.js';
 import { findSavedSetupReport } from '../../../adapters/storage/gcp-setup-report.js';
@@ -176,6 +177,85 @@ describe('one saved project setup plan', () => {
     expect(await runGcpProjectSetup(confirm, { engine: managed })).toMatchObject({ success: true, planId });
     expect(readReviewHistory(directory).setups).toMatchObject([{ planId, status: 'applied', digest }]);
     expect(managed.apply).toHaveBeenCalledTimes(1);
+  });
+
+  it('requires a fresh zone review after failure and verifies the exact provider ID without repeating a create', async () => {
+    const base = parameters('zone');
+    // Frozen API-only setup from before zone support. Enabling the API conveys no authority to create a zone.
+    const paths = engineStatePaths({ provider: 'gcp', projectId: base.projectId, environmentId: base.gcpProjectId, partition: 'project-shared' }, directory);
+    ensureEngineStateDirectories(paths);
+    const api = {
+      files: { 'provider.tf.json': { provider: { google: [{ project: 'example-project' }], 'google-beta': [{ project: 'example-project' }] } },
+        'project-setup.tf.json': { resource: { google_project_service: { dns_googleapis_com: {
+          project: 'example-project', service: 'dns.googleapis.com', disable_on_destroy: false,
+        } } } } },
+      resources: { 'google_project_service.dns_googleapis_com': {
+        actionId: 'project-setup:google_project_service:dns_googleapis_com', kind: 'project', name: 'Enable dns.googleapis.com',
+      } },
+    };
+    fs.writeFileSync(path.join(paths.root, 'setup-manifest.json'), JSON.stringify({ contributions: { 'dns-api': api } }));
+    const domain = 'example.org';
+    const { id, resource, address, configuration } = publicZone(base.gcpProjectId, domain);
+    const provider = { mode: 'managed', provider_name: 'registry.opentofu.org/hashicorp/google' };
+    const root = { ...provider, address: 'google_project.hypervibe', type: 'google_project', values: { project_id: base.gcpProjectId, number: '123' } };
+    const row = { ...provider, address, type: 'google_dns_managed_zone', name: resource.name };
+    const create = { ...row, change: { before: null, after: resource, actions: ['create'] } };
+    const native = { resource_changes: [create] };
+    const fake = engine();
+    let live: string | undefined;
+    let savedId: string | undefined;
+    const managed: GcpProjectSetupDependencies['engine'] = {
+      async plan(input) {
+        const plan = await fake.plan(input);
+        for (const change of [{ actions: ['delete', 'create'] }, { importing: { id: 'other' } }, { after: { ...resource, project: 'other' } }]) {
+          expect(input.verifyPlannedChanges?.({ resource_changes: [{ ...create, change: { ...create.change, ...change } }] })).toBe(false);
+        }
+        expect(input.verifyPlannedChanges?.(native)).toBe(true);
+        return { ...plan, ...translateEnginePlan({ provider: 'gcp', configuration: input.configuration,
+          parsed: parseEnginePlan(JSON.stringify(native)), segment: plan.segment }) };
+      },
+      async inspectState(input) {
+        const values = { ...resource, id: 'projects/example-project/managedZones/' + resource.name, managed_zone_id: 'raw-id' };
+        const resources = [root, ...(savedId ? [{ ...row, values }] : [])];
+        const json = JSON.stringify({ values: { root_module: { resources } } }).replace('"raw-id"', savedId ?? '0');
+        return { ok: true, present: true, value: input.project(JSON.parse(json, input.exactIntegerField ? exactIntegerField(input.exactIntegerField) : undefined)) };
+      },
+      async apply(input) {
+        expect(input.verifySavedPlan?.({ resource_changes: [create, create] })).toBe(false);
+        expect(input.verifySavedPlan?.(native)).toBe(true);
+        if (fake.apply.mock.calls.length) savedId = live = '9007199254740993';
+        return fake.apply(input);
+      },
+    };
+    const params: GcpProjectSetupParams = { ...base, contribution: { id, configuration }, authenticationScope: 'bound',
+      authorizationPolicy: 'browser_only', publicZoneReview: { domain, projectNumber: '123', observe: async () => live ?
+        { status: 'found', providerNativeId: live, zoneId: resource.name } : { status: 'absent' } } };
+    const run = (authorization = params.authorization) => runGcpProjectSetup({ ...params, authorization }, { engine: managed });
+    for (const success of [false, true]) {
+      const preview = await run();
+      if (!preview.planId || !preview.htmlPath) throw new Error(preview.error);
+      const planId = preview.planId;
+      const plans = path.dirname(preview.htmlPath);
+      const intent = fs.readdirSync(plans).find(file => /^setup-[a-f0-9]{64}\.json$/.test(file));
+      if (!intent) throw new Error('Missing zone preview');
+      const saved = JSON.parse(fs.readFileSync(path.join(plans, intent), 'utf8'));
+      const digest = reviewDigest('setup', params.projectId, params.gcpProjectId, planId, saved);
+      const confirm = { mode: 'browser_approval' as const, planId };
+      expect((await run(confirm)).success).toBe(false);
+      recordReviewApproval(directory, planId, digest, digest, () => true);
+      expect((await run({ mode: 'explicit_confirm', planId })).success).toBe(false);
+      live = '123456';
+      expect((await run(confirm)).success).toBe(false);
+      live = undefined;
+      expect((await run(confirm)).success).toBe(success);
+      expect((await run(confirm)).success).toBe(success);
+      expect(fake.apply).toHaveBeenCalledTimes(success ? 2 : 1);
+    }
+    expect(await run()).toMatchObject({ success: true, actions: [] });
+    expect(getGcpProjectSetupContribution(base.projectId, base.gcpProjectId, 'dns-api', directory)).toEqual(api);
+    live = '9007199254740992';
+    expect((await run()).success).toBe(false);
+    expect(fake.plan).toHaveBeenCalledTimes(2);
   });
 
   it('finishes an interrupted reCAPTCHA review from Google readback without another apply', async () => {

@@ -10,6 +10,7 @@ const lastSegment = (entry: Record<string, unknown>) => typeof entry.name === 's
  * regional secrets, Google sign-in clients and anything else Google offers.
  */
 const KINDS: Kind[] = [
+  { label: 'DNS zones', url: (p) => `https://dns.googleapis.com/dns/v1/projects/${p}/managedZones`, key: 'managedZones', name: (entry) => entry.dnsName },
   { label: 'Cloud Run services', url: (p) => `https://run.googleapis.com/apis/serving.knative.dev/v1/namespaces/${p}/services`, key: 'items', name: metadataName },
   { label: 'Cloud Run jobs', url: (p) => `https://run.googleapis.com/apis/run.googleapis.com/v1/namespaces/${p}/jobs`, key: 'items', name: metadataName },
   { label: 'Cloud Run worker pools', url: (p) => `https://run.googleapis.com/apis/run.googleapis.com/v1/namespaces/${p}/workerpools`, key: 'items', name: metadataName },
@@ -41,6 +42,9 @@ async function readKind(fetchImpl: typeof fetch, token: string, gcpProjectId: st
     if (details.some((detail) => detail.reason === 'SERVICE_DISABLED')) return { state: 'off' };
   }
   if (!response.ok || !body) return { state: 'unknown', reason: `Listing ${kind.label} returned HTTP ${response.status}.` };
+  if (kind.key === 'managedZones' && (body.kind !== 'dns#managedZonesListResponse' || 'error' in body || body.managedZones === null)) {
+    return { state: 'unknown', reason: 'Google did not confirm the DNS zone inventory.' };
+  }
   const entries = body[kind.key] ?? [];
   if (!Array.isArray(entries)) return { state: 'unknown', reason: `Google's list of ${kind.label} was not readable.` };
   const names: string[] = [];

@@ -1966,6 +1966,11 @@ export const environmentSpecSchema = z.preprocess((environment) => withDefaultDa
   domainRedirects: z.array(domainRedirectSpecSchema).max(20).optional(),
   /** DNS authority is independent of hosting; an exact existing zone is required. */
   dns: dnsSpecSchema.optional(),
+  /** Retained project resource. Only a separate dns-zone plan can create it. */
+  googleDnsZone: dnsHostnameSchema.refine(value => {
+    const parsed = parseDomain(value, { allowPrivateDomains: true });
+    return parsed.isIcann === true && parsed.domain === value;
+  }, 'Choose the registered domain for this public DNS zone.').optional(),
   /** Whether Cloudflare proxies the custom-domain traffic record. Disable temporarily when origin certificate validation is stuck. */
   domainProxy: z.boolean().optional(),
   /** Route this hostname through its owned Cloudflare Worker to a verified service in a separate environment. */
@@ -2049,6 +2054,9 @@ export const environmentSpecSchema = z.preprocess((environment) => withDefaultDa
     || environment.database.provider !== nativeDatabaseProvider(environment.hosting.provider))) {
     ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['database', 'automatedBackups'],
       message: 'Automated database backups require the native PostgreSQL database on Google Cloud, AWS or Azure.' });
+  }
+  if (environment.googleDnsZone && (environment.hosting.provider !== 'cloudrun' || !environment.hosting.gcpProjectId)) {
+    ctx.addIssue({ code: 'custom', path: ['googleDnsZone'], message: 'Select the Google project for this DNS zone.' });
   }
   const validateRouteService = (service: string | undefined, path: (number | string)[]) => {
     if (!service) return;

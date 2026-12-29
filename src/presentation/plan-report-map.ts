@@ -105,7 +105,7 @@ export function actionTitle(action: PlanReportAction): string {
 
 type GroupDescription = Pick<MapGroup, 'lane' | 'title' | 'icon'>;
 
-type SetupResource = GroupDescription & { subject: string; operation?: 'permission' | 'api' };
+type SetupResource = GroupDescription & { subject: string; operation?: 'permission' | 'api' | 'zone' };
 
 // A setup label can describe an entire operation. Only the resource address identifies
 // what changes. Older reports sometimes carry it in the action ID alone.
@@ -125,6 +125,7 @@ export function setupResource(action: PlanReportAction): SetupResource | undefin
   if (client?.kind === 'desktop') return access('Desktop sign-in', 'desktop sign-in settings');
   if (client?.kind === 'probe') return access('Worker health checks', 'health check access');
   switch (type) {
+    case 'google_dns_managed_zone': return { lane: lanes[0], title: 'Cloud DNS', icon: 'project', subject: 'a DNS zone for ' + action.name, operation: 'zone' };
     case 'google_project_service': return { lane: lanes[0], title: 'Cloud APIs', icon: 'api', operation: 'api', subject: 'a Google Cloud API' };
     case 'google_storage_bucket': return { lane: 'Data and storage', title: 'Storage', icon: 'storage', subject: 'a storage bucket' };
     case 'google_project_iam_custom_role': return { lane: lanes[1], title: 'Project roles', icon: 'key', subject: 'a project role' };

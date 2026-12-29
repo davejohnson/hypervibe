@@ -330,6 +330,10 @@ export function describePlanAction(action: PlanReportAction, lightTone = false, 
   explainsCost?: boolean;
 } {
   const reviewFacts = resolveActionReviewFacts(action);
+  if (action.type === 'create' && setupResource(action)?.operation === 'zone') {
+    const effect = 'Google charges about US$0.20 a month plus queries once the zone is created. Your current provider keeps serving the domain. Removing the app leaves the zone in place.';
+    return { title: 'Create an empty DNS zone for ' + action.name, explainsCost: true, effect, singleEffect: effect };
+  }
   // Existing saved rename reviews have a verified, name-only change and carry both names in the label.
   const rename = report?.setupPurpose === 'google-project-rename' && action.kind === 'project' && action.provider === 'gcp'
     && action.id === 'project-setup:google_project.hypervibe'

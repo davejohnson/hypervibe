@@ -220,6 +220,15 @@ export function stateAddresses(json: string): Map<string, { tainted: boolean }> 
   return result;
 }
 
+/** Node 22 exposes the original token even when JSON.parse rounded the value. */
+export function exactIntegerField(field: string) {
+  return (key: string, value: unknown, context?: { source?: string }) => {
+    if (key !== field || typeof value !== 'number') return value;
+    if (!context?.source || !/^[0-9]+$/.test(context.source)) throw new Error('Expected an exact provider identifier.');
+    return context.source;
+  };
+}
+
 export class OpenTofuEngine {
   constructor(private readonly options: OpenTofuEngineOptions) {}
 
@@ -319,13 +328,13 @@ export class OpenTofuEngine {
     });
   }
 
-  private async projectState<T>(prepared: PreparedWorkspace, project: (state: unknown) => T):
+  private async projectState<T>(prepared: PreparedWorkspace, project: (state: unknown) => T, integerKey?: string):
     Promise<{ ok: true; present: true; value: T } | EngineStepFailure> {
     const observed = await this.run({ kind: 'show-state' }, prepared.directory, prepared.env, prepared.redact);
     if (observed.exitCode !== 0) return failure('state inspection', observed, prepared.redact);
     try {
       if (observed.interrupted || observed.truncated) throw new Error();
-      const state = JSON.parse(observed.stdout) as { format_version?: unknown };
+      const state = JSON.parse(observed.stdout, integerKey ? exactIntegerField(integerKey) : undefined) as { format_version?: unknown };
       if (typeof state?.format_version !== 'string' || !state.format_version.startsWith('1.')) throw new Error();
       return { ok: true, present: true, value: project(state) };
     } catch {
@@ -356,6 +365,8 @@ export class OpenTofuEngine {
     backend: InfrastructureEngineBackend; configuration: EngineConfiguration;
     auth: EngineAuthentication; state: EngineStateIdentity;
     project: (state: unknown) => T;
+    /** A provider ID emitted as a JSON number can exceed JavaScript integer precision. */
+    exactIntegerField?: string;
   }): Promise<{ ok: true; present: false } | { ok: true; present: true; value: T } | EngineStepFailure> {
     const paths = engineStatePaths(params.state, this.options.dataDir ?? getDataDir());
     // This describes local state availability, never provider resource absence.
@@ -368,7 +379,7 @@ export class OpenTofuEngine {
         if (lineage === undefined) return { ok: false, stage: 'state inspection', error: 'The project state could not be read.' };
         if (lineage === null) return { ok: true, present: false };
       }
-      return await this.projectState(prepared, params.project);
+      return await this.projectState(prepared, params.project, params.exactIntegerField);
     } finally {
       fs.rmSync(prepared.directory, { recursive: true, force: true });
     }

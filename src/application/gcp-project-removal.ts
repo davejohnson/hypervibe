@@ -16,7 +16,7 @@ import { gcpDatabaseLocation, type GcpDatabaseBinding } from './gcp-database-loc
 import { sharedServerRemovalCall } from './shared-database/index.js';
 import { buildSourceBucketName, getDefaultAdminAccessToken } from '../domain/services/cloud-prepare.execute.js';
 import { GCP_PROJECT_ID_PATTERN } from '../domain/services/gcp-environment-target.js';
-import { readGcpBootstrappedProject } from '../domain/services/gcp-project-setup.service.js';
+import { getGcpProjectSetupContributions, readGcpBootstrappedProject } from '../domain/services/gcp-project-setup.service.js';
 import { projectStateBindingSchema } from '../domain/spec/project-engine-state.js';
 import { canonicalJsonSha256 } from '../lib/canonical-json.js';
 import { parseGitHubRepoFromRemote } from '../lib/git-remote.js';
@@ -254,6 +254,10 @@ export async function runGcpProjectRemoval(
   }
   const contents = await readGcpProjectContents(deps.fetch, token, gcpProjectId, ownProjectBucketMatcher(params.project, gcpProjectId));
   if (contents.state === 'unknown') return blocked(`${contents.reason} Whether the project is empty is unknown, so nothing was deleted.`);
+  if (contents.notChecked.includes('DNS zones') && Object.keys(getGcpProjectSetupContributions(params.project.id, gcpProjectId, dataDir))
+    .some(id => id.startsWith('dns-zone-'))) {
+    return blocked('This project has a saved DNS zone. Turn on Cloud DNS so Google can check whether it still serves a domain.');
+  }
   if (contents.notChecked.includes('storage buckets') && projectRepo.findAll().some(project => environmentRepo.findByProjectId(project.id)
     .some(env => env.platformBindings.projectId === gcpProjectId && env.platformBindings.gcpBucketBackups))) {
     return blocked(`Hypervibe recorded retained bucket backups in ${gcpProjectId}. Google could not list the project's storage buckets to verify whether the archives still exist.`);
