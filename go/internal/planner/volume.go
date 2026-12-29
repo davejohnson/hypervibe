@@ -1,5 +1,5 @@
 // Package planner compares desired resources with provider observations.
-// It has no access to apply, approvals or binding writes.
+// It cannot grant approvals, apply changes or write bindings.
 package planner
 
 import (
@@ -68,6 +68,7 @@ const (
 // acknowledged identity locally and must never issue another provider create.
 type VolumeAction struct {
 	ID              string
+	Description     string
 	Target          VolumeTarget
 	ExternalID      string
 	Operation       VolumeOperation
@@ -78,6 +79,9 @@ type VolumeAction struct {
 
 type VolumeDecision struct {
 	action VolumeAction
+	// A shared prerequisite's identity matters to review even when we do
+	// not own it and must not include it as a retained ID in the action.
+	observedID string
 }
 
 // A blocked decision, including the zero value, contains no proposed action.
@@ -116,11 +120,14 @@ func (b VolumeBinding) validFor(target VolumeTarget) bool {
 
 // PlanVolume requires an existing service and a desired mount. A retained
 // identity can only be verified or finalized, never replaced or adopted.
-func PlanVolume(ctx context.Context, name string, target VolumeTarget, binding VolumeBinding, observe ObserveVolume) VolumeDecision {
+func PlanVolume(ctx context.Context, name string, target VolumeTarget, binding VolumeBinding, observe ObserveVolume) VolumePlan {
+	id := "volume:" + name
+	step := ComponentDecision{ID: id}
 	if !target.validMount(name) || !binding.validFor(target) || binding.State == Creating {
-		return VolumeDecision{}
+		return VolumePlan{steps: []ComponentDecision{step}}
 	}
-	return planVolume(ctx, VolumeAction{ID: "volume:" + name, Target: target, Operation: CreateVolume, Billable: true}, binding, false, observe)
+	step.Decision = planVolume(ctx, VolumeAction{ID: id, Target: target, Operation: CreateVolume, Billable: true}, binding, false, observe)
+	return VolumePlan{steps: []ComponentDecision{step}}
 }
 
 func planVolume(ctx context.Context, action VolumeAction, binding VolumeBinding, shared bool, observe ObserveVolume) VolumeDecision {
@@ -156,5 +163,5 @@ func planVolume(ctx context.Context, action VolumeAction, binding VolumeBinding,
 	action.RequiresConfirm = action.Operation != NoopVolume
 	action.DataBearing = action.RequiresConfirm
 	action.Billable = action.Billable && action.RequiresConfirm
-	return VolumeDecision{action: action}
+	return VolumeDecision{action: action, observedID: live.externalID}
 }

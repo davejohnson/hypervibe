@@ -56,7 +56,7 @@ func volumeSteps(name string, target VolumeTarget, components []VolumeComponent,
 			return nil, errors.New("missing or mismatched volume component binding")
 		}
 		steps[i] = componentStep{
-			action:  VolumeAction{ID: prefix + c.Key, Target: scope, Operation: c.Operation, Billable: *c.Billable},
+			action:  VolumeAction{ID: prefix + c.Key, Description: c.Description, Target: scope, Operation: c.Operation, Billable: *c.Billable},
 			binding: binding, shared: c.SharedPrerequisite,
 		}
 		dependencies := make(map[string]bool)
@@ -96,10 +96,10 @@ func volumeSteps(name string, target VolumeTarget, components []VolumeComponent,
 // PlanVolumeComponents returns only decisions reachable from verified
 // prerequisites. A proposed change, including local finalization, needs a
 // fresh plan before its dependents can even be observed.
-func PlanVolumeComponents(ctx context.Context, name string, target VolumeTarget, components []VolumeComponent, bindings map[string]VolumeBinding, observe ObserveVolume) ([]ComponentDecision, error) {
+func PlanVolumeComponents(ctx context.Context, name string, target VolumeTarget, components []VolumeComponent, bindings map[string]VolumeBinding, observe ObserveVolume) (VolumePlan, error) {
 	steps, err := volumeSteps(name, target, components, bindings)
 	if err != nil {
-		return nil, err
+		return VolumePlan{}, err
 	}
 	ready := make(map[string]bool)
 	var decisions []ComponentDecision
@@ -112,11 +112,11 @@ next:
 		}
 		decision := planVolume(ctx, step.action, step.binding, step.shared, observe)
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return VolumePlan{}, err
 		}
 		action, ok := decision.Action()
 		ready[step.action.ID] = ok && action.Operation == NoopVolume
 		decisions = append(decisions, ComponentDecision{ID: step.action.ID, DependsOn: step.dependsOn, Decision: decision})
 	}
-	return decisions, nil
+	return VolumePlan{steps: decisions}, nil
 }

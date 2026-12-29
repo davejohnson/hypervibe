@@ -24,9 +24,10 @@ Check mistakes that span different boundaries.
 | A correction changes account or adds approval | Construct a retry from the permitted read fields only | Both interfaces return the exact scoped call. Following it once stops at missing access |
 | An unknown observation becomes permission to create | Require positive evidence of absence before admitting a create action | Replay a timeout beside a confirmed absence and count planned actions and writes |
 | A proposed disk unlocks its attachment | Only a verified prerequisite can satisfy a dependency | Compare the exact lookups and actions before and after the disk is bound |
+| An unchanged action ID carries approval to a different change | Compare the complete plan and the exact confirmations | Change the billing flag or a prerequisite while keeping the attachment ID |
 
 The first two cases run against both the packaged runtime and the Go candidate.
-The last two run against the TypeScript and Go service volume planners.
+The remaining cases compare the TypeScript and Go volume planners and approval checks.
 Reassess the design if the same mistakes still pass, or preventing one
 requires editing both interfaces.
 
@@ -209,6 +210,28 @@ independent work visible. Cancellation discards the whole result.
 These checks start from a resolved provider, project, environment, service
 and mount. They do not cover extra provider placement coordinates, multiple
 services, live disks, deployment ordering or apply.
+
+### Checking approval for a volume plan
+
+The [Go approval check](../../go/internal/planner/approval.go) takes a fresh
+planner result, the current scope and a trusted reader of the owner's saved
+review. The plan keeps its ordered decisions private. Changing a display copy
+cannot drop a blocker or remove a dependency from review.
+
+The plan ID, local project, environment, account, spec revision and state
+revision must match. The check compares every step, including verified
+prerequisites, provider identities, cost descriptions and billing flags.
+It accepts the exact set of confirmed changes in any order. Extra, duplicate
+or missing confirmations return no work. A no-op needs no approval lookup.
+Only the original approved changes can be returned.
+
+The [approval cases](../../go/internal/planner/approval_test.go) use an
+in-memory reader. The [comparison](../../test/runtime/volume-plan.mjs)
+records synthetic approvals in a temporary SQLite database with the
+[TypeScript review store](../../src/adapters/storage/review-authorization.ts).
+The comparison covers decisions only. Go has no live approval reader or
+executor. Before enabling writes, verify owner identity, freshness and
+exclusive ownership at the point of execution.
 
 ## Check both interfaces
 

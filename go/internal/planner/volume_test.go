@@ -76,7 +76,7 @@ func volumeReplays() []replay {
 	}
 }
 
-func (r replay) run(t *testing.T) planner.VolumeDecision {
+func (r replay) run(t *testing.T) planner.VolumePlan {
 	t.Helper()
 	reads := 0
 	return planner.PlanVolume(t.Context(), "web", r.Target, r.Binding, func(_ context.Context, target planner.VolumeTarget, id string) (planner.VolumeObservation, error) {
@@ -108,6 +108,20 @@ func (r volumeRead) observe(t *testing.T, target planner.VolumeTarget) (planner.
 	}
 }
 
+func singleDecision(t *testing.T, plan planner.VolumePlan) planner.VolumeDecision {
+	t.Helper()
+	steps := plan.Steps()
+	if len(steps) != 1 || steps[0].ID != "volume:web" {
+		t.Fatalf("expected one web volume, got %v", steps)
+	}
+	return steps[0].Decision
+}
+
+func checkBlockedPlan(t *testing.T, plan planner.VolumePlan) {
+	t.Helper()
+	checkBlocked(t, singleDecision(t, plan))
+}
+
 func checkBlocked(t *testing.T, decision planner.VolumeDecision) {
 	t.Helper()
 	if action, ok := decision.Action(); ok || action != (planner.VolumeAction{}) || decision.Blocker() != "service_volume_not_converged" {
@@ -118,7 +132,7 @@ func checkBlocked(t *testing.T, decision planner.VolumeDecision) {
 func TestPlanVolume(t *testing.T) {
 	for _, r := range volumeReplays() {
 		t.Run(r.Name, func(t *testing.T) {
-			got := r.run(t)
+			got := singleDecision(t, r.run(t))
 			if r.want == (planner.VolumeAction{}) {
 				checkBlocked(t, got)
 			} else if action, ok := got.Action(); !ok || action != r.want || got.Blocker() != "" {
@@ -132,7 +146,7 @@ func TestVolumeRequiresScopedEvidence(t *testing.T) {
 	target := mount()
 	unbound := planner.VolumeBinding{State: planner.Unbound}
 	checkBlocked(t, planner.VolumeDecision{})
-	checkBlocked(t, planner.PlanVolume(t.Context(), "web", target, unbound, nil))
+	checkBlockedPlan(t, planner.PlanVolume(t.Context(), "web", target, unbound, nil))
 
 	for _, field := range []string{"provider", "project", "environment", "service", "mount"} {
 		t.Run(field, func(t *testing.T) {
@@ -149,7 +163,7 @@ func TestVolumeRequiresScopedEvidence(t *testing.T) {
 			case "mount":
 				other.MountPath = "/other"
 			}
-			checkBlocked(t, planner.PlanVolume(t.Context(), "web", target, unbound, func(context.Context, planner.VolumeTarget, string) (planner.VolumeObservation, error) {
+			checkBlockedPlan(t, planner.PlanVolume(t.Context(), "web", target, unbound, func(context.Context, planner.VolumeTarget, string) (planner.VolumeObservation, error) {
 				return other.Absent(), nil
 			}))
 		})
@@ -158,7 +172,7 @@ func TestVolumeRequiresScopedEvidence(t *testing.T) {
 
 func TestMissingDeletionStatusBlocksFinalization(t *testing.T) {
 	binding := planner.VolumeBinding{State: planner.Identified, Target: mount(), ExternalID: "disk-4"}
-	checkBlocked(t, planner.PlanVolume(t.Context(), "web", mount(), binding, func(_ context.Context, target planner.VolumeTarget, id string) (planner.VolumeObservation, error) {
+	checkBlockedPlan(t, planner.PlanVolume(t.Context(), "web", mount(), binding, func(_ context.Context, target planner.VolumeTarget, id string) (planner.VolumeObservation, error) {
 		return target.Present(id, planner.VolumeStatus{Ready: new(true)}), nil
 	}))
 }
@@ -169,7 +183,7 @@ func TestVolumeRejectsInvalidBindingsBeforeLookup(t *testing.T) {
 		{State: planner.Unbound, Target: mount()}, {State: planner.Bound, Target: mount()},
 		{State: planner.Identified, ExternalID: "disk"},
 	} {
-		checkBlocked(t, planner.PlanVolume(t.Context(), "web", mount(), binding, func(context.Context, planner.VolumeTarget, string) (planner.VolumeObservation, error) {
+		checkBlockedPlan(t, planner.PlanVolume(t.Context(), "web", mount(), binding, func(context.Context, planner.VolumeTarget, string) (planner.VolumeObservation, error) {
 			t.Fatalf("looked up malformed binding %+v", binding)
 			return planner.VolumeObservation{}, nil
 		}))
@@ -181,7 +195,7 @@ func TestFailedOrCancelledReadOverridesAbsence(t *testing.T) {
 		t.Run(failure, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
-			checkBlocked(t, planner.PlanVolume(ctx, "web", mount(), planner.VolumeBinding{State: planner.Unbound}, func(_ context.Context, target planner.VolumeTarget, _ string) (planner.VolumeObservation, error) {
+			checkBlockedPlan(t, planner.PlanVolume(ctx, "web", mount(), planner.VolumeBinding{State: planner.Unbound}, func(_ context.Context, target planner.VolumeTarget, _ string) (planner.VolumeObservation, error) {
 				if failure == "partial result" {
 					return target.Absent(), context.DeadlineExceeded
 				}
