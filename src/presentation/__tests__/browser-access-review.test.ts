@@ -1,7 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import { browserTarget, iapMembership } from '../../adapters/providers/gcp/google-private-browser.js';
 import { privateClients } from '../../adapters/providers/gcp/google-private-clients.js';
+import { buildGcpBootstrapConfiguration } from '../../adapters/providers/gcp/tofu/gcp-setup.backend.js';
 import { setupAccess, setupReport } from '../../adapters/storage/gcp-setup-report.js';
+import { hydratePlanReport } from '../../domain/plan/plan-review-facts.js';
 import type { PlanReport } from '../../domain/plan/plan-report.js';
 import { describePlanAction } from '../plan-action-copy.js';
 import { reviewDetail } from '../local-review.js';
@@ -36,6 +38,33 @@ function reviewPage(report: PlanReport, source: unknown) {
 const heading = (html: string) => html.match(/<h1>([^<]+)<\/h1>/)?.[1];
 
 describe('Google setup approvals', () => {
+  it('shows the connection user beside the project in both the live and saved review', () => {
+    const deploymentAccount = 'hypervibe-deploy@' + project + '.iam.gserviceaccount.com';
+    const configuration = buildGcpBootstrapConfiguration({
+      projectId: project, displayName: 'Garden', billingAccountName: 'ABCDEF-012345-ABCDEF',
+      deployServiceAccountEmail: deploymentAccount, operatorMember: 'user:' + email,
+      runtimeServiceAccountEmail: 'hypervibe-runtime@' + project + '.iam.gserviceaccount.com',
+    });
+    const { report } = fixture();
+    const connection = { scope: 'garden/app', deploymentAccount };
+    report.bootstrapConnection = connection;
+    report.actions = Object.entries(configuration.resources).map(([address, mapping]) => ({
+      ...report.actions[0], name: mapping.name, id: mapping.actionId, addresses: [address], reason: 'Reworded',
+    }));
+    const target = (page: string) => page.match(/<dl class="context plan-target"[^>]*>([\s\S]*?)<\/dl>/)?.[1];
+    const saved = hydratePlanReport(report, { setupAccess: setupAccess(report, configuration) });
+    for (const html of [reviewPage(report, configuration), renderPlanReportHtml(saved)]) {
+      const header = target(html);
+      expect(header).toContain(email);
+      expect(header).toContain(project);
+      expect(header).not.toContain('.gserviceaccount.com');
+    }
+    expect(target(reviewPage(report, {}))).not.toContain(email);
+    expect(target(reviewPage({ ...report, bootstrapConnection: { ...connection,
+      deploymentAccount: 'hypervibe-deploy@another-project.iam.gserviceaccount.com' } }, configuration))).not.toContain(email);
+    expect(target(reviewPage({ ...report, actions: report.actions.map(a => ({ ...a, verified: false })) }, configuration))).not.toContain(email);
+  });
+
   it('gets both client recipients from the service configuration, never from the review labels', () => {
     const target = browserTarget({ provider: 'cloudrun', projectId: project, environmentId: 'us-west1',
       services: { web: { serviceId: service, resourceUid: 'uid', environmentLabel: 'staging' } } }, project, 'us-west1', 'web');
