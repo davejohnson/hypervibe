@@ -60,17 +60,34 @@ go -C go build -o ../.build/hypervibe ./cmd/hypervibe
 HYPERVIBE_DATA_DIR="$(mktemp -d)" .build/hypervibe inspect --json
 ```
 
-The candidate lists connection inspection for Cloud Run, AWS and Azure.
 Use `inspect --input - --json` with one JSON object on stdin. The equivalent
-MCP tool is `hv_inspect` over `hypervibe mcp`. Both accept an empty object for
-discovery. For a connection, supply `provider` and optionally `scope` and
-`resource: "connection"`. Scope accepts a Google project ID, AWS account ID
-or Azure subscription ID. Repository scopes are outside this increment.
+MCP tool is `hv_inspect` over `hypervibe mcp`. An empty object lists Cloud Run,
+AWS and Azure with each saved connection's scope and status. A saved
+`verified` status describes a past check. It cannot establish current access.
 
-The candidate checks for an absent or empty data directory on every call.
-It stops on existing or unreadable state. It cannot read accounts, load
-plugins, sign in, contact providers, make plans or write infrastructure.
-Keep existing installations and agent registrations on TypeScript.
+On every request the candidate checks `HYPERVIBE_DATA_DIR` or the default
+`~/.hypervibe`. In a missing or empty directory, supply `provider` and optionally
+`scope` and `resource: "connection"` to exercise the missing-access handoff.
+Scope accepts a Google project ID, AWS account ID or Azure subscription ID.
+With an existing database, a provider check stops without requesting new
+credentials. Keep installations and agent registrations on TypeScript for
+live checks, plugins, sign-in, planning and writes.
+
+### Reading saved connections
+
+The Go reader copies the database and any write-ahead log into memory. It
+checks the writer's published commit boundary before opening the copy with
+SQLite. A damaged commit can otherwise yield a valid older status. The reader
+never opens the original files through SQLite, runs migrations or decrypts
+credentials. Its connection query selects only scope and status.
+
+The reader recognizes scoped connection history from migration 3 through 19,
+including the [known variants of 11 and 12](../local-state-migrations.md).
+It checks migration names and the relevant schema definitions. It stops on
+unsupported history, a changing snapshot, incomplete files, configured
+plugins, unsafe scopes or conflicting statuses. The candidate limits a
+database and log together to 128 MiB and each provider to 1,000 rows. Exceeding
+either limit stops discovery without presenting a partial list.
 
 ## Check both interfaces
 
@@ -96,6 +113,17 @@ the expected decisions independently. Provider order can differ. No saved
 credentials, live provider, installed agent or language model is needed.
 These checks establish only the behaviors they exercise.
 
+The [SQLite check](../../test/runtime/sqlite.mjs) creates temporary databases
+with the TypeScript adapter and historical schema fixtures. It checks both Go
+interfaces across commits, rollbacks, checkpoints, damage and schema changes.
+It compares file contents, permissions and modification times before and after
+each inspection. With repository dependencies and the candidate built, run
+
+```sh
+node node_modules/typescript/bin/tsc -p tsconfig.build.json --noCheck --declaration false --declarationMap false --sourceMap false --outDir .build/sqlite-source
+node test/runtime/sqlite.mjs .build/hypervibe
+```
+
 ## Order of work
 
 1. **Read-only Go candidate.** Version, help, MCP initialization and the
@@ -103,8 +131,9 @@ These checks establish only the behaviors they exercise.
    [Go check](../../.github/workflows/go-contract.yml) runs the shared
    contract, `go vet` and race-enabled tests on changes to the candidate
    and its test inputs. Keep the candidate out of installers.
-2. **Existing projects.** Read copies of current and historical SQLite state,
-   specs, bindings, receipts and synthetic encrypted credentials. Prove that
+2. **Existing projects.** Saved connection discovery now exercises current
+   and historical SQLite layouts. Next read specs and bindings, then receipts
+   and synthetic encrypted credentials. Prove that
    corrupt, unknown and ambiguous state stops safely. Test upgrades and returning
    to the old executable before enabling writes. Preserve access for a second
    operator with their own credentials.
