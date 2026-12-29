@@ -20,7 +20,7 @@ import {
   createPluginIosApplyContext,
   createPluginIosPlanContext,
   createStandalonePluginReadContext,
-} from './runtime-context.js';
+} from './standalone-context.js';
 import {
   SUPPORTED_PLUGIN_API_VERSIONS,
   type HypervibePlugin,

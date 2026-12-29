@@ -1,7 +1,4 @@
 import { ConnectionRepository } from '../adapters/db/repositories/connection.repository.js';
-import { EnvironmentRepository } from '../adapters/db/repositories/environment.repository.js';
-import { ProjectRepository } from '../adapters/db/repositories/project.repository.js';
-import { getSecretStore } from '../adapters/secrets/secret-store.js';
 import { ignoredOptionWarnings } from '../application/command-options.js';
 import type { CommandContext } from '../application/context.js';
 import { servePastePage } from '../application/local-paste-page.js';
@@ -17,11 +14,14 @@ import type {
   PluginConnectionSummary,
   PluginDecryptedCredentials,
   PluginEnvironmentInspection,
-  PluginIosApplyContext,
-  PluginIosPlanContext,
   PluginReadContext,
   PluginVerifiedConnectionResolution,
 } from './types.js';
+export {
+  createPluginIosApplyContext,
+  createPluginIosPlanContext,
+  createStandalonePluginReadContext,
+} from './standalone-context.js';
 
 /**
  * Create a read-only, provider-scoped context for cooperative plugins (used by `hv_logs`).
@@ -199,193 +199,6 @@ export function createPluginConnectContext(
         ...(requiredCredentialKeys?.length ? { requiredCredentialKeys } : {}),
       });
       return { ...result, connectionSetup: setup };
-    },
-  };
-}
-
-/**
- * Standalone read-only context used by domain-level integration hooks (such as iOS plan/CI/submission)
- * where no full CommandContext is passed, while preserving strict provider-scoped credential access.
- */
-export function createStandalonePluginReadContext(
-  allowedProviders: ReadonlySet<string>
-): PluginReadContext {
-  const assertAllowedProvider = (provider: string) => {
-    if (!allowedProviders.has(provider)) {
-      throw new Error(`Plugin attempted to access undeclared provider "${provider}".`);
-    }
-  };
-  const connectionRepo = new ConnectionRepository();
-  const projectRepo = new ProjectRepository();
-  const secretStore = getSecretStore();
-
-  return {
-    listConnections(provider?: string): PluginConnectionSummary[] {
-      if (provider !== undefined) assertAllowedProvider(provider);
-      return connectionRepo
-        .findAll()
-        .filter((entry) => allowedProviders.has(entry.provider) && (provider === undefined || entry.provider === provider))
-        .map((entry) => ({
-          id: entry.id,
-          provider: entry.provider,
-          scope: entry.scope,
-          status: entry.status,
-        }));
-    },
-
-    decryptConnection<T = Record<string, unknown>>(connection: PluginConnectionSummary): PluginDecryptedCredentials<T> {
-      assertAllowedProvider(connection.provider);
-      const record = connectionRepo.findById(connection.id);
-      if (!record || record.provider !== connection.provider) return { kind: 'unreadable' };
-      try {
-        return { kind: 'ok', credentials: secretStore.decryptObject<T>(record.credentialsEncrypted) };
-      } catch {
-        return { kind: 'unreadable' };
-      }
-    },
-
-    resolveVerifiedConnection<T = Record<string, unknown>>(
-      provider: string,
-      scopeHint?: string
-    ): PluginVerifiedConnectionResolution<T> {
-      assertAllowedProvider(provider);
-      const record = connectionRepo.findPreferredMatch(provider, scopeHint);
-      if (!record) {
-        return {
-          kind: 'missing',
-          error: `No verified ${provider} connection found. ${formatConnectionGuidance(provider, { scope: scopeHint })}`,
-        };
-      }
-      const summary: PluginConnectionSummary = {
-        id: record.id,
-        provider: record.provider,
-        scope: record.scope,
-        status: record.status,
-      };
-      if (record.status !== 'verified') {
-        return {
-          kind: 'unverified',
-          error: connectionVerificationMessage(record),
-          connection: summary,
-        };
-      }
-      try {
-        return {
-          kind: 'ok',
-          credentials: secretStore.decryptObject<T>(record.credentialsEncrypted),
-          connection: summary,
-        };
-      } catch {
-        return {
-          kind: 'unreadable',
-          error: `Saved ${provider} connection could not be decrypted. Reconnect it before continuing.`,
-          connection: summary,
-        };
-      }
-    },
-
-    resolveProject(projectRef?: string) {
-      if (!projectRef) return null;
-      const project = projectRepo.findByName(projectRef) ?? projectRepo.findById(projectRef);
-      if (!project) return null;
-      return {
-        id: project.id,
-        name: project.name,
-        ...(project.gitRemoteUrl ? { gitRemoteUrl: project.gitRemoteUrl } : {}),
-      };
-    },
-
-    inspectEnvironment(projectIdOrName: string, environmentName: string): PluginEnvironmentInspection {
-      const project = projectRepo.findByName(projectIdOrName) ?? projectRepo.findById(projectIdOrName);
-      if (!project) return { hasSpec: false, exists: false, availableEnvironments: [] };
-      const spec = new SpecStore().inspect(project);
-      if (!spec) return { hasSpec: false, exists: false, availableEnvironments: [] };
-      const availableEnvironments = Object.keys(spec.environments);
-      if (!Object.hasOwn(spec.environments, environmentName)) {
-        return { hasSpec: true, exists: false, availableEnvironments };
-      }
-      return {
-        hasSpec: true,
-        exists: true,
-        production: spec.environments[environmentName]!.production,
-        availableEnvironments,
-      };
-    },
-
-    connectionSetupOptions(provider, context) {
-      assertAllowedProvider(provider);
-      return connectionSetupOptions(provider, context);
-    },
-
-    connectionVerificationMessage(connection) {
-      assertAllowedProvider(connection.provider);
-      return connectionVerificationMessage(connection);
-    },
-
-    redactExactValues,
-    requestingAgent,
-  };
-}
-
-/**
- * Read-only, target-bound context for iOS planning: can read ONLY `platformBindings.ios`
- * on the single target environment resolved by core, and cannot mutate any environment.
- */
-export function createPluginIosPlanContext(
-  allowedProviders: ReadonlySet<string>,
-  targetEnvironmentId: string | null
-): PluginIosPlanContext {
-  const base = createStandalonePluginReadContext(allowedProviders);
-  const envRepo = new EnvironmentRepository();
-
-  const readRecord = (): Record<string, unknown> => {
-    if (!targetEnvironmentId) return {};
-    const environment = envRepo.findById(targetEnvironmentId);
-    const raw = environment?.platformBindings?.ios;
-    return raw && typeof raw === 'object' && !Array.isArray(raw) ? raw as Record<string, unknown> : {};
-  };
-
-  return {
-    ...base,
-    readIosBindings(): Record<string, unknown> {
-      return readRecord();
-    },
-  };
-}
-
-/**
- * Writable, target-bound context for iOS apply: resolves the single target environment
- * for `(projectId, envName)` and allows reading/merging ONLY its `platformBindings.ios`.
- */
-export function createPluginIosApplyContext(
-  allowedProviders: ReadonlySet<string>,
-  projectId: string,
-  envName: string
-): PluginIosApplyContext {
-  const envRepo = new EnvironmentRepository();
-  const resolveTargetId = (): string | null =>
-    envRepo.findByProjectAndName(projectId, envName)?.id ?? null;
-  const base = createStandalonePluginReadContext(allowedProviders);
-
-  const readRecord = (environmentId: string | null): Record<string, unknown> => {
-    if (!environmentId) return {};
-    const environment = envRepo.findById(environmentId);
-    const raw = environment?.platformBindings?.ios;
-    return raw && typeof raw === 'object' && !Array.isArray(raw) ? raw as Record<string, unknown> : {};
-  };
-
-  return {
-    ...base,
-    readIosBindings(): Record<string, unknown> {
-      return readRecord(resolveTargetId());
-    },
-    mergeIosBindings(patch: (current: Record<string, unknown>) => Record<string, unknown>): void {
-      const environmentId = resolveTargetId();
-      if (!environmentId) return;
-      const next = patch(readRecord(environmentId));
-      envRepo.updatePlatformBindings(environmentId, {
-        ios: { ...next, updatedAt: new Date().toISOString() },
-      });
     },
   };
 }
