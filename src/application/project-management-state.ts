@@ -12,6 +12,7 @@ import { isAzureDomainPartition, isDedicatedAwsDatabasePartition, isEnvironmentB
 import { engineStatePaths, fileDigest, configurationDigest } from '../adapters/engine/opentofu/workspace.js';
 import { engineSegmentOf, engineStateKey, type EngineAuthentication, type EngineConfiguration, type EngineStateIdentity, type EngineRetirementScope, type InfrastructureEngineBackend } from '../domain/ports/infrastructure-engine.port.js';
 import { ConvergeExecutor } from '../domain/plan/converge.executor.js';
+import type { PlanAction } from '../domain/plan/plan.types.js';
 import { projectStateBindingSchema, projectStateReviewSchema, type ProjectStateReview as Review, type ProjectStateBinding, type ProjectStore } from '../domain/spec/project-engine-state.js';
 import type { Project } from '../domain/entities/project.entity.js';
 import type { Environment } from '../domain/entities/environment.entity.js';
@@ -173,6 +174,26 @@ function originalMissing(target: ProjectStateSetup, sources: Review['sources'], 
     && !sources.some(s => s.partition === core.partition && s.environmentId === core.environmentId);
 }
 
+/** Provider-accurate cost description for billable shared-state store creation (undefined for free API, bind, reuse, or transfer steps). */
+export function projectStateCostEstimate(
+  provider: string,
+  action: Pick<PlanAction, 'id' | 'type' | 'billable'>
+): { item: string; estimate: string; sentence: string } | undefined {
+  if (action.id !== 'project-state:setup' || action.billable !== true) return undefined;
+  if (provider === 'aws') {
+    return {
+      item: 'Shared infrastructure state storage and KMS key',
+      estimate: 'Starts around $1/month for the AWS KMS key (plus rotation and minimal S3 storage)',
+      sentence: 'AWS S3 and KMS key charges apply (starts around $1/month for the KMS key plus rotation).',
+    };
+  }
+  return {
+    item: 'Shared infrastructure state storage and encryption key',
+    estimate: 'Negligible (typically pennies per month)',
+    sentence: 'Negligible cloud storage and encryption-key charges apply (typically pennies per month).',
+  };
+}
+
 export async function planProjectManagement(ctx: CommandContext, params: EnginePlanParams, prepare: PrepareProjectState): Promise<EnginePlanOutcome | undefined> {
   const existing = ctx.repos.environments.findByProjectAndName(params.project.id, params.environmentName);
   const binding = existing && currentBinding(existing);
@@ -236,8 +257,16 @@ export async function planProjectManagement(ctx: CommandContext, params: EngineP
   if (creates.length && !target.prerequisite && await target.available(admin, creates) !== 'absent') {
     return { blocked: ['The cloud could not confirm that every remaining project state resource is absent. Check cloud access and the saved setup before retrying.'] };
   }
-  const actions = plan.actions.filter(a => a.type !== 'noop').map(a => ({ ...a, requiresConfirm: true, reason:
-    target.prerequisite ?? (stateExists ? `Finish the setup for ${target.label}. Preserve existing resources and create only the following missing resources: ${creates.join(', ')}. Cloud storage and key charges apply. ${target.setupConsequences ?? ''}` : `Create ${target.label} for the project's reviewed infrastructure state, with version history, encryption and access for authorized infrastructure operators. Cloud storage and key charges apply. ${target.setupConsequences ?? ''}`) }));
+  const actions = plan.actions.filter(a => a.type !== 'noop').map(a => {
+    const costNote = projectStateCostEstimate(target.backend.provider, a)?.sentence ?? '';
+    return {
+      ...a,
+      requiresConfirm: true,
+      reason: target.prerequisite ?? (stateExists
+        ? `Finish the setup for ${target.label}. Preserve existing resources and create only the following missing resources: ${creates.join(', ')}.${costNote ? ' ' + costNote : ''}${target.setupConsequences ? ' ' + target.setupConsequences : ''}`
+        : `Create ${target.label} for the project's reviewed infrastructure state, with version history, encryption and access for authorized infrastructure operators.${costNote ? ' ' + costNote : ''}${target.setupConsequences ? ' ' + target.setupConsequences : ''}`),
+    };
+  });
   if (!actions.length) actions.push({ id: 'project-state:bind', type: 'update', verified: true, requiresConfirm: true,
     resource: { kind: 'storage', provider: target.backend.provider, name: target.label }, reason: 'Verify the saved setup and record the project state location in this repository.' + (target.notice ? ' ' + target.notice : '') });
   return recordEnginePlan({ ...base, actions, engine: { projectManagement: { ...descriptor, step: 'setup', setupPlanId } satisfies Review } });

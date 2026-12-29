@@ -43,6 +43,7 @@ import { runCloudPrepare } from '../domain/services/cloud-prepare.execute.js';
 import { connectCloudflareInBrowser, type LocalConnectResult } from './local-connect-page.js';
 import { publicEdgeStatus, type PublicEdgeStatus } from './domain-handoff.js';
 import { domainHandoffBlocker } from '../domain/services/domain-handoff-guard.js';
+import { projectStateCostEstimate } from './project-management-state.js';
 import { syncMovedDomainRecord } from './moved-domain-record.js';
 import type { DnsSpec } from '../domain/spec/dns.schema.js';
 import { discoverDnsZone } from '../adapters/dns-observation/discover-zone.js';
@@ -358,7 +359,9 @@ async function runLaunch(ctx: CommandContext, params: {
     const tokens = planned.actions.filter((action) => planned.confirmActions.includes(action.id)).map(approvalToken);
     const approvedExactly = usingReviewedPlan && JSON.stringify([...(params.confirmActions ?? [])].sort()) === JSON.stringify([...tokens].sort());
     if ((tokens.length || params.reviewBeforeApply) && !approvedExactly) {
-      const costReview = engine.costReview(environmentSpec, params.environmentName, params.spec);
+      const isProjectStateStage = pending.length > 0 && pending.every((action) => action.id.startsWith('project-state:'));
+      const stateCost = isProjectStateStage ? projectStateCostEstimate(pending[0]!.resource.provider, pending[0]!) : undefined;
+      const costReview = isProjectStateStage ? undefined : engine.costReview(environmentSpec, params.environmentName, params.spec);
       return {
         status: 'needs_confirmation',
         planId: planned.planRunId, ...ctx.repos.runs.planReport(planned.planRunId),
@@ -366,7 +369,12 @@ async function runLaunch(ctx: CommandContext, params: {
           ctx.repos.environments.findByProjectAndName(params.project.id, params.environmentName), params.spec, params.environmentName, pending)),
         confirmActions: tokens,
         changes: pending.map(summarize),
-        estimatedMonthlyCost: costReview.items, costReview,
+        estimatedMonthlyCost: costReview
+          ? costReview.items
+          : stateCost
+            ? [{ item: stateCost.item, estimate: stateCost.estimate }]
+            : [],
+        ...(costReview ? { costReview } : {}),
       };
     }
     let applied: Awaited<ReturnType<typeof applyInfrastructureEngine>>;

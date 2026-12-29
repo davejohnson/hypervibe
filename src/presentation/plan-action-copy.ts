@@ -435,7 +435,11 @@ export function describePlanAction(action: PlanReportAction, lightTone = false, 
         { detailOnly: true });
     }
   }
-  const explainsCost = action.billable && (Boolean(bucketGrant) || describesMonitoringCost(action, reviewFacts));
+  const explainsCost = action.billable && (
+    Boolean(bucketGrant)
+    || describesMonitoringCost(action, reviewFacts)
+    || (action.id === 'project-state:setup' && typeof action.reason === 'string' && /charges apply/i.test(action.reason))
+  );
   if (action.billable && bucketGrant) push('Storage and requests may incur charges.');
   else if (action.billable && !explainsCost) push('This can incur charges.', { genericCost: true });
   if (!action.verified) push('Hypervibe has not confirmed the current state with ' + providerName(action.provider) + '.');

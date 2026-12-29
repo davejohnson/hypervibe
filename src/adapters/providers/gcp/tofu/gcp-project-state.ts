@@ -12,15 +12,20 @@ const denied = ['storage.googleapis.com/objects.create', 'storage.googleapis.com
   'storage.googleapis.com/objects.get', 'storage.googleapis.com/objects.list', 'cloudkms.googleapis.com/cryptoKeyVersions.useToEncrypt',
   'cloudkms.googleapis.com/cryptoKeyVersions.useToDecrypt'];
 
-function configuration(store: Store, resource: Record<string, Record<string, unknown>>, name: string): EngineConfiguration {
-  const mapping = { actionId: 'project-state:setup', kind: 'storage' as const, name, billable: true, dataBearing: true, requiresConfirm: true };
+function configuration(
+  store: Store,
+  resource: Record<string, Record<string, unknown>>,
+  name: string,
+  flags: { billable: boolean; dataBearing: boolean } = { billable: true, dataBearing: true }
+): EngineConfiguration {
+  const mapping = { actionId: 'project-state:setup', kind: 'storage' as const, name, billable: flags.billable, dataBearing: flags.dataBearing, requiresConfirm: true };
   return { files: { 'project-state.tf.json': { provider: { google: [{ project: store.project, region: store.region }] }, resource } },
     resources: Object.fromEntries(Object.entries(resource).flatMap(([type, entries]) => Object.keys(entries).map(key => [type + '.' + key, mapping]))) };
 }
 
 export function googleProjectStateApiConfiguration(store: Store, service: 'cloudkms.googleapis.com' | 'iamcredentials.googleapis.com' = kmsService): EngineConfiguration {
   return configuration(store, { google_project_service: { [service === kmsService ? 'kms' : 'identity']: { project: store.project, service, disable_on_destroy: false, lifecycle: protect } } },
-    'Enable ' + service + ' in ' + store.project);
+    'Enable ' + service + ' in ' + store.project, { billable: false, dataBearing: false });
 }
 
 export function googleProjectStoreConfiguration(store: Store, deploymentEmail: string, projectNumber: string): EngineConfiguration {

@@ -112,7 +112,7 @@ export function registerHvMigrateTools(commands: CommandRegistrar, ctx: CommandC
         case 'source_inspected':
           return commandSuccess(result, { warnings });
         case 'needs_confirmation':
-          return commandSuccess(result, ask(`Show the changes and estimated monthly cost, then call again with planId ${JSON.stringify(result.planId)} and confirmActions ${JSON.stringify(result.confirmActions)}.`));
+          return commandSuccess(result, ask(`Show the changes and any meaningful monthly spend (skip asking separately about pennies or sub-dollar plumbing), then call again with planId ${JSON.stringify(result.planId)} and confirmActions ${JSON.stringify(result.confirmActions)}.`));
         case 'needs_connection':
           return commandSuccess(result, ask('Ask the user to finish the connect page in their browser, then call again.'));
         case 'pending':
