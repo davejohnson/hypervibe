@@ -1566,7 +1566,14 @@ export class PlanService {
         };
       }
       let blockedReason: string | undefined;
-      const adapterResult = await adapterFactory.getProviderAdapter(previousResourceProvider, projectForPlan);
+      const adapterResult = await adapterFactory.getProviderAdapter(
+        previousResourceProvider,
+        projectForPlan,
+        undefined,
+        previousResourceProvider === environmentSpec.hosting.provider
+          ? { environment, hosting: environmentSpec.hosting }
+          : undefined
+      );
       if (!adapterResult.success || !adapterResult.adapter) {
         retainedResourceVerified = false;
         blockedReason = 'retained_resource_connection_unavailable';
@@ -1832,7 +1839,7 @@ export class PlanService {
     }
     const handoff = domainHandoffBlocker(specResult.spec, environmentName, this.envRepo.findByProjectAndName(project.id, environmentName));
     if (handoff) return { error: handoff };
-    if (isEngineManaged(selectedEnvironment) && scope !== 'repository') {
+    if (isEngineManaged(selectedEnvironment) && scope !== 'repository' && scope !== 'retained-cleanup') {
       return { error: `Environment "${environmentName}" is managed by the OpenTofu engine. Plan infrastructure with hv_plan and release code with hv_deploy.` };
     }
     if (scope === 'backups') {

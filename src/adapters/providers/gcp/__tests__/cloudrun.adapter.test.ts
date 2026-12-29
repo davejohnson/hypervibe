@@ -1164,3 +1164,311 @@ it('rejects a runtime service account from a different GCP project', async () =>
       updatedAt: now,
     }, 'web', 10)).rejects.toThrow(/403.*revision access denied/i);
   });
+
+describe('CloudRunAdapter retained resource inspection and cleanup', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
+    vi.restoreAllMocks();
+  });
+
+  async function connectedAdapter(): Promise<CloudRunAdapter> {
+    const adapter = new CloudRunAdapter();
+    await adapter.connect({
+      projectId: 'gcp-project',
+      credentials: JSON.stringify({
+        type: 'service_account',
+        project_id: 'gcp-project',
+        private_key: 'dummy',
+        client_email: 'deploy@gcp-project.iam.gserviceaccount.com',
+      }),
+    });
+    (adapter as unknown as { accessToken: string; tokenExpiry: Date }).accessToken = 'token';
+    (adapter as unknown as { accessToken: string; tokenExpiry: Date }).tokenExpiry = new Date(Date.now() + 60_000);
+    return adapter;
+  }
+
+  it('inventories Cloud Run services across regions and marks Hypervibe-managed services non-deletable via retained cleanup', async () => {
+    const adapter = await connectedAdapter();
+    vi.stubGlobal('fetch', vi.fn(async (input: string | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === 'https://run.googleapis.com/v2/projects/gcp-project/locations/-/services?pageSize=25' && (init?.method ?? 'GET') === 'GET') {
+        return Response.json({
+          services: [
+            {
+              name: 'projects/gcp-project/locations/us-central1/services/papercut-l4',
+              uid: 'uid-1',
+              generation: '1',
+              uri: 'https://papercut-l4-uc.a.run.app',
+              ingress: 'INGRESS_TRAFFIC_ALL',
+              template: {
+                scaling: { minInstanceCount: 0, maxInstanceCount: 2 },
+                nodeSelector: { accelerator: 'nvidia-l4' },
+              },
+            },
+            {
+              name: 'projects/gcp-project/locations/us-west1/services/web-1b3ba6e9ff',
+              uid: 'uid-2',
+              generation: '2',
+              uri: 'https://web-uw.a.run.app',
+              labels: { 'managed-by': 'hypervibe', 'hv-service': 'web' },
+            },
+          ],
+        });
+      }
+      throw new Error(`Unexpected fetch: ${init?.method ?? 'GET'} ${url}`);
+    }));
+
+    const result = await adapter.inspectServiceResources({ resource: 'service', limit: 25 });
+
+    expect(result).toMatchObject({
+      observation: 'present',
+      resource: 'service',
+      region: 'all',
+      partial: false,
+      services: [
+        {
+          id: 'projects/gcp-project/locations/us-central1/services/papercut-l4',
+          name: 'papercut-l4',
+          providerScope: { projectId: 'gcp-project', location: 'us-central1' },
+          url: 'https://papercut-l4-uc.a.run.app',
+          minInstanceCount: 0,
+          maxInstanceCount: 2,
+          gpu: 'nvidia-l4',
+          managedByHypervibe: false,
+          cleanupSupported: true,
+        },
+        {
+          id: 'projects/gcp-project/locations/us-west1/services/web-1b3ba6e9ff',
+          name: 'web-1b3ba6e9ff',
+          providerScope: { projectId: 'gcp-project', location: 'us-west1' },
+          managedByHypervibe: true,
+          cleanupSupported: false,
+        },
+      ],
+    });
+  });
+
+  it('reports unknown observation when Cloud Run service inventory has unreachable regions and no matches', async () => {
+    const adapter = await connectedAdapter();
+    vi.stubGlobal('fetch', vi.fn(async (input: string | URL) => {
+      if (String(input) === 'https://run.googleapis.com/v2/projects/gcp-project/locations/-/services?pageSize=25') {
+        return Response.json({ services: [], unreachable: ['locations/europe-west4'] });
+      }
+      throw new Error(`Unexpected fetch: ${String(input)}`);
+    }));
+
+    const result = await adapter.inspectServiceResources({ resource: 'service', limit: 25 });
+
+    expect(result).toMatchObject({
+      observation: 'unknown',
+      partial: true,
+      services: [],
+      warnings: [expect.stringContaining('locations/europe-west4')],
+    });
+  });
+
+  it('marks the Hypervibe-managed Artifact Registry repository non-deletable while allowing unmanaged repos', async () => {
+    const adapter = await connectedAdapter();
+    vi.stubGlobal('fetch', vi.fn(async (input: string | URL) => {
+      if (String(input) === 'https://artifactregistry.googleapis.com/v1/projects/gcp-project/locations/us-central1/repositories?pageSize=25') {
+        return Response.json({
+          repositories: [
+            { name: 'projects/gcp-project/locations/us-central1/repositories/hypervibe', format: 'DOCKER' },
+            { name: 'projects/gcp-project/locations/us-central1/repositories/papercut', format: 'DOCKER', sizeBytes: '2051711909' },
+          ],
+        });
+      }
+      throw new Error(`Unexpected fetch: ${String(input)}`);
+    }));
+
+    const result = await adapter.inspectArtifactResources({ resource: 'artifact', region: 'us-central1', limit: 25 });
+
+    expect(result).toMatchObject({
+      observation: 'present',
+      artifacts: [
+        { name: 'hypervibe', managedByHypervibe: true, cleanupSupported: false },
+        { name: 'papercut', managedByHypervibe: false, cleanupSupported: true },
+      ],
+    });
+  });
+
+  it('inventories Secret Manager secrets without accessing payloads and normalizes verified project numbers', async () => {
+    const adapter = await connectedAdapter();
+    const fetchMock = vi.fn(async (input: string | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === 'https://secretmanager.googleapis.com/v1/projects/gcp-project/secrets?pageSize=25' && (init?.method ?? 'GET') === 'GET') {
+        return Response.json({
+          secrets: [
+            { name: 'projects/123456789/secrets/papercut-l4-auth-token', createTime: '2026-12-26T00:00:00Z' },
+            {
+              name: 'projects/123456789/secrets/hv-staging-database-url',
+              labels: { 'managed-by': 'hypervibe', 'hv-environment': 'env-1' },
+            },
+          ],
+        });
+      }
+      if (url === 'https://cloudresourcemanager.googleapis.com/v3/projects/gcp-project') {
+        return Response.json({ name: 'projects/123456789', projectId: 'gcp-project', state: 'ACTIVE' });
+      }
+      throw new Error(`Unexpected fetch: ${init?.method ?? 'GET'} ${url}`);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const result = await adapter.inspectSecretResources({ resource: 'secret', limit: 25 });
+
+    expect(result).toMatchObject({
+      observation: 'present',
+      resource: 'secret',
+      partial: false,
+      secrets: [
+        {
+          id: 'projects/gcp-project/secrets/papercut-l4-auth-token',
+          name: 'papercut-l4-auth-token',
+          providerScope: { projectId: 'gcp-project' },
+          managedByHypervibe: false,
+          cleanupSupported: true,
+        },
+        {
+          id: 'projects/gcp-project/secrets/hv-staging-database-url',
+          name: 'hv-staging-database-url',
+          providerScope: { projectId: 'gcp-project' },
+          managedByHypervibe: true,
+          cleanupSupported: false,
+        },
+      ],
+    });
+    expect(fetchMock.mock.calls.some(([url]) => String(url).includes(':access'))).toBe(false);
+  });
+
+  it('destroys unmanaged retained Cloud Run service, Artifact Registry repo, and Secret Manager secret after live verification', async () => {
+    vi.stubEnv('HYPERVIBE_RETAINED_DELETE_DELAY_MS', '0');
+    const adapter = await connectedAdapter();
+    const deletedUrls: string[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (input: string | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? 'GET';
+      if (url === 'https://cloudresourcemanager.googleapis.com/v3/projects/gcp-project') {
+        return Response.json({ name: 'projects/123456789', projectId: 'gcp-project', state: 'ACTIVE' });
+      }
+      if (url === 'https://run.googleapis.com/v2/projects/gcp-project/locations/us-central1/services/papercut-l4' && method === 'GET') {
+        return Response.json({ name: 'projects/gcp-project/locations/us-central1/services/papercut-l4', uid: 'u1', generation: '1' });
+      }
+      if (url === 'https://run.googleapis.com/v2/projects/gcp-project/locations/us-central1/services/papercut-l4' && method === 'DELETE') {
+        deletedUrls.push(url);
+        return Response.json({ name: 'projects/123456789/locations/us-central1/operations/op-svc', done: false });
+      }
+      if (url === 'https://run.googleapis.com/v2/projects/123456789/locations/us-central1/operations/op-svc' && method === 'GET') {
+        return Response.json({ name: 'projects/123456789/locations/us-central1/operations/op-svc', done: true });
+      }
+      if (url === 'https://artifactregistry.googleapis.com/v1/projects/gcp-project/locations/us-central1/repositories/papercut' && method === 'GET') {
+        return Response.json({ name: 'projects/gcp-project/locations/us-central1/repositories/papercut', format: 'DOCKER' });
+      }
+      if (url === 'https://artifactregistry.googleapis.com/v1/projects/gcp-project/locations/us-central1/repositories/papercut' && method === 'DELETE') {
+        deletedUrls.push(url);
+        return Response.json({ name: 'projects/gcp-project/locations/us-central1/operations/op-art', done: true });
+      }
+      if (url === 'https://secretmanager.googleapis.com/v1/projects/gcp-project/secrets/papercut-l4-auth-token' && method === 'GET') {
+        return Response.json({ name: 'projects/123456789/secrets/papercut-l4-auth-token' });
+      }
+      if (url === 'https://secretmanager.googleapis.com/v1/projects/gcp-project/secrets/papercut-l4-auth-token' && method === 'DELETE') {
+        deletedUrls.push(url);
+        return Response.json({});
+      }
+      throw new Error(`Unexpected fetch: ${method} ${url}`);
+    }));
+
+    const svc = await adapter.destroyRetainedResource({
+      resource: 'service',
+      id: 'projects/gcp-project/locations/us-central1/services/papercut-l4',
+      name: 'papercut-l4',
+      providerScope: { projectId: 'gcp-project', location: 'us-central1' },
+    });
+    const art = await adapter.destroyRetainedResource({
+      resource: 'artifact',
+      id: 'projects/gcp-project/locations/us-central1/repositories/papercut',
+      name: 'papercut',
+      providerScope: { projectId: 'gcp-project', location: 'us-central1' },
+    });
+    const sec = await adapter.destroyRetainedResource({
+      resource: 'secret',
+      id: 'projects/gcp-project/secrets/papercut-l4-auth-token',
+      name: 'papercut-l4-auth-token',
+      providerScope: { projectId: 'gcp-project' },
+    });
+
+    expect(svc.success).toBe(true);
+    expect(art.success).toBe(true);
+    expect(sec.success).toBe(true);
+    expect(deletedUrls).toEqual([
+      'https://run.googleapis.com/v2/projects/gcp-project/locations/us-central1/services/papercut-l4',
+      'https://artifactregistry.googleapis.com/v1/projects/gcp-project/locations/us-central1/repositories/papercut',
+      'https://secretmanager.googleapis.com/v1/projects/gcp-project/secrets/papercut-l4-auth-token',
+    ]);
+  });
+
+  it('refuses to delete Hypervibe-managed Cloud Run services, build repos, or managed secrets through retained cleanup', async () => {
+    const adapter = await connectedAdapter();
+    const deleteCalls = vi.fn();
+    vi.stubGlobal('fetch', vi.fn(async (input: string | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? 'GET';
+      if (method === 'DELETE') {
+        deleteCalls(url);
+        return Response.json({});
+      }
+      if (url === 'https://run.googleapis.com/v2/projects/gcp-project/locations/us-west1/services/web-1') {
+        return Response.json({
+          name: 'projects/gcp-project/locations/us-west1/services/web-1',
+          uid: 'u1',
+          generation: '1',
+          labels: { 'managed-by': 'hypervibe', 'hv-service': 'web' },
+        });
+      }
+      if (url === 'https://artifactregistry.googleapis.com/v1/projects/gcp-project/locations/us-central1/repositories/hypervibe') {
+        return Response.json({
+          name: 'projects/gcp-project/locations/us-central1/repositories/hypervibe',
+          format: 'DOCKER',
+        });
+      }
+      if (url === 'https://secretmanager.googleapis.com/v1/projects/gcp-project/secrets/hv-staging-key') {
+        return Response.json({
+          name: 'projects/gcp-project/secrets/hv-staging-key',
+          labels: { 'managed-by': 'hypervibe', 'hv-environment': 'env-1' },
+        });
+      }
+      throw new Error(`Unexpected fetch: ${method} ${url}`);
+    }));
+
+    const svc = await adapter.destroyRetainedResource({
+      resource: 'service',
+      id: 'projects/gcp-project/locations/us-west1/services/web-1',
+      name: 'web-1',
+      providerScope: { projectId: 'gcp-project', location: 'us-west1' },
+    });
+    const art = await adapter.destroyRetainedResource({
+      resource: 'artifact',
+      id: 'projects/gcp-project/locations/us-central1/repositories/hypervibe',
+      name: 'hypervibe',
+      providerScope: { projectId: 'gcp-project', location: 'us-central1' },
+    });
+    const sec = await adapter.destroyRetainedResource({
+      resource: 'secret',
+      id: 'projects/gcp-project/secrets/hv-staging-key',
+      name: 'hv-staging-key',
+      providerScope: { projectId: 'gcp-project' },
+    });
+    const wrongProject = await adapter.destroyRetainedResource({
+      resource: 'secret',
+      id: 'projects/other-project/secrets/key',
+      name: 'key',
+      providerScope: { projectId: 'other-project' },
+    });
+
+    expect(svc.success).toBe(false);
+    expect(art.success).toBe(false);
+    expect(sec.success).toBe(false);
+    expect(wrongProject.success).toBe(false);
+    expect(deleteCalls).not.toHaveBeenCalled();
+  });
+});

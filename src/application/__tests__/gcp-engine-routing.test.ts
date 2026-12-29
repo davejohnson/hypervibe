@@ -7,7 +7,11 @@ import { ProjectSpecRepository } from '../../adapters/db/repositories/spec.repos
 import { createCommandContext } from '../context.js';
 import { CommandRegistry } from '../commands.js';
 import { registerCoreTools } from '../../tools/core.tools.js';
+import { registerLifecycleTools } from '../../tools/lifecycle.tools.js';
 import { registerHvDeployTools } from '../../tools/hv-deploy.tools.js';
+import { CloudRunAdapter } from '../../adapters/providers/gcp/cloudrun.adapter.js';
+import { adapterFactory } from '../../domain/services/adapter.factory.js';
+import { getSecretStore } from '../../adapters/secrets/secret-store.js';
 import { projectSpecSchema } from '../../domain/spec/spec.schema.js';
 import { PlanService } from '../../domain/plan/plan.service.js';
 import * as engine from '../infrastructure-engine.js';
@@ -249,7 +253,7 @@ describe('GCP engine public routing', () => {
     expect(f.plan).not.toHaveBeenCalled();
   });
 
-  it.each(['retained-cleanup', 'secrets'])('rejects unsupported GCP scope=%s before either planner', async scope => {
+  it.each(['secrets'])('rejects unsupported GCP scope=%s before either planner', async scope => {
     const f = fixture('cloudrun');
     new ProjectSpecRepository().insert(f.project.id, 1, f.spec);
     const result = await f.commands.execute('hv_plan', { project: f.project.name, env: 'staging', scope });
@@ -387,6 +391,137 @@ describe('GCP engine public routing', () => {
     const result = await f.commands.execute('hv_status', { project: f.project.name, env: 'staging' });
     expect(status).toHaveBeenCalledOnce();
     expect(result).toMatchObject({ ok: false, error: { message: 'ENGINE_STATUS_REACHED' } });
+  });
+
+  it('routes Cloud Run retained-resource cleanup through hv_import, hv_plan scope="retained-cleanup", and hv_apply without opening OpenTofu', async () => {
+    vi.stubEnv('HYPERVIBE_RETAINED_DELETE_DELAY_MS', '0');
+    const f = fixture('cloudrun');
+    f.plan.mockRestore();
+    registerLifecycleTools(f.commands, f.ctx);
+    const spec = projectSpecSchema.parse({
+      version: 1,
+      project: f.project.name,
+      environments: {
+        staging: {
+          hosting: { provider: 'cloudrun', region: 'us-west1' },
+          services: { web: {} },
+        },
+      },
+    });
+    new ProjectSpecRepository().insert(f.project.id, 1, spec);
+    const env = f.ctx.repos.environments.create({
+      projectId: f.project.id,
+      name: 'staging',
+      platformBindings: {
+        provider: 'cloudrun',
+        projectId: 'gcp-project',
+        environmentId: 'us-west1',
+        services: { web: { serviceId: 'web-prod' } },
+      },
+    });
+    const conn = f.ctx.repos.connections.create({
+      provider: 'cloudrun',
+      scope: null,
+      credentialsEncrypted: getSecretStore().encryptObject({
+        projectId: 'gcp-project',
+        credentials: JSON.stringify({
+          type: 'service_account',
+          project_id: 'gcp-project',
+          private_key: 'dummy',
+          client_email: 'deploy@gcp-project.iam.gserviceaccount.com',
+        }),
+      }),
+    });
+    f.ctx.repos.connections.updateStatus(conn.id, 'verified');
+
+    const makeAdapter = async (): Promise<CloudRunAdapter> => {
+      const adapter = new CloudRunAdapter();
+      await adapter.connect({
+        projectId: 'gcp-project',
+        region: 'us-west1',
+        credentials: JSON.stringify({
+          type: 'service_account',
+          project_id: 'gcp-project',
+          private_key: 'dummy',
+          client_email: 'deploy@gcp-project.iam.gserviceaccount.com',
+        }),
+      });
+      (adapter as unknown as { accessToken: string; tokenExpiry: Date }).accessToken = 'token';
+      (adapter as unknown as { accessToken: string; tokenExpiry: Date }).tokenExpiry = new Date(Date.now() + 60_000);
+      vi.spyOn(adapter, 'observe').mockResolvedValue({
+        provider: 'cloudrun',
+        observedAt: '2026-12-29T00:00:00Z',
+        projectExists: true,
+        projectId: 'gcp-project',
+        environmentId: 'us-west1',
+        services: [],
+        databases: [],
+        partial: false,
+        warnings: [],
+      });
+      return adapter;
+    };
+    vi.spyOn(adapterFactory, 'getProviderAdapter').mockImplementation(async () => ({ success: true, adapter: await makeAdapter() }));
+    vi.spyOn(f.ctx.adapterFactory, 'getProviderAdapter').mockImplementation(async () => ({ success: true, adapter: await makeAdapter() }));
+
+    let present = true;
+    const targetId = 'projects/gcp-project/locations/us-central1/services/papercut-l4';
+    vi.stubGlobal('fetch', vi.fn(async (input: string | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? 'GET';
+      if (url === `https://run.googleapis.com/v2/${targetId}` && method === 'GET') {
+        if (!present) return new Response('not found', { status: 404 });
+        return Response.json({ name: targetId, uid: 'uid-legacy', generation: '1', uri: 'https://papercut-l4-uc.a.run.app' });
+      }
+      if (url === `https://run.googleapis.com/v2/${targetId}` && method === 'DELETE') {
+        present = false;
+        return Response.json({ name: 'projects/gcp-project/locations/us-central1/operations/op-del', done: true });
+      }
+      throw new Error(`Unexpected fetch: ${method} ${url}`);
+    }));
+
+    const imported = await f.commands.execute('hv_import', {
+      provider: 'cloudrun',
+      mode: 'retained-resource-cleanup',
+      project: f.project.name,
+      env: 'staging',
+      resource: 'service',
+      id: targetId,
+      region: 'us-central1',
+      confirm: true,
+    });
+    expect(imported).toMatchObject({ ok: true });
+
+    const planned = await f.commands.execute('hv_plan', {
+      project: f.project.name,
+      env: 'staging',
+      scope: 'retained-cleanup',
+    });
+    expect(planned).toMatchObject({
+      ok: true,
+      data: {
+        scope: 'retained-cleanup',
+        verified: true,
+        actions: [{
+          id: 'retained-resource:cloudrun:service:destroy',
+          type: 'destroy',
+          verified: true,
+          dataBearing: true,
+          requiresConfirm: true,
+        }],
+      },
+    });
+    expect(f.infrastructure).not.toHaveBeenCalled();
+
+    const planId = (planned.data as { planId: string }).planId;
+    const applied = await f.commands.execute('hv_apply', {
+      project: f.project.name,
+      planId,
+      confirmActions: ['retained-resource:cloudrun:service:destroy'],
+    });
+    expect(applied).toMatchObject({ ok: true });
+    expect(present).toBe(false);
+    expect(f.ctx.repos.environments.findById(env.id)?.platformBindings.previousResource).toBeUndefined();
   });
 
 

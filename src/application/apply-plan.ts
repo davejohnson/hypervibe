@@ -1038,7 +1038,7 @@ export async function executePlanApply(ctx: CommandContext, params: {
   }
   if (invalidSpec && planScope !== 'repository') return invalidSpec;
   const engine = cloudEngineFor(spec, envName);
-  if (engine && planScope !== 'repository') {
+  if (engine && planScope !== 'repository' && planScope !== 'retained-cleanup') {
     const sameTarget = loaded.run.projectId === project.id && recordedEnvironment && loaded.run.environmentId === recordedEnvironment.id;
     return { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: engine.id,
       reason: 'This environment requires an OpenTofu plan. The older plan cannot be applied. Review a new plan with hv_plan.' }],
@@ -2331,7 +2331,7 @@ export async function executePlanApply(ctx: CommandContext, params: {
       return destroyRetainedDatabase(ctx, applyProject, envName, action);
     }
     if (capability === 'provider-resource.retained.destroy') {
-      return destroyRetainedResource(ctx, applyProject, envName, action);
+      return destroyRetainedResource(ctx, applyProject, envName, envSpec, action);
     }
     if (capability === 'hosting.task-service.destroy') {
       return destroyTaskService(ctx, applyProject, envName, action, observed);
@@ -4460,6 +4460,7 @@ async function destroyRetainedResource(
   ctx: CommandContext,
   project: Project,
   envName: string,
+  envSpec: EnvironmentSpec,
   action: PlanAction
 ): Promise<ActionResult> {
   const environment = ctx.repos.environments.findByProjectAndName(project.id, envName);
@@ -4505,7 +4506,14 @@ async function destroyRetainedResource(
     };
   }
   const collectionKey = contract.collectionKey;
-  const adapterResult = await adapterFactory.getProviderAdapter(provider!, project);
+  const adapterResult = await adapterFactory.getProviderAdapter(
+    provider!,
+    project,
+    undefined,
+    provider === envSpec.hosting.provider
+      ? { environment, hosting: envSpec.hosting }
+      : undefined
+  );
   if (!adapterResult.success || !adapterResult.adapter) {
     return { success: false, status: 'blocked', message: 'Retained provider adapter unavailable', error: adapterResult.error };
   }
