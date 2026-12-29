@@ -197,6 +197,11 @@ struct CurrentCoreStatusContractTests {
         let appStoreNeed = try #require(iosUpgradeNeeds.first { $0.provider == "appstoreconnect" })
         #expect(appStoreNeed.status == .pluginMissing)
         #expect(appStoreNeed.guidance?.contains("hypervibe plugin add @hypervibe/plugin-appstoreconnect") == true)
+
+        let cloudflareUpgradeNeeds = try HypervibeResponseMapper.decodeConnectionNeeds(refreshFixture("cloudflareUpgradeNeeds"))
+        let cloudflareNeed = try #require(cloudflareUpgradeNeeds.first { $0.provider == "cloudflare" })
+        #expect(cloudflareNeed.status == .verified)
+        #expect(cloudflareNeed.scope == "example.com")
     }
 
     @Test

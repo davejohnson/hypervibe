@@ -1829,6 +1829,39 @@
     },
     "hint": "Follow each returned connectionAction with hv_connections. For other missing connections use action=\"describe\" with the provider, project and scope."
   },
+  "cloudflareUpgradeNeeds": {
+    "ok": true,
+    "data": {
+      "project": {
+        "id": "00000000-0000-4000-8000-000000000004",
+        "name": "companion-cloudflare-upgrade"
+      },
+      "connections": [
+        {
+          "provider": "cloudflare",
+          "scope": "example.com",
+          "environments": [
+            "production"
+          ],
+          "reasons": [
+            "domain DNS"
+          ],
+          "status": "verified"
+        },
+        {
+          "provider": "cloudrun",
+          "environments": [
+            "production"
+          ],
+          "reasons": [
+            "hosting"
+          ],
+          "status": "missing"
+        }
+      ]
+    },
+    "hint": "Follow each returned connectionAction with hv_connections. For other missing connections use action=\"describe\" with the provider, project and scope."
+  },
   "cloudAccounts": {
     "ok": true,
     "data": {
