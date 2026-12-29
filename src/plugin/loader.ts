@@ -31,7 +31,7 @@ import { definePlugin, type HypervibePlugin, type HypervibePluginSdk } from './t
 
 const execFileAsync = promisify(execFile);
 
-const PLUGIN_SDK: HypervibePluginSdk = {
+export const PLUGIN_SDK: HypervibePluginSdk = {
   z,
   definePlugin,
   escapeHtml,
@@ -83,6 +83,20 @@ export function readPluginConfig(dataDir = getDataDir()): PluginConfigFile {
   if (!hardenPrivateFile(filePath)) return { schema: 1, plugins: [] };
   const raw = JSON.parse(readFileSync(filePath, 'utf8')) as unknown;
   return pluginConfigFileSchema.parse(raw);
+}
+
+/**
+ * Re-check plugins.json on disk to verify a configured plugin is still installed
+ * and enabled. Fails closed if the config was removed, corrupted, or no longer
+ * lists the plugin as enabled.
+ */
+export function isConfiguredPluginEnabled(name: string, dataDir = getDataDir()): boolean {
+  try {
+    const config = readPluginConfig(dataDir);
+    return config.plugins.some((entry) => entry.name === name && entry.enabled);
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -266,7 +280,7 @@ export async function loadConfiguredPlugins(options: { dataDir?: string } = {}):
     if (!entry.enabled || alreadyLoaded.has(entry.name)) continue;
     try {
       const plugin = await importPluginModule(entry.entry);
-      registerPlugin(plugin);
+      registerPlugin(plugin, { isEnabledOnDisk: () => isConfiguredPluginEnabled(plugin.name, dataDir) });
       loaded.push(plugin);
       alreadyLoaded.add(plugin.name);
     } catch (error) {
@@ -349,8 +363,9 @@ export async function installPlugin(
   const previousPlugin = getRegisteredPlugin(plugin.name);
 
   if (previousPlugin) unregisterPlugin(plugin.name);
+  const diskEnabledCheck = () => isConfiguredPluginEnabled(plugin.name, dataDir);
   try {
-    registerPlugin(plugin);
+    registerPlugin(plugin, { isEnabledOnDisk: diskEnabledCheck });
   } catch (error) {
     if (previousPlugin) {
       try { registerPlugin(previousPlugin); } catch { /* best-effort restore */ }

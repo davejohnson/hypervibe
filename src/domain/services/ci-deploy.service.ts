@@ -33,7 +33,6 @@ import {
   iosReleaseWorkflowPath,
   iosBuildCredentialsEnvironment,
 } from './ios-release-workflow.service.js';
-import './appstore-builtin-bridge.js';
 import { resolveAppStoreCiSecretsThroughRegistry } from '../registry/ios-integration.registry.js';
 import { proposeGitHubInfrastructureFiles } from './github-infrastructure.service.js';
 import { connectionSetupDetails, formatConnectionGuidance, savedGitHubKeyTooNarrowHint } from './connection-guidance.js';

@@ -108,6 +108,28 @@ it('captures the other answers the companion refresh decodes', async () => {
     // The dashboard lists what this project needs, not every credential saved on the Mac.
     ctx.repos.connections.create({ provider: 'sendgrid', scope: 'another-project', credentialsEncrypted: getSecretStore().encryptObject({ apiKey: 'synthetic-key' }) });
     captures.connectionNeeds = await commands.execute('hv_connections', { project: project.name, view: 'requirements' });
+    // Upgraded iOS project with a saved verified App Store Connect key but without the opt-in plugin installed.
+    const iosProject = ctx.repos.projects.create({ name: 'companion-ios-upgrade', defaultPlatform: 'cloudrun' });
+    new ProjectSpecRepository().insert(iosProject.id, 1, projectSpecSchema.parse({
+      version: 1,
+      project: iosProject.name,
+      environments: {
+        production: {
+          hosting: { provider: 'cloudrun' },
+          services: { web: {} },
+          ios: { bundleId: 'com.example.companion' },
+        },
+      },
+    }));
+    const appStoreConn = ctx.repos.connections.create({
+      provider: 'appstoreconnect',
+      scope: 'com.example.companion',
+      credentialsEncrypted: getSecretStore().encryptObject({ keyId: 'K1', issuerId: 'I1', privateKey: 'synthetic-p8' }),
+    });
+    ctx.repos.connections.updateStatus(appStoreConn.id, 'verified');
+    captures.iosPluginMissingNeeds = await commands.execute('hv_connections', { project: iosProject.name, view: 'requirements' });
+    ctx.repos.connections.delete(appStoreConn.id);
+    ctx.repos.projects.delete(iosProject.id);
     vi.spyOn(cloudLogin, 'readLocalCloudAccounts').mockResolvedValue({
       aws: { status: 'signed_in', user: 'pat (session for Deploy)', accountId: '123456789012' },
       azure: { status: 'not_signed_in' }, gcp: { status: 'unknown' },

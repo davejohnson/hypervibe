@@ -26,8 +26,6 @@ import '../adapters/dns-observation/registration.js';
 import '../adapters/providers/sendgrid/sendgrid.adapter.js';
 import '../adapters/providers/github/github.adapter.js';
 import '../adapters/providers/database/database.adapter.js';
-import '../adapters/providers/appstoreconnect/appstoreconnect.adapter.js';
-import '../domain/services/appstore-builtin-bridge.js';
 
 // Code hosts and CI executors are registered separately from infrastructure.
 import './devops-providers.js';

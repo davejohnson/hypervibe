@@ -47,7 +47,8 @@ import { diffEnvironment } from '../domain/plan/diff.engine.js';
 import { requiresActionConfirmation, type PlanAction } from '../domain/plan/plan.types.js';
 /** Nothing was applied and the saved plan can no longer be used: planning again is read-only and gets its own review. */
 const FRESH_PLAN = continueWith({ command: 'hv_plan', doing: 'making a fresh plan because the saved one can no longer be applied' });
-import { planIosThroughRegistry } from '../domain/registry/ios-integration.registry.js';
+import { hasActiveIosIntegration, planIosThroughRegistry } from '../domain/registry/ios-integration.registry.js';
+import { missingAppStorePluginMessage } from '../domain/plan/ios-action.contract.js';
 import { planCache } from '../domain/services/cache-plan.service.js';
 import { planDatabaseResilience } from '../domain/services/database-resilience-plan.service.js';
 import { planQueues } from '../domain/services/queue-plan.service.js';
@@ -1917,20 +1918,37 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
           blocked.push(stripeBlock);
         }
       }
+      const iosPluginMissing = Boolean(envSpec.ios && !hasActiveIosIntegration());
+      const iosUnobserved = Boolean(
+        envSpec.ios
+        && (iosPluginMissing || ios.actions.length === 0 || ios.actions.some((action) => !action.verified))
+      );
       const iosGroupActions = ios.actions.filter((action) => action.id.startsWith('ios:group:'));
       const iosStatus = envSpec.ios
-        ? {
-          bundleId: envSpec.ios.bundleId,
-          bundleIdRegistered: ios.actions.some((action) => action.id.startsWith('ios:bundle-id:') && action.type === 'noop'),
-          capabilitiesMissing: (ios.actions.find((action) => action.id.startsWith('ios:capabilities:'))?.metadata?.missingCapabilities as string[] | undefined) ?? [],
-          appRecord: ios.actions.some((action) => action.id.startsWith('ios:app:'))
-            ? (ios.actions.find((action) => action.id.startsWith('ios:app:'))!.type === 'noop' ? 'found' : 'missing')
-            : 'unknown',
-          groups: {
-            inSync: iosGroupActions.filter((action) => action.type === 'noop').map((action) => action.resource.name),
-            pending: iosGroupActions.filter((action) => action.type !== 'noop').map((action) => action.resource.name),
-          },
-        }
+        ? iosUnobserved
+          ? {
+            bundleId: envSpec.ios.bundleId,
+            observed: false,
+            status: iosPluginMissing ? 'plugin_missing' : 'unknown',
+            bundleIdRegistered: 'unknown',
+            capabilitiesMissing: 'unknown',
+            appRecord: 'unknown',
+            groups: { inSync: [], pending: [] },
+            ...(iosPluginMissing ? { message: missingAppStorePluginMessage() } : {}),
+          }
+          : {
+            bundleId: envSpec.ios.bundleId,
+            observed: true,
+            bundleIdRegistered: ios.actions.some((action) => action.id.startsWith('ios:bundle-id:') && action.type === 'noop'),
+            capabilitiesMissing: (ios.actions.find((action) => action.id.startsWith('ios:capabilities:'))?.metadata?.missingCapabilities as string[] | undefined) ?? [],
+            appRecord: ios.actions.some((action) => action.id.startsWith('ios:app:'))
+              ? (ios.actions.find((action) => action.id.startsWith('ios:app:'))!.type === 'noop' ? 'found' : 'missing')
+              : 'unknown',
+            groups: {
+              inSync: iosGroupActions.filter((action) => action.type === 'noop').map((action) => action.resource.name),
+              pending: iosGroupActions.filter((action) => action.type !== 'noop').map((action) => action.resource.name),
+            },
+          }
         : undefined;
       const nativeSourceReady = Boolean(
         deployStrategy === 'branch'
@@ -1977,7 +1995,7 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
               }),
             }
             : {}),
-          inSync: !observationIncomplete && !databaseRuntimeUnknown && !hasConfigurationDrift && !restartRequired,
+          inSync: !observationIncomplete && !databaseRuntimeUnknown && !iosUnobserved && !hasConfigurationDrift && !restartRequired,
           ...(databaseConsumers.length ? { databaseConsumers } : {}),
           ...((envSpec.api || environment?.platformBindings.apiPolicy !== undefined) ? {
             apiReleasePolicy: {

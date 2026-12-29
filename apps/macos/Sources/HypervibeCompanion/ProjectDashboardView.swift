@@ -584,13 +584,17 @@ struct ProjectDashboardView: View {
         } content: {
             VStack(alignment: .leading, spacing: 8) {
                 ForEach(needs) { need in
-                    Button {
-                        showConnections(provider: need.provider)
-                    } label: {
+                    if need.status == .pluginMissing {
                         connectionRow(need)
+                    } else {
+                        Button {
+                            showConnections(provider: need.provider)
+                        } label: {
+                            connectionRow(need)
+                        }
+                        .buttonStyle(.plain)
+                        .clickTargetCursor()
                     }
-                    .buttonStyle(.plain)
-                    .clickTargetCursor()
                 }
                 if needs.isEmpty {
                     Text(answered == nil
@@ -615,14 +619,17 @@ struct ProjectDashboardView: View {
                 Text(ProviderLogo.displayName(for: need.provider))
                     .font(.callout)
                     .lineLimit(1)
-                // What it is for; the exact account or repository is in the tooltip.
-                let detail = need.purposes.isEmpty ? (need.scope ?? "") : need.purposes.joined(separator: " · ")
+                // What it is for; plugin-missing rows display installation guidance directly.
+                let detail = need.status == .pluginMissing
+                    ? (need.guidance ?? (need.purposes.isEmpty ? (need.scope ?? "") : need.purposes.joined(separator: " · ")))
+                    : (need.purposes.isEmpty ? (need.scope ?? "") : need.purposes.joined(separator: " · "))
                 if !detail.isEmpty {
                     Text(detail)
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                        .lineLimit(1)
+                        .lineLimit(need.status == .pluginMissing ? 3 : 1)
                         .truncationMode(.middle)
+                        .textSelection(.enabled)
                 }
             }
             Spacer(minLength: 6)
@@ -631,7 +638,7 @@ struct ProjectDashboardView: View {
                 .foregroundStyle(need.status.color)
         }
         .contentShape(Rectangle())
-        .help(need.scope.map { "For \($0)" } ?? "Manage this connection")
+        .help(need.guidance ?? need.scope.map { "For \($0)" } ?? "Manage this connection")
     }
 
     private func connectionPrompt(_ message: String, provider: String) -> some View {
@@ -902,6 +909,7 @@ private extension ConnectionNeed.Status {
         case .verified: "Connected"
         case .unverified: "Needs checking"
         case .missing: "Not connected"
+        case .pluginMissing: "Plugin required"
         }
     }
 
@@ -910,13 +918,14 @@ private extension ConnectionNeed.Status {
         case .verified: "checkmark.circle.fill"
         case .unverified: "questionmark.circle"
         case .missing: "exclamationmark.triangle.fill"
+        case .pluginMissing: "puzzlepiece.extension"
         }
     }
 
     var color: Color {
         switch self {
         case .verified: CompanionColor.success
-        case .unverified, .missing: CompanionColor.warning
+        case .unverified, .missing, .pluginMissing: CompanionColor.warning
         }
     }
 }

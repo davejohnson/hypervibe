@@ -25,7 +25,13 @@ import { getSecretStore } from '../../adapters/secrets/secret-store.js';
 import { CloudflareAdapter } from '../../adapters/providers/cloudflare/cloudflare.adapter.js';
 import { PublicDnsClient } from '../../adapters/dns/public-dns.client.js';
 import { GitHubAdapter } from '../../adapters/providers/github/github.adapter.js';
-import { AppStoreConnectAdapter } from '../../adapters/providers/appstoreconnect/appstoreconnect.adapter.js';
+import {
+  loadAppStorePluginModule,
+  registerAppStorePluginForTest,
+  unregisterAppStorePluginForTest,
+} from '../../test/appstore-plugin-fixture.js';
+
+const { AppStoreConnectAdapter } = await loadAppStorePluginModule();
 import { adapterFactory } from '../../domain/services/adapter.factory.js';
 import { hashEnvValue, type ObservedState } from '../../domain/ports/observe.port.js';
 import { buildBranchDeployWorkflow, resolveBranchDeployTargets } from '../../domain/services/github-ops.service.js';
@@ -104,6 +110,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  unregisterAppStorePluginForTest();
   vi.restoreAllMocks();
   SqliteAdapter.resetInstance();
   rmSync(tempDir, { recursive: true, force: true });
@@ -3310,6 +3317,7 @@ describe('hv_plan / hv_status / hv_apply', () => {
         },
       },
     });
+    await registerAppStorePluginForTest();
     verifyRailwayConnection();
     verifyConnection('appstoreconnect', { keyId: 'K1', issuerId: 'I1', privateKey: 'pk' });
     const project = new ProjectRepository().findByName('ios-e2e-app')!;

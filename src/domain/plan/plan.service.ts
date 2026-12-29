@@ -87,7 +87,6 @@ import {
 } from '../services/managed-ci.service.js';
 import { environmentUsesManagedCi, resolveDevOpsSelection } from '../spec/devops-selection.js';
 import { devOpsProviderRegistry } from '../registry/devops.registry.js';
-import '../services/appstore-builtin-bridge.js';
 import { hasActiveIosIntegration, planIosThroughRegistry } from '../registry/ios-integration.registry.js';
 import { missingAppStorePluginMessage } from './ios-action.contract.js';
 import { planQueues } from '../services/queue-plan.service.js';

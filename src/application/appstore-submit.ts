@@ -6,7 +6,6 @@ import { commandError, commandSuccess, HvError, type CommandEnvelope } from './r
 import { SpecStore } from '../domain/spec/spec.store.js';
 import { projectSpecSchema, type ProjectSpec } from '../domain/spec/spec.schema.js';
 import { stripRetiredSpecFields } from '../domain/spec/retired-spec-fields.js';
-import '../domain/services/appstore-builtin-bridge.js';
 import { resolveAppStoreSubmissionClientThroughRegistry } from '../domain/registry/ios-integration.registry.js';
 import { getGitHubAdapter } from '../domain/services/github-ops.service.js';
 import { connectionFailureOptions } from '../domain/services/connection-guidance.js';

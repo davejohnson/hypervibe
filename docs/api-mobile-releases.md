@@ -294,7 +294,7 @@ built in the source environment. Matching secret names do not prove matching
 values or endpoints. Avoid Apple's **TestFlight Internal Only** export option
 when the build will later be submitted to the App Store.
 
-Use `hv_ci_status` to inspect releases, then `hv_appstore_submit` to preview the
+Install the opt-in App Store Connect plugin once (`hypervibe plugin add @hypervibe/plugin-appstoreconnect`) to enable `ios` convergence, `hv_appstore_status`, and `hv_appstore_submit`. Use `hv_ci_status` to inspect releases, then `hv_appstore_submit` to preview the
 exact app version, Apple build, beta run and target server release. The preview
 returns confirmation inputs containing the selected run IDs and a fingerprint.
 Confirmation revalidates those exact identities. CLI and MCP share this flow.

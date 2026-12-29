@@ -26,6 +26,8 @@ export interface AppStoreSubmissionClient {
 export interface IosIntegrationHandler {
   /** Plugin or built-in source name for diagnostics/ownership. */
   owner: string;
+  /** Optional liveness check so cross-process removal revokes execution immediately. */
+  isActive?: () => boolean;
   plan(params: {
     project: Project;
     environmentSpec: EnvironmentSpec;
@@ -46,7 +48,6 @@ export interface IosIntegrationHandler {
 }
 
 let pluginIosIntegration: IosIntegrationHandler | undefined;
-let builtinIosIntegration: IosIntegrationHandler | undefined;
 
 export function registerPluginIosIntegration(handler: IosIntegrationHandler): void {
   if (pluginIosIntegration) {
@@ -61,17 +62,17 @@ export function unregisterPluginIosIntegration(owner: string): void {
   }
 }
 
-/** Built-in fallback bridge used while App Store Connect is transitioning to an opt-in plugin. */
-export function registerBuiltinIosIntegration(handler: IosIntegrationHandler | undefined): void {
-  builtinIosIntegration = handler;
-}
-
 export function getActiveIosIntegration(): IosIntegrationHandler | undefined {
-  return pluginIosIntegration ?? builtinIosIntegration;
+  if (!pluginIosIntegration) return undefined;
+  if (pluginIosIntegration.isActive && !pluginIosIntegration.isActive()) {
+    pluginIosIntegration = undefined;
+    return undefined;
+  }
+  return pluginIosIntegration;
 }
 
 export function hasActiveIosIntegration(): boolean {
-  return Boolean(pluginIosIntegration ?? builtinIosIntegration);
+  return Boolean(getActiveIosIntegration());
 }
 
 export async function planIosThroughRegistry(params: {

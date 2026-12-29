@@ -64,7 +64,7 @@ export function validateIosActionForSpec(
   if (!plannedBundleId || plannedBundleId !== expectedBundleId) {
     return {
       ok: false,
-      message: `iOS action "${action.id}" has stale or mismatched bundle identity`,
+      message: `iOS action "${action.id}" has stale mutation authority`,
       error: `The iOS action "${action.id}" targets bundle ID "${plannedBundleId || '(missing)'}", which does not match the current environment spec bundle ID "${expectedBundleId}". Re-run hv_plan.`,
     };
   }

@@ -13,15 +13,20 @@ import '../../../adapters/providers/railway/railway.adapter.js';
 import { SpecStore } from '../../spec/spec.store.js';
 import { applyGitHubActionsDeploy, planGitHubActionsDeploy, resolveManagedWorkflowContract, workflowFiles } from '../ci-deploy.service.js';
 import { MATCH_SIGNING_REQUIRED_SECRETS, IOS_RELEASE_REQUIRED_SECRETS } from '../ios-release-workflow.service.js';
+import { resetPlugins } from '../../../plugin/index.js';
+import { registerAppStorePluginForTest } from '../../../test/appstore-plugin-fixture.js';
 import * as infrastructure from '../github-infrastructure.service.js';
 
 let directory: string;
-beforeEach(() => {
+beforeEach(async () => {
+  resetPlugins();
+  await registerAppStorePluginForTest();
   SqliteAdapter.resetInstance();
   directory = mkdtempSync(path.join(tmpdir(), 'hypervibe-ios-credentials-'));
   initializeDatabase(path.join(directory, 'test.db'));
 });
 afterEach(() => {
+  resetPlugins();
   vi.restoreAllMocks();
   SqliteAdapter.resetInstance();
   rmSync(directory, { recursive: true, force: true });

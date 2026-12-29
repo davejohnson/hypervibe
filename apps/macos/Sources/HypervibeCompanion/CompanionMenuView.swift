@@ -507,6 +507,7 @@ struct CompanionMenuView: View {
         switch ConnectionNeed.combinedStatus(needs) {
         case .verified: ("Connected", CompanionColor.success)
         case .missing: ("Needs access", CompanionColor.warning)
+        case .pluginMissing: ("Plugin required", CompanionColor.warning)
         case .unverified: ("Unverified", CompanionColor.warning)
         case nil: (isRefreshing ? "Checking…" : "Not checked", CompanionColor.idle)
         }

@@ -1659,48 +1659,6 @@
             ]
           }
         ],
-        "appstore": [
-          {
-            "name": "appstoreconnect",
-            "displayName": "App Store Connect",
-            "credentialFields": [
-              {
-                "name": "keyId",
-                "label": "Key ID",
-                "required": true,
-                "sensitive": true,
-                "inputKind": "secret"
-              },
-              {
-                "name": "issuerId",
-                "label": "Issuer ID",
-                "required": true,
-                "sensitive": false,
-                "inputKind": "text"
-              },
-              {
-                "name": "privateKey",
-                "label": "Private Key",
-                "required": true,
-                "sensitive": true,
-                "inputKind": "multilineSecret"
-              }
-            ],
-            "setupHelpUrl": "https://appstoreconnect.apple.com/access/integrations/api",
-            "setupMethod": "manual",
-            "tokenType": "App Store Connect team API key (keyId + issuerId + .p8 private key)",
-            "requiredPermissions": [
-              "Create a Team Key under Users and Access -> Integrations (only Account Holder or Admin can generate one).",
-              "App Manager role covers TestFlight groups/testers, builds, metadata, and App Store submissions.",
-              "Use Admin role if Hypervibe should register bundle IDs and enable capabilities declared in the ios spec — Certificates, Identifiers & Profiles access requires it."
-            ],
-            "credentialExample": "hv_connections provider=\"appstoreconnect\" credentialsRef=\"file:/absolute/path/appstoreconnect.json\"",
-            "notes": [
-              "The JSON must include keyId, issuerId, and privateKey. The .p8 private key can only be downloaded once.",
-              "Individual (per-user) keys do not work for provisioning operations; use a Team Key."
-            ]
-          }
-        ],
         "secrets": [
           {
             "name": "aws-secrets",
@@ -1830,6 +1788,40 @@
           ],
           "reasons": [
             "database"
+          ],
+          "status": "missing"
+        }
+      ]
+    },
+    "hint": "Follow each returned connectionAction with hv_connections. For other missing connections use action=\"describe\" with the provider, project and scope."
+  },
+  "iosPluginMissingNeeds": {
+    "ok": true,
+    "data": {
+      "project": {
+        "id": "00000000-0000-4000-8000-000000000003",
+        "name": "companion-ios-upgrade"
+      },
+      "connections": [
+        {
+          "provider": "appstoreconnect",
+          "status": "plugin_missing",
+          "scope": "com.example.companion",
+          "environments": [
+            "production"
+          ],
+          "reasons": [
+            "iOS bundle ID / TestFlight"
+          ],
+          "guidance": "iOS App Store Connect management requires @hypervibe/plugin-appstoreconnect. Install it with: hypervibe plugin add @hypervibe/plugin-appstoreconnect"
+        },
+        {
+          "provider": "cloudrun",
+          "environments": [
+            "production"
+          ],
+          "reasons": [
+            "hosting"
           ],
           "status": "missing"
         }
@@ -3400,48 +3392,6 @@
               "action=\"connect\" opens a local page that takes the management key and stores it encrypted; it is never pasted in chat or kept in the app's .env. A key already kept in a private file still works: credentialsRef=\"dotenv:/absolute/path/.env#HYPERVIBE_SENDGRID_API_KEY\". Setup needs either domain authentication or sender verification; it does not need Mail Send.",
               "Save a separate application key as SENDGRID_API_KEY and declare it as a delegated runtime secret. Use Restricted/Custom Access, Mail Send > Mail Send > Full Access (mail.send), and every other permission No Access. Use separate keys per project/environment.",
               "Never install the management credential into application runtime or widen the sending key for setup or readiness checks. Note some restricted keys cannot call GET /v3/scopes, which fails connection verification even for usable keys."
-            ]
-          }
-        ],
-        "appstore": [
-          {
-            "name": "appstoreconnect",
-            "displayName": "App Store Connect",
-            "credentialFields": [
-              {
-                "name": "keyId",
-                "label": "Key ID",
-                "required": true,
-                "sensitive": true,
-                "inputKind": "secret"
-              },
-              {
-                "name": "issuerId",
-                "label": "Issuer ID",
-                "required": true,
-                "sensitive": false,
-                "inputKind": "text"
-              },
-              {
-                "name": "privateKey",
-                "label": "Private Key",
-                "required": true,
-                "sensitive": true,
-                "inputKind": "multilineSecret"
-              }
-            ],
-            "setupHelpUrl": "https://appstoreconnect.apple.com/access/integrations/api",
-            "setupMethod": "manual",
-            "tokenType": "App Store Connect team API key (keyId + issuerId + .p8 private key)",
-            "requiredPermissions": [
-              "Create a Team Key under Users and Access -> Integrations (only Account Holder or Admin can generate one).",
-              "App Manager role covers TestFlight groups/testers, builds, metadata, and App Store submissions.",
-              "Use Admin role if Hypervibe should register bundle IDs and enable capabilities declared in the ios spec — Certificates, Identifiers & Profiles access requires it."
-            ],
-            "credentialExample": "hv_connections provider=\"appstoreconnect\" credentialsRef=\"file:/absolute/path/appstoreconnect.json\"",
-            "notes": [
-              "The JSON must include keyId, issuerId, and privateKey. The .p8 private key can only be downloaded once.",
-              "Individual (per-user) keys do not work for provisioning operations; use a Team Key."
             ]
           }
         ],

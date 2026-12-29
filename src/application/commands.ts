@@ -26,14 +26,13 @@ import { registerHvObservabilityTools } from '../tools/hv-observability.tools.js
 import { registerHvDbTools } from '../tools/hv-db.tools.js';
 import { registerHvSecretsTools } from '../tools/hv-secrets.tools.js';
 import { registerHvCiTools } from '../tools/hv-ci.tools.js';
-import { registerHvAppstoreTools } from '../tools/hv-appstore.tools.js';
 import { registerHvDevxTools } from '../tools/hv-devx.tools.js';
 import { registerHvCloudTools } from '../tools/hv-cloud.tools.js';
 import { registerHvCloudConnectionsTools } from '../tools/hv-cloud-connections.tools.js';
 import { registerHvCloudSecretsTools } from '../tools/hv-cloud-secrets.tools.js';
 import { registerBackupFile } from './backup-file.js';
 import { registerCloudRequestCommands } from './cloud-requests.js';
-import { getPluginCommand, getPluginCommands } from '../plugin/registry.js';
+import { ensurePluginActive, getPluginCommand, getPluginCommands } from '../plugin/registry.js';
 import { createPluginCommandContext } from '../plugin/runtime-context.js';
 
 /** Commands use the classic public schema API for CLI parsing and guidance. */
@@ -112,7 +111,6 @@ const READ_ONLY_COMMANDS = new Set([
   'hv_logs',
   'hv_health',
   'hv_ci_status',
-  'hv_appstore_status',
 ]);
 
 const ROOT_COMMANDS = new Set([
@@ -246,7 +244,6 @@ export function createCommandRegistry(ctx: CommandContext, readCloudLogin?: Clou
   registerBackupFile(registry, ctx);
   registerHvSecretsTools(registry, ctx);
   registerHvCiTools(registry, ctx);
-  registerHvAppstoreTools(registry, ctx);
   registerHvDevxTools(registry, ctx);
   registerHvCloudTools(registry, ctx);
   registerHvCloudSecretsTools(registry, ctx);
@@ -260,6 +257,12 @@ export function createCommandRegistry(ctx: CommandContext, readCloudLogin?: Clou
       entry.command.description,
       entry.command.inputShape,
       (args) => {
+        if (!ensurePluginActive(entry.pluginName)) {
+          return commandError(
+            'UNSUPPORTED',
+            `Command "${entry.command.name}" is unavailable because plugin "${entry.pluginName}" is no longer loaded.`
+          );
+        }
         const current = getPluginCommand(entry.command.name);
         if (!current || current.pluginName !== entry.pluginName || current.command !== entry.command) {
           return commandError(

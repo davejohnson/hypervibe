@@ -12,10 +12,12 @@ struct CurrentCoreProjectStatusTests {
         let shared = ConnectionNeed(provider: "github", status: .verified)
         let dev = ConnectionNeed(provider: "github", status: .missing, environments: ["dev"])
         let saved = ConnectionNeed(provider: "github", status: .unverified, environments: ["blue"])
+        let plugin = ConnectionNeed(provider: "appstoreconnect", status: .pluginMissing, environments: ["blue"], guidance: "Install @hypervibe/plugin-appstoreconnect")
         #expect(ConnectionNeed.combinedStatus([]) == nil)
         #expect(ConnectionNeed.combinedStatus([shared, dev].filter { $0.applies(to: live) }) == .verified)
         #expect(ConnectionNeed.combinedStatus([shared, saved].filter { $0.applies(to: live) }) == .unverified)
-        #expect(ConnectionNeed.combinedStatus([shared, saved, dev]) == .missing)
+        #expect(ConnectionNeed.combinedStatus([shared, saved, plugin].filter { $0.applies(to: live) }) == .pluginMissing)
+        #expect(ConnectionNeed.combinedStatus([shared, saved, plugin, dev]) == .missing)
     }
 
     @Test

@@ -55,6 +55,7 @@ export async function runPluginCli(
           ...(plugin.providers?.length ? [`providers: ${plugin.providers.join(', ')}`] : []),
           ...(plugin.logSources?.length ? [`logs: ${plugin.logSources.join(', ')}`] : []),
           ...(plugin.serviceExtensions?.length ? [`extensions: ${plugin.serviceExtensions.join(', ')}`] : []),
+          ...(plugin.commands?.length ? [`commands: ${plugin.commands.join(', ')}`] : []),
         ].join('; ');
         const state = plugin.error ? `ERROR (${plugin.error})` : plugin.loaded ? `v${plugin.version}` : 'disabled';
         io.writeOut(`${plugin.name} (${state})${capabilities ? ` — ${capabilities}` : ''}\n`);
@@ -77,14 +78,17 @@ export async function runPluginCli(
         providers: (installed.plugin.providers ?? []).map((p) => p.name),
         logSources: (installed.plugin.logSources ?? []).map((s) => s.name),
         serviceExtensions: (installed.plugin.serviceExtensions ?? []).map((e) => e.name),
+        commands: (installed.plugin.commands ?? []).map((c) => c.name),
       };
       if (json) {
-        io.writeOut(`${JSON.stringify({ ok: true, plugin: summary }, null, 2)}\n`);
+        io.writeOut(`${JSON.stringify({ ok: true, plugin: summary, mcpRestartRequired: true }, null, 2)}\n`);
       } else {
         io.writeOut(`Installed plugin ${summary.name} v${summary.version}.\n`);
         if (summary.providers.length) io.writeOut(`  Providers: ${summary.providers.join(', ')}\n`);
         if (summary.logSources.length) io.writeOut(`  hv_logs sources: ${summary.logSources.join(', ')}\n`);
         if (summary.serviceExtensions.length) io.writeOut(`  Service extensions: ${summary.serviceExtensions.join(', ')}\n`);
+        if (summary.commands.length) io.writeOut(`  Commands: ${summary.commands.join(', ')}\n`);
+        io.writeOut('Restart any running MCP server or client session so it loads the new plugin tools.\n');
       }
       return 0;
     }
@@ -102,8 +106,8 @@ export async function runPluginCli(
         else io.writeErr(`${message}\n`);
         return 1;
       }
-      if (json) io.writeOut(`${JSON.stringify({ ok: true, removed: name }, null, 2)}\n`);
-      else io.writeOut(`Removed plugin ${name}.\n`);
+      if (json) io.writeOut(`${JSON.stringify({ ok: true, removed: name, mcpRestartRecommended: true }, null, 2)}\n`);
+      else io.writeOut(`Removed plugin ${name}. Running MCP servers revoke its commands immediately; restart your MCP client to refresh its tool list.\n`);
       return 0;
     }
 

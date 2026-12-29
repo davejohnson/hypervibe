@@ -27,6 +27,9 @@ export async function runCli(
 ): Promise<number> {
   const io = options.io ?? createProcessCliIo();
   if (argv[0] === 'diagram') {
+    if (!options.registry) {
+      await loadConfiguredPlugins();
+    }
     const { runDiagram } = await import('./diagram.js');
     return runDiagram(argv.slice(1), io, { registry: options.registry, initialize: options.initialize });
   }

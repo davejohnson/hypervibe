@@ -231,23 +231,6 @@ const GUIDANCE: Record<string, ConnectionGuidance> = {
     notes: ['Azure DNS currently requires a service principal that works with both observation and the engine. Generic default-chain authentication is unavailable.',
       'Select the full zone ARM ID, subscription and resource group in environment.dns. Hypervibe does not automatically register resource providers or create zones.'],
   },
-  appstoreconnect: {
-    setupMethod: 'manual',
-    provider: 'appstoreconnect',
-    displayName: 'App Store Connect',
-    tokenType: 'App Store Connect team API key (keyId + issuerId + .p8 private key)',
-    ...CREDENTIAL_PAGES.appstoreconnect,
-    permissions: [
-      'Create a Team Key under Users and Access -> Integrations (only Account Holder or Admin can generate one).',
-      'App Manager role covers TestFlight groups/testers, builds, metadata, and App Store submissions.',
-      'Use Admin role if Hypervibe should register bundle IDs and enable capabilities declared in the ios spec — Certificates, Identifiers & Profiles access requires it.',
-    ],
-    credentialExample: 'hv_connections provider="appstoreconnect" credentialsRef="file:/absolute/path/appstoreconnect.json"',
-    notes: [
-      'The JSON must include keyId, issuerId, and privateKey. The .p8 private key can only be downloaded once.',
-      'Individual (per-user) keys do not work for provisioning operations; use a Team Key.',
-    ],
-  },
   'aws-secrets': {
     setupMethod: 'native',
     provider: 'aws-secrets',
@@ -799,9 +782,6 @@ function credentialExample(
       break;
     case 'database':
       if (options.scope) example = example.replace('provider="database"', `provider="database" scope="${options.scope}"`);
-      break;
-    case 'appstoreconnect':
-      if (options.scope) example = example.replace('provider="appstoreconnect"', `provider="appstoreconnect" scope="${options.scope}"`);
       break;
     case 'stripe':
       if (options.scope) example = example.replace('scope="development"', `scope="${options.scope}"`);

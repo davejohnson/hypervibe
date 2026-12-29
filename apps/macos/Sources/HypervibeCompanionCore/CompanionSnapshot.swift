@@ -454,6 +454,8 @@ public struct ConnectionNeed: Equatable, Identifiable, Sendable {
         /// A credential is saved but has not been confirmed to work.
         case unverified
         case missing
+        /// The integration was moved to an opt-in plugin that is not installed yet.
+        case pluginMissing = "plugin_missing"
     }
 
     public var id: String { "\(provider)|\(scope ?? "")|\(purposes.joined(separator: ","))" }
@@ -464,19 +466,23 @@ public struct ConnectionNeed: Equatable, Identifiable, Sendable {
     /// What the project uses it for, such as "hosting" or "domain DNS".
     public let purposes: [String]
     public let environments: [String]
+    /// Actionable install or setup instruction supplied by Hypervibe core (for example plugin install command).
+    public let guidance: String?
 
     public init(
         provider: String,
         scope: String? = nil,
         status: Status,
         purposes: [String] = [],
-        environments: [String] = []
+        environments: [String] = [],
+        guidance: String? = nil
     ) {
         self.provider = provider
         self.scope = scope
         self.status = status
         self.purposes = purposes
         self.environments = environments
+        self.guidance = guidance
     }
 
     public func applies(to environment: EnvironmentSnapshot) -> Bool {
@@ -485,6 +491,7 @@ public struct ConnectionNeed: Equatable, Identifiable, Sendable {
 
     public static func combinedStatus(_ needs: [ConnectionNeed]) -> Status? {
         if needs.contains(where: { $0.status == .missing }) { return .missing }
+        if needs.contains(where: { $0.status == .pluginMissing }) { return .pluginMissing }
         if needs.contains(where: { $0.status == .unverified }) { return .unverified }
         return needs.first?.status
     }
