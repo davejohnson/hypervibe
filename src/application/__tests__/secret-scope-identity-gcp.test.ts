@@ -873,7 +873,7 @@ describe('setting up service identities', () => {
 
     await prepare(limited(), false);
     expect(await prepare(limited(), true)).toMatchObject({ success: true, message: expect.stringMatching(/NOT YET ENFORCED: staging: SOURCE_KEY.*Do not store a new value yet/) });
-    expect(await gate(limited())).toMatchObject({ identities: { catchup }, warnings: [expect.stringContaining('NOT YET ENFORCED')] });
+    expect(await gate(limited())).toMatchObject({ identities: { catchup }, unlocked: ['SOURCE_KEY'], warnings: [expect.stringContaining('NOT YET ENFORCED')] });
   });
 
   it('narrows the shared identity\'s grant in a second reviewed step, as a replacement of that grant only', async () => {
