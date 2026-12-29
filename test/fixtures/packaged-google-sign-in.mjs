@@ -10,6 +10,10 @@ import { GoogleAuth } from 'google-auth-library';
 const [clientId, clientSecret] = process.argv.slice(2);
 delete process.env.HYPERVIBE_GOOGLE_OAUTH_CLIENT_ID;
 delete process.env.HYPERVIBE_GOOGLE_OAUTH_CLIENT_SECRET;
+// This fixture simulates a desktop terminal even when an agent runs the suite.
+for (const key of Object.keys(process.env)) {
+  if (key.startsWith('CODEX_') && key !== 'CODEX_HOME') delete process.env[key];
+}
 for (const key of ['HYPERVIBE_NO_BROWSER', 'SSH_CONNECTION', 'SSH_CLIENT', 'SSH_TTY', 'ANTIGRAVITY_AGENT', 'CLAUDECODE', 'CLAUDE_CODE_ENTRYPOINT', 'OPENCODE', 'OPENCODE_SESSION']) {
   delete process.env[key];
 }
