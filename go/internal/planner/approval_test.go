@@ -2,6 +2,7 @@ package planner_test
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"slices"
 	"testing"
@@ -13,6 +14,7 @@ func scope() planner.ReviewScope {
 	return planner.ReviewScope{
 		PlanID: "review-1", ProjectID: "local-project", EnvironmentID: "local-staging",
 		AccountID: "account-1", SpecRevision: 3, StateRevision: "snapshot-1",
+		SavedPlanHash: sha256.Sum256([]byte("synthetic saved plan")),
 	}
 }
 
@@ -143,6 +145,22 @@ func TestApprovalPreservesSharedPrerequisiteIdentity(t *testing.T) {
 	requireRejection(t, result, err)
 }
 
+func TestReservationRequiresTheOriginalSavedPlan(t *testing.T) {
+	plan, _ := attachmentPlan().run(t)
+	saved := review(t, plan, scope())
+	current := scope()
+	current.SavedPlanHash = sha256.Sum256([]byte("edited plan with identical display"))
+	rejected, err := plan.CheckApproval(t.Context(), current, approved(saved, attach))
+	requireRejection(t, rejected, err)
+	if _, ok := rejected.ReservationScope(); ok {
+		t.Fatal("rejected approval could reserve a run")
+	}
+	current.SavedPlanHash = [sha256.Size]byte{}
+	if _, err := plan.Review(current); err == nil {
+		t.Fatal("missing saved plan accepted")
+	}
+}
+
 func TestApprovalIgnoresEditsToDisplayCopies(t *testing.T) {
 	original, _ := attachmentPlan().run(t)
 	saved := review(t, original, scope())
@@ -238,7 +256,7 @@ func TestApprovalFailsClosed(t *testing.T) {
 	single.Read = present("disk")
 	noop := single.run(t)
 	result, err = noop.CheckApproval(t.Context(), scope(), unavailable)
-	if err != nil || len(review(t, noop, scope()).Confirmations()) != 0 || len(result.Changes()) != 0 {
+	if _, ok := result.ReservationScope(); ok || err != nil || len(review(t, noop, scope()).Confirmations()) != 0 || len(result.Changes()) != 0 {
 		t.Fatal("no-op plan requested approval or returned changes")
 	}
 }

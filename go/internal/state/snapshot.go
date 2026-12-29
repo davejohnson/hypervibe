@@ -1,5 +1,5 @@
-// Package state reads local connection metadata and repository files without
-// mutating either source. SQLite can update WAL sidecars even in mode=ro.
+// Package state keeps read-only inspection separate from apply reservations.
+// SQLite can update WAL sidecars even in mode=ro.
 package state
 
 import (
