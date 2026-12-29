@@ -114,6 +114,10 @@ workload identity **across separate projects or clients** to save a few dollars.
 `placement: "app"` shares one server across environments of the *same* app with
 separate databases and credentials; separate apps and clients stay isolated.
 
+When the same app deliberately uses one outside account in two Google Cloud
+environments, offer an owner-reviewed copy of that declared key into an empty
+destination. The two versions rotate independently.
+
 ## 4. Present the proposal in plain language
 
 On Google Cloud, AWS or Azure with a public root domain managed through

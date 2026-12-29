@@ -172,7 +172,11 @@ redeploying). Ask the user only at its stop points:
   switching.
 - **Secrets:** Let Hypervibe generate secrets it owns. Use `hv_secrets action="collect"`
   for external keys and `hv_secrets action="reveal"` (GCP) to let the user copy
-  a Hypervibe-generated value privately. For masked hosting reads, pass `env`
+  a Hypervibe-generated value privately. To reuse one delegated key in an
+  empty Google environment of the same app, offer `hv_secrets action="copy"`
+  with project, fromEnv, env and key. Only the owner may use the private
+  approval page. Plan the destination again after approval.
+  For masked hosting reads, pass `env`
   explicitly. Name the service and environment in your reply. Use the worker's
   logical service name for a Cloud Run worker pool. Settings confirm wiring
   only. A successful token exchange needs separate evidence.
