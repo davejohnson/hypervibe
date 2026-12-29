@@ -130,6 +130,32 @@ it('captures the other answers the companion refresh decodes', async () => {
     captures.iosPluginMissingNeeds = await commands.execute('hv_connections', { project: iosProject.name, view: 'requirements' });
     ctx.repos.connections.delete(appStoreConn.id);
     ctx.repos.projects.delete(iosProject.id);
+    // Upgraded Cloud Run + Cloudflare DNS project with a saved verified Cloudflare key (pre-extraction baseline).
+    const cfProject = ctx.repos.projects.create({ name: 'companion-cloudflare-upgrade', defaultPlatform: 'cloudrun' });
+    new ProjectSpecRepository().insert(cfProject.id, 1, projectSpecSchema.parse({
+      version: 1,
+      project: cfProject.name,
+      environments: {
+        production: {
+          hosting: { provider: 'cloudrun' },
+          services: { web: {} },
+          domain: 'app.example.com',
+          dns: {
+            provider: 'cloudflare',
+            zone: { id: 'a'.repeat(32), name: 'example.com', accountId: 'b'.repeat(32) },
+          },
+        },
+      },
+    }));
+    const cfConn = ctx.repos.connections.create({
+      provider: 'cloudflare',
+      scope: 'example.com',
+      credentialsEncrypted: getSecretStore().encryptObject({ apiToken: 'synthetic-cf-token', accountId: 'b'.repeat(32) }),
+    });
+    ctx.repos.connections.updateStatus(cfConn.id, 'verified');
+    captures.cloudflareUpgradeNeeds = await commands.execute('hv_connections', { project: cfProject.name, view: 'requirements' });
+    ctx.repos.connections.delete(cfConn.id);
+    ctx.repos.projects.delete(cfProject.id);
     vi.spyOn(cloudLogin, 'readLocalCloudAccounts').mockResolvedValue({
       aws: { status: 'signed_in', user: 'pat (session for Deploy)', accountId: '123456789012' },
       azure: { status: 'not_signed_in' }, gcp: { status: 'unknown' },
