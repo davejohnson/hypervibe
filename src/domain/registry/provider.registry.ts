@@ -212,7 +212,11 @@ export interface ProviderMetadata {
   orchestration?: ProviderOrchestrationMetadata;
   lifecycle?: {
     /** DNS records are managed independently from cloud infrastructure hosting. */
-    dns?: { engine: 'opentofu'; records: readonly ('A' | 'AAAA' | 'CNAME' | 'TXT' | 'CAA' | 'MX')[] };
+    dns?: {
+      engine: 'opentofu';
+      records: readonly ('A' | 'AAAA' | 'CNAME' | 'TXT' | 'CAA' | 'MX')[];
+      projectSetup?: 'google-dns-api';
+    };
     /** Hosting lifecycle exists only when the provider is valid in environments.*.hosting. */
     hosting?: {
       /** Workload kinds this adapter can reconcile through the complete hosting lifecycle. */

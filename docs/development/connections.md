@@ -210,6 +210,22 @@ that account at the time of the check. It cannot authorize a later change,
 prove a billing role, or establish that anyone else has access. The existing
 `sign-ins` view stays local.
 
+For a DNS move, `hv_connections view="google-dns-zone"` accepts only project,
+environment and the exact zone domain in `scope`. It uses the selected Google
+operator and the environment's Google project to check Cloud DNS before
+delegation. Only a complete, empty Google response means `absent` in that
+project. A disabled API, private zone, multiple matches or uncertain access
+blocks selection. Public nameservers are compared without credentials.
+This view grants no authority to manage records and saves no connection.
+
+If Google confirms the API is disabled on a project Hypervibe created,
+`hv_connections provider="gcp-dns" action="prepare"` with project and
+environment reviews only Cloud DNS enablement. The existing project setup
+engine requires browser approval on the saved plan and the same operator,
+environment and Google project. An already enabled API needs no change.
+Recheck the zone after Google confirms enablement. This creates no zones,
+manages no records and grants no permissions.
+
 Every cloud sign-in (Google Cloud, AWS and Azure) lands on Hypervibe's own local
 project context page first—showing the requesting agent, project, repository and
 expected account—before redirecting to the cloud's sign-in screen. Coding agents

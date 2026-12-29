@@ -9,7 +9,8 @@ const maturity = { lifecycle: { dns: { status: 'ready-for-live' as const, reason
 
 providerRegistry.register({
   metadata: { name: 'gcp-dns', displayName: 'Google Cloud DNS', category: 'dns', credentialsSchema: gcpDnsCredentialsSchema,
-    credentials: { defaultScalarKey: 'credentials', supportsNativeCliAuth: true }, connectionAliases: ['cloudrun', 'gcs'], lifecycle: { dns }, maturity },
+    credentials: { defaultScalarKey: 'credentials', supportsNativeCliAuth: true }, connectionAliases: ['cloudrun', 'gcs'],
+    lifecycle: { dns: { ...dns, projectSetup: 'google-dns-api' } }, maturity },
   factory: credentials => ({ async verify() {
     try {
       const saved = gcpDnsCredentialsSchema.parse(credentials);

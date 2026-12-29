@@ -663,6 +663,16 @@ needs no separate transfer-access preparation.
 
 ## Domains, DNS, and redirects
 
+- **Before moving a domain to Google:** Use `hv_connections view="google-dns-zone"`
+  with the project, Google environment and exact zone in `scope`, e.g. `example.org`.
+  Check the project ID and compare Google's nameservers with public DNS.
+  `found` alone proves neither control of live DNS nor permission to write.
+  `absent` applies only to the selected project. On `api_disabled`, review
+  `hv_connections provider="gcp-dns" action="prepare"` with the same project
+  and environment, omitting scope. This only enables Cloud DNS. After browser
+  approval and verification, check the zone again. Stop on other blocks. Keep the
+  current delegation until all records and forwarding rules are accounted for,
+  replacement answers are verified, and the owner approves the switch.
 - **DNS selection:** Configure `environment.dns` independently of hosting
   (Cloudflare, Google Cloud DNS, Route 53, or Azure DNS) using an existing
   verified zone ID and scope (never infer ownership from a name match). Plan

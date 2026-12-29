@@ -28,12 +28,12 @@ export async function prepareRecaptchaApi(
   });
   const target = await google.getProject(gcpProjectId);
   if (!target || target.state !== 'ACTIVE') throw new HvError('VALIDATION', 'Google did not confirm the selected project is active.');
-  const observeRecaptchaApiEnabled = async () => {
+  const observeApiEnabled = async () => {
     const state = await google.getServiceState(gcpProjectId, service);
     if (state !== 'ENABLED' && state !== 'DISABLED') throw new HvError('PROVIDER_ERROR', 'Google did not confirm whether the reCAPTCHA API is enabled.');
     return state === 'ENABLED';
   };
-  if (!confirming && await observeRecaptchaApiEnabled()) return { gcpProjectId, enabled: true as const };
+  if (!confirming && await observeApiEnabled()) return { gcpProjectId, enabled: true as const };
 
   const name = gcpProjectResourceKey(service);
   const address = 'google_project_service.' + name;
@@ -49,7 +49,7 @@ export async function prepareRecaptchaApi(
     } },
     authorization,
     authorizationPolicy: 'browser_only',
-    observeRecaptchaApiEnabled,
+    observeApiEnabled,
   });
   if (!setup.success) throw new HvError('PROVIDER_ERROR', setup.error ?? 'Google reCAPTCHA API setup failed.');
   if (!confirming) return { gcpProjectId, planId: setup.planId, htmlPath: setup.htmlPath, actions: setup.actions };

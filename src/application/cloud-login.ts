@@ -1,6 +1,8 @@
 import { z } from 'zod';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { GcpBootstrapClient } from '../adapters/providers/gcp/gcp-bootstrap.client.js';
+import { inspectGoogleDnsZone } from '../adapters/dns-observation/discover-zone.js';
+import { dnsHostnameSchema } from '../domain/spec/dns.schema.js';
 import { savedSignInName } from './saved-sign-ins.js';
 import { gcpEnvironmentBindingConflict, recordedGcpProjectId } from '../domain/services/gcp-environment-target.js';
 import { SpecStore } from '../domain/spec/spec.store.js';
@@ -34,35 +36,61 @@ export function googleAccessTarget(ctx: CommandContext, project: string, environ
   return { owner, projectId, declared, selected };
 }
 
-/** A handoff must be checked with the project's selected person, never machine or deployment credentials. */
-export async function readGoogleProjectAccess(ctx: CommandContext, ref: string, environment: string) {
+/** Project checks use the selected person, never machine or deployment credentials. */
+async function readGoogleTarget<T>(ctx: CommandContext, ref: string, environment: string, unavailable: string,
+  read: (client: GcpBootstrapClient, projectId: string, identity: string, token: string) => Promise<T | undefined>) {
   const { owner, projectId } = googleAccessTarget(ctx, ref, environment);
   const project = owner.name;
   const target = { project, environment, projectId };
   const signIn = { ...target, status: 'blocked', reason: 'sign_in_needed',
     message: `Sign in with hv_connections action="login" provider="cloudrun" project=${JSON.stringify(project)} before checking access.` };
-  const unknown = { ...target, status: 'blocked', reason: 'unverified',
-    message: 'Could not verify the selected Google account and its permissions. Keep existing access in place.' };
+  const unknown = { ...target, status: 'blocked', reason: 'unverified', message: unavailable };
   const login = operatorLogin('cloudrun', project);
   if (!login?.identity || !login.googleToken) return signIn;
-  let access;
+  let result;
   try {
     const accessToken = await login.googleToken(false);
     const client = new GcpBootstrapClient({ accessToken, sleep,
       fetch: (url, init) => fetch(url, { ...init, redirect: 'error', signal: AbortSignal.timeout(10_000) }) });
-    access = await client.readProjectAccess(projectId, login.identity);
-    if (!access || !login.isCurrent?.() || currentGoogleLogin(login)?.token !== accessToken) return unknown;
+    result = await read(client, projectId, login.identity, accessToken);
+    if (!result || !login.isCurrent?.() || currentGoogleLogin(login)?.token !== accessToken) return unknown;
   } catch {
     return savedSignInName('cloudrun', login.identity) || currentGoogleLogin(login) ? unknown : signIn;
   }
   const current = googleAccessTarget(ctx, ref, environment);
   if (current.owner.id !== owner.id || current.projectId !== projectId) {
-    throw new HvError('VALIDATION', 'The selected project changed during the access check. Check the current project again.');
+    throw new HvError('VALIDATION', 'The selected project changed during the check. Check the current project again.');
   }
-  if (access.missing.length) return { ...target, ...access, status: 'blocked', reason: 'missing_permissions',
-    message: 'The selected Google account lacks permissions to manage project access. Keep existing access in place.' };
-  return { ...target, ...access, status: 'can_manage_access',
-    message: 'Google confirmed this account can read and change the project access policy.' };
+  return { ...target, ...result };
+}
+
+export async function readGoogleProjectAccess(ctx: CommandContext, ref: string, environment: string) {
+  return readGoogleTarget(ctx, ref, environment, 'Could not verify the selected Google account and its permissions. Keep existing access in place.',
+    async (client, projectId, identity) => {
+      const access = await client.readProjectAccess(projectId, identity);
+      if (!access) return;
+      if (access.missing.length) return { ...access, status: 'blocked', reason: 'missing_permissions',
+        message: 'The selected Google account lacks permissions to manage project access. Keep existing access in place.' };
+      return { ...access, status: 'can_manage_access',
+        message: 'Google confirmed this account can read and change the project access policy.' };
+    });
+}
+
+export async function readGoogleDnsZone(ctx: CommandContext, ref: string, environment: string, scope: string) {
+  const domain = dnsHostnameSchema.safeParse(scope);
+  if (!domain.success) throw new HvError('VALIDATION', 'Enter the exact domain name for the Google Cloud DNS zone.');
+  const result = await readGoogleTarget(ctx, ref, environment, 'Could not verify this Google Cloud DNS zone. Check the account and its access to this project.',
+    async (client, projectId, identity, token) => {
+      if (!await client.getAuthenticatedUserEmail(identity) || (await client.getProject(projectId))?.state !== 'ACTIVE') return;
+      try {
+        return await inspectGoogleDnsZone(projectId, domain.data, token);
+      } catch (error) {
+        if (await client.getServiceState(projectId, 'dns.googleapis.com') !== 'DISABLED') throw error;
+        return { status: 'blocked', reason: 'api_disabled',
+          message: 'Cloud DNS is turned off in this project. Review enabling it with hv_connections provider="gcp-dns" action="prepare" using the same project and environment.' } as const;
+      }
+    });
+  return { ...result, zoneName: domain.data };
 }
 
 // Plan decoration must never prompt for credentials or substitute a different machine login.

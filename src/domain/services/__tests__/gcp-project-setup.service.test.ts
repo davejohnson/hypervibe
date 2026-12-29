@@ -148,6 +148,36 @@ describe('one saved project setup plan', () => {
     expect(await runGcpProjectSetup(confirm, { engine: managed })).toMatchObject({ success: true, planId: id });
     expect(readReviewHistory(directory).setups).toEqual([expect.objectContaining({ planId: id, status: 'applied', digest })]);
   });
+  it('verifies late Cloud DNS enablement on the approved review without a second apply', async () => {
+    const managed = engine();
+    let enabled = false;
+    const base = parameters('dns-api');
+    const configuration = buildGcpPreparationConfiguration({ gcpProjectId: base.gcpProjectId, deployServiceAccountEmail: 'deploy@example.org',
+      enableApis: ['dns.googleapis.com'], grantRoles: [], runtimeGrantRoles: [], runtimeServiceAccountGrantRoles: [] });
+    const params = { ...base, contribution: { id: 'dns-api', configuration }, authenticationScope: 'original',
+      authorizationPolicy: 'browser_only' as const, observeApiEnabled: async () => enabled };
+    const preview = await runGcpProjectSetup(params, { engine: managed });
+    if (!preview.planId || !preview.htmlPath) throw new Error(preview.error);
+    const planId = preview.planId;
+    const plans = path.dirname(preview.htmlPath);
+    const intent = fs.readdirSync(plans).find(file => /^setup-[a-f0-9]{64}\.json$/.test(file));
+    if (!intent) throw new Error('Missing setup preview');
+    const saved = JSON.parse(fs.readFileSync(path.join(plans, intent), 'utf8'));
+    const digest = reviewDigest('setup', params.projectId, params.gcpProjectId, planId, saved);
+    const confirm = { ...params, authorization: { mode: 'browser_approval' as const, planId } };
+    expect(await runGcpProjectSetup(confirm, { engine: managed })).toMatchObject({ success: false });
+    recordReviewApproval(directory, planId, digest, digest, () => true);
+    expect(await runGcpProjectSetup({ ...confirm, authenticationScope: 'other' }, { engine: managed })).toMatchObject({ success: false });
+    expect(managed.apply).not.toHaveBeenCalled();
+    expect(await runGcpProjectSetup(confirm, { engine: managed })).toMatchObject({ success: false });
+    expect(readReviewHistory(directory).setups).toMatchObject([{ planId, status: 'failed', digest }]);
+    expect(await runGcpProjectSetup(confirm, { engine: managed })).toMatchObject({ success: false });
+    enabled = true;
+    expect(await runGcpProjectSetup(confirm, { engine: managed })).toMatchObject({ success: true, planId });
+    expect(readReviewHistory(directory).setups).toMatchObject([{ planId, status: 'applied', digest }]);
+    expect(managed.apply).toHaveBeenCalledTimes(1);
+  });
+
   it('finishes an interrupted reCAPTCHA review from Google readback without another apply', async () => {
     const managed = engine();
     let enabled = false;
@@ -179,7 +209,7 @@ describe('one saved project setup plan', () => {
     const digest = reviewDigest('setup', params.projectId, params.gcpProjectId, id, saved);
     recordReviewApproval(directory, id, digest, digest, () => true);
     const confirm = { ...params, authorization: { mode: 'browser_approval' as const, planId: id },
-      observeRecaptchaApiEnabled: async () => enabled };
+      observeApiEnabled: async () => enabled };
 
     const write = reviewJournal.recordSetupReviewExecution;
     const interrupted = vi.spyOn(reviewJournal, 'recordSetupReviewExecution').mockImplementation((...args) => {
