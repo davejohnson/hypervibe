@@ -1,4 +1,5 @@
 import type { PlanAction } from '../plan/plan.types.js';
+import { serviceVolumeObservationSchema } from '../ports/service-volume.port.js';
 import type { IStagedServiceVolumes, ObservedServiceVolume, ServiceVolumeBinding, ServiceVolumeComponent, ServiceVolumeComponentBinding, ServiceVolumeObservation, ServiceVolumeTarget } from '../ports/service-volume.port.js';
 
 export const COMPONENT_OPERATIONS = { apply: 'serviceVolumeComponentApply', finalize: 'serviceVolumeComponentFinalize' } as const;
@@ -45,7 +46,7 @@ export async function observeVolumeComponents(driver: IStagedServiceVolumes, tar
     });
     let observation: ServiceVolumeObservation = { state: 'unknown', reason: 'Apply and verify the prerequisite component, then re-plan.' };
     if (prerequisitesReady) {
-      try { observation = await driver.observeComponent(target, component.key, retained); }
+      try { observation = serviceVolumeObservationSchema.parse(await driver.observeComponent(target, component.key, retained)); }
       catch { observation = { state: 'unknown', reason: 'Filesystem component observation failed; retained identity is preserved.' }; }
     }
     observed.push({ component, observation });
@@ -108,7 +109,7 @@ export async function applyVolumeComponent(params: {
     const identified = { ...components, [key]: { state: 'identified' as const, externalId: receipt.externalId } };
     persist(identified);
     let observation: ServiceVolumeObservation;
-    try { observation = await driver.observeComponent(target, key, identified); }
+    try { observation = serviceVolumeObservationSchema.parse(await driver.observeComponent(target, key, identified)); }
     catch { return block('Acknowledged component retained; observation failed. Re-plan for exact recovery.'); }
     if (ready(observation) && observation.state === 'present' && observation.externalId === receipt.externalId) {
       persist({ ...identified, [key]: { ...identified[key], state: 'bound' } });

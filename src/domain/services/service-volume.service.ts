@@ -2,6 +2,7 @@ import { z } from 'zod';
 import type { Environment } from '../entities/environment.entity.js';
 import type { PlanAction } from '../plan/plan.types.js';
 import type { ObservedState } from '../ports/observe.port.js';
+import { serviceVolumeObservationSchema } from '../ports/service-volume.port.js';
 import type { IServiceVolumes, ObservedServiceVolume, ServiceVolumeBinding, ServiceVolumeObservation, ServiceVolumeTarget } from '../ports/service-volume.port.js';
 import type { EnvironmentSpec } from '../spec/spec.schema.js';
 import { providerRegistry } from '../registry/provider.registry.js';
@@ -95,7 +96,7 @@ export async function observeServiceVolumes(params: {
         item.observation = pending ? { state: 'unknown', reason: 'Filesystem component lifecycle is incomplete; review its individual actions.' }
           : { state: 'present', externalId: target.serviceId, pendingDeletion: false };
       } else if (binding?.state === 'staged') item.observation = { state: 'unknown', reason: 'Staged volume driver missing; retained components cannot be reinterpreted.' };
-      else item.observation = await volumes.observe(target, binding?.externalId);
+      else item.observation = serviceVolumeObservationSchema.parse(await volumes.observe(target, binding?.externalId));
     }
     catch { item.observation = { state: 'unknown', reason: 'Service-volume observation failed; retained identity is preserved.' }; }
   }
@@ -210,7 +211,7 @@ export async function applyServiceVolumeAction(params: {
     const identified: ServiceVolumeBinding = { ...intent, state: 'identified', externalId: receipt.externalId };
     save({ ...retained, [name]: identified }); // Retain acknowledged ID even when provider verification failed.
     let verification: ServiceVolumeObservation;
-    try { verification = await volumes.observe(target, receipt.externalId); }
+    try { verification = serviceVolumeObservationSchema.parse(await volumes.observe(target, receipt.externalId)); }
     catch { return block('Acknowledged volume ID retained; attachment observation failed. Re-plan for exact recovery.'); }
     if (verification.state === 'present' && verification.externalId === receipt.externalId && !verification.pendingDeletion && verification.ready !== false) {
       save({ ...retained, [name]: { ...identified, state: 'bound' } });
