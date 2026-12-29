@@ -84,7 +84,7 @@ export class HttpDnsObserver implements DnsObserver {
           dnssec = status === 'active' ? 'enabled' : status === 'disabled' ? 'disabled' : 'unknown';
         } catch { /* DNSSEC may require additional read permission. */ }
       } else if (zone.provider === 'gcp') {
-        if (data.name !== zone.zoneId || dnsName(textValue(data.dnsName)) !== dnsName(zone.zoneName)) return unknown('DNS zone identity differs from the selected zone.');
+        if ('error' in data || data.name !== zone.zoneId || dnsName(textValue(data.dnsName)) !== dnsName(zone.zoneName)) return unknown('DNS zone identity differs from the selected zone.');
         providerNativeId = textValue(data.id);
         visibility = data.visibility === 'public' || data.visibility === 'private' ? data.visibility : 'unknown';
         nameservers = strings(data.nameServers ?? []);

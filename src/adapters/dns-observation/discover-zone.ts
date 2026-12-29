@@ -11,7 +11,7 @@ import { AwsDnsObserver } from './aws-observer.js';
 import { dnsAuthentication, selectDnsConnection } from './connections.js';
 import { HttpDnsObserver, textValue } from './http-observer.js';
 
-type Material = Awaited<ReturnType<typeof dnsAuthentication>>;
+type Material = Omit<Awaited<ReturnType<typeof dnsAuthentication>>, 'auth'>;
 type Discovery = { dns: DnsSpec } | { message: string; provider?: DnsProvider };
 const providers: DnsProvider[] = ['cloudflare', 'aws', 'gcp', 'azure'];
 const providerNs: Record<DnsProvider, RegExp> = {
@@ -21,9 +21,7 @@ const providerNs: Record<DnsProvider, RegExp> = {
   azure: /^ns\d+-\d+\.azure-dns\.(?:com|net|org|info)$/,
 };
 function canonicalNameservers(values: string[]): string[] {
-  const names = [...new Set(values.map(normalizeDnsName))].sort();
-  check(names.every(name => dnsHostnameSchema.safeParse(name).success));
-  return names;
+  return [...new Set(values.map(value => dnsHostnameSchema.parse(value)))].sort();
 }
 
 /** A child delegation takes precedence over a parent even when the parent is in a connected account. */
@@ -50,11 +48,11 @@ function rows(value: unknown): Record<string, unknown>[] {
 }
 
 /** These list APIs supply native IDs. Observe each exact candidate below to verify public authority. */
-async function listZones(provider: DnsProvider, name: string, material: Material, credentials: Record<string, unknown>, signal: AbortSignal): Promise<DnsZoneIdentity[]> {
-  const candidates: DnsZoneIdentity[] = [];
-  const add = (zoneId: string, scope: DnsZoneIdentity['scope']) => {
+async function listZones(provider: DnsProvider, name: string, material: Material, credentials: Record<string, unknown>, signal: AbortSignal) {
+  const candidates: (DnsZoneIdentity & { listedNativeId?: string })[] = [];
+  const add = (zoneId: string, scope: DnsZoneIdentity['scope'], listedNativeId?: string) => {
     check(candidates.length < 20 && !candidates.some(zone => zone.zoneId === zoneId));
-    candidates.push({ provider, zoneId, zoneName: name, scope });
+    candidates.push({ provider, zoneId, zoneName: name, scope, ...(listedNativeId && { listedNativeId }) });
   };
   let totalCloudflareZones: number | undefined;
   await pages(async cursor => {
@@ -102,11 +100,13 @@ async function listZones(provider: DnsProvider, name: string, material: Material
       url.searchParams.set('dnsName', name + '.'); url.searchParams.set('maxResults', '100');
       if (cursor) url.searchParams.set('pageToken', cursor);
       const data = await readJson(url.href, material.token, undefined, signal);
-      check(data.kind === 'dns#managedZonesListResponse');
+      check(data.kind === 'dns#managedZonesListResponse' && !('error' in data));
       for (const zone of rows(data.managedZones === undefined ? [] : data.managedZones)) {
         check(normalizeDnsName(textValue(zone.dnsName)) === name);
         const id = textValue(zone.name); check(/^[a-z][a-z0-9-]{0,61}[a-z0-9]$/.test(id));
-        add(id, { projectId });
+        const nativeId = textValue(zone.id);
+        check(/^[1-9]\d{0,19}$/.test(nativeId) && !('error' in zone));
+        add(id, { projectId }, nativeId);
       }
       return data.nextPageToken;
     }
@@ -130,6 +130,29 @@ async function listZones(provider: DnsProvider, name: string, material: Material
   return candidates;
 }
 
+/** Inventory only. A matching zone is not a delegation or a DNS connection. */
+export async function inspectGoogleDnsZone(projectId: string, name: string, token: string) {
+  const signal = AbortSignal.timeout(30_000);
+  const zones = await listZones('gcp', name, { projectId, token }, {}, signal);
+  if (!zones.length) return { status: 'absent', message: 'Google returned no zone for this exact domain in this project.' } as const;
+  if (zones.length > 1) return { status: 'blocked', reason: 'multiple_zones',
+    message: 'Several Google zones have this name. Check which zone to use before changing DNS.' } as const;
+  const zone = zones[0];
+  const observed = await new HttpDnsObserver(zone, token).observeZone();
+  check(observed.status === 'present' && observed.value.providerNativeId && observed.value.providerNativeId === zone.listedNativeId);
+  const { visibility, providerNativeId, dnssec } = observed.value;
+  if (visibility === 'private') return { status: 'blocked', reason: 'private_zone',
+    message: 'This zone is private and cannot serve public DNS.' } as const;
+  const nameservers = canonicalNameservers(observed.value.nameservers);
+  check(visibility === 'public' && nameservers.length > 0);
+  const answer = await new PublicDnsClient().queryRecords(name, 2, signal);
+  const publicNameservers = answer.status === 'known' && answer.code === 0 && answer.answers.every(row =>
+    row.type === 2 && normalizeDnsName(row.name) === name && dnsHostnameSchema.safeParse(row.data).success)
+    ? canonicalNameservers(answer.answers.map(row => row.data)) : [];
+  const delegation = !publicNameservers.length ? 'unknown' : publicNameservers.join(',') === nameservers.join(',') ? 'matches' : 'different';
+  return { status: 'found', zoneId: zone.zoneId, providerNativeId, dnssec, nameservers, publicNameservers, delegation } as const;
+}
+
 export async function discoverDnsZone(ctx: CommandContext, hostname: string, repository?: string): Promise<Discovery> {
   const parsed = dnsHostnameSchema.safeParse(hostname);
   if (!parsed.success) return { message: 'Enter a complete public hostname to find its DNS zone.' };
@@ -151,7 +174,8 @@ export async function discoverDnsZone(ctx: CommandContext, hostname: string, rep
       for (const zone of await listZones(provider, name, material, credentials, signal)) {
         const observer = provider === 'aws' ? new AwsDnsObserver(zone, material.route53!, material.awsAccountId!) : new HttpDnsObserver(zone, material.token!);
         const observed = await observer.observeZone();
-        check(observed.status === 'present' && observed.value.providerNativeId && observed.value.visibility !== 'unknown');
+        check(observed.status === 'present' && observed.value.providerNativeId && observed.value.visibility !== 'unknown'
+          && (!zone.listedNativeId || zone.listedNativeId === observed.value.providerNativeId));
         if (observed.value.visibility !== 'public') continue;
         const nativeNs = canonicalNameservers(observed.value.nameservers);
         check(nativeNs.length);

@@ -72,8 +72,8 @@ export interface GcpProjectSetupParams {
   projectRename?: ProjectRenameReview;
   /** Authorizes only the reviewed local state repair during a new preview. */
   recoverProjectState?: string;
-  /** Read back the selected project's reCAPTCHA API at confirmation and after apply. */
-  observeRecaptchaApiEnabled?: () => Promise<boolean>;
+  /** Verify single-API setup under the lock, including retries after delayed readback. */
+  observeApiEnabled?: () => Promise<boolean>;
   /** Verify the exact browser grant while still holding the project setup lock. */
   verifyBrowserAccess?: () => Promise<boolean>;
   reviewAfterVerification?: boolean;
@@ -388,7 +388,7 @@ export async function executeGcpProjectSetup(backend: InfrastructureEngineBacken
   if (recoveryRequested && (confirming || !/^[a-f0-9]{64}$/.test(params.recoverProjectState!))) return fail(staleRecovery);
   // API enablement can be reviewed even when the app's unrelated project setup has drifted.
   const provider = params.contribution.id === 'recaptcha-api' ? 'google-recaptcha' : 'gcp';
-  const observeRecaptcha = params.observeRecaptchaApiEnabled;
+  const observeApi = params.observeApiEnabled;
   const reportScope = { ...params, provider } as const;
   const state: EngineStateIdentity = { provider, projectId: params.projectId, environmentId: params.gcpProjectId, partition: 'project-shared' };
   const paths = engineStatePaths(state, params.dataDir);
@@ -574,14 +574,14 @@ export async function executeGcpProjectSetup(backend: InfrastructureEngineBacken
       if (preview.intent !== intent || digest(preview.configuration) !== digest(configuration)) {
         return fail('Google Cloud setup changed since preview. Preview the current setup again before confirming.');
       }
-      if (observeRecaptcha) {
+      if (observeApi) {
         const attempt = readReviewHistory(dataDir).setups.find(run => run.projectId === params.projectId &&
           run.targetId === params.gcpProjectId && run.planId === preview.planId && run.digest === originalReviewDigest);
-        if (await observeRecaptcha()) {
+        if (await observeApi()) {
           if (attempt?.status !== 'applied') recordSetupReviewExecution(dataDir, params.projectId, params.gcpProjectId, preview.planId, originalReviewDigest, 'applied');
           return { success: true, mode, planId: preview.planId };
         }
-        if (attempt) return fail('The reCAPTCHA API is still off. Preview a new setup review before trying to enable it again.');
+        if (attempt) return fail('The selected API is still off. Preview a new setup review before trying to enable it again.');
       }
       if (preview.baseline !== baseline) return fail('Google Cloud setup changed since preview. Preview the current setup again before confirming.');
       saved = { ...preview, createdAt: preview.createdAt ?? fs.statSync(previewFile).mtime.toISOString() };
@@ -783,15 +783,15 @@ export async function executeGcpProjectSetup(backend: InfrastructureEngineBacken
     if (backupAccess && (!await params.observeBackupAccessAfterApply!() || !await inspectBackupAccess('after'))) {
       return fail('The Google project did not confirm the original app account is excluded from the archive. Run the daily backup plan again.');
     }
-    if (observeRecaptcha && !await observeRecaptcha()) {
-      return fail('Google has not confirmed the reCAPTCHA API is enabled. Check this same review again.');
+    if (observeApi && !await observeApi()) {
+      return fail('Google has not confirmed the selected API is enabled. Check this same review again.');
     }
     const finishReview = (outcome: 'applied' | 'failed') => {
       try { recordSetupReviewExecution(dataDir, params.projectId, params.gcpProjectId, saved.planId, executionDigest, outcome); return true; }
       catch { return false; }
     };
     // Keep approved plans that can verify a retry from live state.
-    if (!observeRecaptcha) fs.unlinkSync(previewFile);
+    if (!observeApi) fs.unlinkSync(previewFile);
     if (saved.requiresPlanId && hardenPrivateFile(marker)) fs.unlinkSync(marker);
     if (!params.reviewAfterVerification) recordSetupReviewExecution(dataDir, params.projectId, params.gcpProjectId, saved.planId, executionDigest, 'applied');
     if (ciRelease && reviewedAllCiResources([params.contribution.configuration, ...(params.extraContributions ?? []).map(item => item.configuration)], saved.planned.actions)) {

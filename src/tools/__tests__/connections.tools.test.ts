@@ -132,11 +132,11 @@ describe('hv_connections', () => {
     vi.spyOn(cloudPrepare, 'getDefaultAdminAccessToken').mockResolvedValue('private-test-token');
     vi.spyOn(GcpBootstrapClient.prototype, 'getProject').mockResolvedValue({ name: 'projects/12345', projectId, state: 'ACTIVE' });
     const state = vi.spyOn(GcpBootstrapClient.prototype, 'getServiceState').mockResolvedValue('DISABLED');
-    const run = vi.spyOn(gcpSetup, 'runGcpProjectSetup').mockImplementation(async ({ authorization, observeRecaptchaApiEnabled }) => {
+    const run = vi.spyOn(gcpSetup, 'runGcpProjectSetup').mockImplementation(async ({ authorization, observeApiEnabled }) => {
       const confirmed = authorization.mode !== 'preview';
       if (confirmed) {
         state.mockResolvedValueOnce('ENABLED');
-        expect(await observeRecaptchaApiEnabled!()).toBe(true);
+        expect(await observeApiEnabled!()).toBe(true);
       }
       return { success: true, mode: confirmed ? 'confirm' : 'preview', planId, requiresPlanId: true };
     });

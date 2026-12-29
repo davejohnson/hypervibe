@@ -100,6 +100,8 @@ describe('DNS private saved connection resolution', () => {
   });
   it('registers DNS capabilities without promoting AWS or Azure hosting maturity', () => {
     for (const provider of ['cloudflare', 'gcp-dns', 'route53', 'azure-dns']) expect(providerRegistry.getMetadata(provider)?.lifecycle?.dns?.engine).toBe('opentofu');
+    expect(providerRegistry.getMetadata('gcp-dns')?.lifecycle?.dns?.projectSetup).toBe('google-dns-api');
+    for (const provider of ['cloudflare', 'route53', 'azure-dns']) expect(providerRegistry.getMetadata(provider)?.lifecycle?.dns?.projectSetup).toBeUndefined();
     for (const provider of ['gcp-dns', 'route53', 'azure-dns']) expect(providerRegistry.getMetadata(provider)?.lifecycle?.hosting).toBeUndefined();
   });
 });

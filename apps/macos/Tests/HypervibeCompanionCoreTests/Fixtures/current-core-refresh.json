@@ -1371,7 +1371,8 @@
                   "TXT",
                   "CAA",
                   "MX"
-                ]
+                ],
+                "projectSetup": "google-dns-api"
               }
             },
             "credentialFields": [
@@ -3114,7 +3115,8 @@
                   "TXT",
                   "CAA",
                   "MX"
-                ]
+                ],
+                "projectSetup": "google-dns-api"
               }
             },
             "credentialFields": [

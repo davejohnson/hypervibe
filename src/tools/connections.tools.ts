@@ -6,10 +6,11 @@ import { redactExactValues } from '../utils/redact-exact-values.js';
 import { connectionRoles, keyPageProviders, pastedKeyRole } from '../domain/services/connection-roles.js';
 import { requiredConnectionChecklist, usesGitHubImageKey } from '../application/spec-connections.js';
 import { cloudEngineForConnection, cloudEngineForProjectRemoval } from '../application/cloud-engines.js';
-import { readGoogleProjectAccess, readLocalCloudAccounts } from '../application/cloud-login.js';
+import { readGoogleDnsZone, readGoogleProjectAccess, readLocalCloudAccounts } from '../application/cloud-login.js';
 import { parseCredentialRef, type ResolvedCredentialSource } from '../application/credential-reference.js';
 import { executeCloudConnectionSetup } from '../application/connection-setup.js';
 import { preparePrivateBrowser } from '../application/google-private-browser.js';
+import { prepareGoogleDnsApi } from '../application/google-dns-setup.js';
 import { resolveConnectionSetupAuthorization } from '../application/setup-authorization.js';
 import { isValidSetupPlanId, PREVIEW_AUTHORIZATION } from '../domain/plan/setup-authorization.js';
 import { parseGitHubRepoFromRemote } from '../lib/git-remote.js';
@@ -132,7 +133,7 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
     'hv_connections',
     'Manage encrypted provider connections. {} lists every connection/provider; {project} lists saved connections with contextual setup links (use repositoryContext for the current repo, view="requirements" for needed connections). When a form is needed, call hv_connections with action="describe", provider and the known non-secret scope before presenting a credential form (Do not supply credentials, credentialsRef or confirmation to describe; Do not initialize a project solely to obtain setup guidance). Copy the returned recommendedSetupUrl verbatim and share setupDocsUrl when present. Prefer action="connect" for browser sign-in or local key pages (GitHub, AWS, Azure, Cloudflare, ' + keyPages.map((page) => page.issuer).join(', ') + ', GitHub packageReadToken) and action="bootstrap" with provider="cloudrun" for opinionated GCP setup; otherwise prefer credentialsRef. Credentials are never returned.',
     {
-      view: z.enum(['catalog', 'requirements', 'cloud-accounts', 'sign-ins', 'google-project-access']).optional().describe('Read-only view: catalog (default), requirements (needs project/repo, optional environment), cloud-accounts (local AWS/Azure/GCP sign-ins), sign-ins (project cloud sign-ins), or google-project-access (project and environment only, checks whether the selected Google account can manage access).'),
+      view: z.enum(['catalog', 'requirements', 'cloud-accounts', 'sign-ins', 'google-project-access', 'google-dns-zone']).optional().describe('Read-only view: catalog (default), requirements (needs project/repo, optional environment), cloud-accounts (local AWS/Azure/GCP sign-ins), sign-ins (project cloud sign-ins), google-project-access (project and environment only, checks whether the selected Google account can manage access), or google-dns-zone (project, environment and exact domain in scope, including before delegation).'),
       role: z.union([z.string(), z.array(z.string()).min(1)]).optional().describe('Credential field selector for describe or connect (e.g. GitHub packageReadToken).'),
       provider: z.string().optional().describe(`Provider name (omit to list; available: ${providerNames.join(', ')}). remove also accepts unregistered providers.`),
       action: z.enum(['add', 'describe', 'verify', 'remove', 'prepare', 'bootstrap', 'connect', 'login', 'logout', 'remove-project']).optional().describe('With provider (default "add"): "describe" (read-only setup guidance), "connect" (browser sign-in or local key page for GitHub/AWS/Azure/Cloudflare/' + keyPageNames + '; role="packageReadToken" for GitHub image-pull key), "bootstrap" (one-time GCP setup), "prepare" (explicit GCP IAM/API grants), "verify", "remove", "login"/"logout" (with project + cloudrun/aws/azure to manage local browser sign-in), or "remove-project" (delete GCP project or remove AWS/Azure setup after all environments are torn down; preview then confirm with previewId).'),
@@ -186,6 +187,14 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
         const owner = ctx.resolveProject({ project, readOnly: 'identity' });
         if (!owner) return commandError('NOT_FOUND', 'Check the project name. For a new checkout, read hv_spec and follow its instructions to record the project on this computer before signing in.');
         return input.action === 'login' ? chooseProjectLogin(ctx, owner, provider) : signOutProjectLogin(ctx, owner, provider);
+      }
+      if (input.view === 'google-dns-zone') {
+        const { project, environment, scope } = input;
+        if (!project?.trim() || !environment?.trim() || !scope?.trim()
+          || suppliedOptionNames(input).some(name => !['view', 'project', 'environment', 'scope'].includes(name))) {
+          return commandError('VALIDATION', 'Use view="google-dns-zone" with only project, environment and the exact domain in scope.');
+        }
+        return commandSuccess(await readGoogleDnsZone(ctx, project, environment, scope));
       }
       if (input.view === 'google-project-access') {
         const { project, environment } = input;
@@ -250,6 +259,21 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
         confirm: explicitConfirmation,
       } = input;
       let scope = requestedScope;
+      if (action === 'prepare' && provider && providerRegistry.getMetadata(provider)?.lifecycle?.dns?.projectSetup === 'google-dns-api') {
+        const allowed = ['action', 'provider', 'project', 'environment', 'gcpSetupPlanId'];
+        if (!projectRef?.trim() || !environment?.trim() || suppliedOptionNames(input).some(name => !allowed.includes(name)) ||
+            (gcpSetupPlanId !== undefined && !isValidSetupPlanId(gcpSetupPlanId))) {
+          return commandError('VALIDATION', 'Review Cloud DNS with project and environment only. Continue with the approved setup plan ID.');
+        }
+        const result = await prepareGoogleDnsApi(ctx, projectRef, environment,
+          gcpSetupPlanId === undefined ? PREVIEW_AUTHORIZATION : { mode: 'browser_approval', planId: gcpSetupPlanId });
+        if (result.enabled) return commandSuccess(result);
+        const retryInput = { project: projectRef, environment, provider, action, gcpSetupPlanId: result.planId };
+        return {
+          ...commandSuccess(result, { agentInstruction: { action: 'ask_user', message: result.message } }),
+          confirmation: { message: result.message, retryInput, completeInput: true },
+        };
+      }
       if (input.iapAccess) {
         const allowed = ['action', 'provider', 'project', 'environment', 'service', 'iapAccess', 'gcpSetupPlanId'];
         if (provider !== 'cloudrun' || action !== 'prepare' || !projectRef || !environment || !service ||
