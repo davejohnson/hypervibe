@@ -98,7 +98,9 @@ describe('fresh npm package over stdio', () => {
         symlinkSync(path.join(root, 'node_modules', name), destination, process.platform === 'win32' ? 'junction' : 'dir');
       }
       cpSync(path.join(root, 'test/fixtures/packaged-google-sign-in.mjs'), path.join(installed, 'test-google-sign-in.mjs'));
-      run(process.execPath, ['test-google-sign-in.mjs', clientId, clientSecret], installed);
+      run(process.execPath, ['test-google-sign-in.mjs', clientId, clientSecret], installed, {
+        CODEX_THREAD_ID: 'simulated-test-runner',
+      });
       // Inheriting a test-only encryption env var must never alter shipped OpenTofu key derivation settings.
       const shippedEncryption = run(process.execPath, [
         '--input-type=module', '-e',
