@@ -28,7 +28,8 @@ import type {
 } from '../../../domain/ports/provider.port.js';
 import type { Environment } from '../../../domain/entities/environment.entity.js';
 import { serviceWorkloadKind, type Service } from '../../../domain/entities/service.entity.js';
-import { providerRegistry, type ProviderInspectionRequest } from '../../../domain/registry/provider.registry.js';
+import { providerRegistry, type ProviderInspectionRequest, type ProviderRetainedResourceTarget } from '../../../domain/registry/provider.registry.js';
+import { deleteSecret } from './gcp-secret-manager.client.js';
 import { hostingWorkloadTarget, parseHostingBindings, type ParsedHostingBindings, type EnvironmentTaskOptions, type GetLogsOptions, type LogEntry } from '../../../domain/ports/hosting.port.js';
 import { hashEnvValue, type ObservedService, type ObservedState } from '../../../domain/ports/observe.port.js';
 import { generatedContainerDockerfile } from '../../../domain/services/generated-container.js';
@@ -137,6 +138,13 @@ interface CloudRunService {
     serviceAccount?: string;
     serviceAccountName?: string;
     vpcAccess?: CloudRunVpcAccess;
+    scaling?: {
+      minInstanceCount?: number;
+      maxInstanceCount?: number;
+    };
+    nodeSelector?: {
+      accelerator?: string;
+    };
   };
   spec?: {
     template?: {
@@ -368,6 +376,28 @@ interface ArtifactRepository {
   updateTime?: string;
   sizeBytes?: string;
   mode?: string;
+  labels?: Record<string, string>;
+}
+
+interface ArtifactRegistryOperation {
+  name?: string;
+  done?: boolean;
+  error?: {
+    code?: number;
+    message?: string;
+    status?: string;
+  };
+}
+
+interface SecretManagerSecret {
+  name?: string;
+  createTime?: string;
+  labels?: Record<string, string>;
+}
+
+interface SecretManagerSecretList {
+  secrets?: SecretManagerSecret[];
+  nextPageToken?: string;
 }
 
 interface ArtifactRepositoryList {
@@ -1741,6 +1771,454 @@ export class CloudRunAdapter implements
     };
   }
 
+  async inspectServiceResources(
+    request: ProviderInspectionRequest
+  ): Promise<Record<string, unknown>> {
+    if (!this.credentials) throw new Error('Not connected. Call connect() first.');
+    const token = await this.getAccessToken();
+    const { projectId } = this.credentials;
+    const selectedId = request.id?.trim();
+    if (selectedId) {
+      const identity = this.cloudRunServiceIdentity(selectedId);
+      if (!identity) {
+        throw new Error(`Cloud Run service id must match projects/${projectId}/locations/{location}/services/{service}.`);
+      }
+      const response = await fetch(`https://run.googleapis.com/v2/${selectedId}`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (response.status === 404) {
+        return {
+          observation: 'absent',
+          resource: 'service',
+          project: { id: projectId },
+          services: [],
+          id: selectedId,
+          truncated: false,
+          partial: false,
+        };
+      }
+      if (!response.ok) {
+        const body = (await response.text()).slice(0, 500);
+        throw new Error(`Cloud Run service lookup failed: ${response.status}${body ? ` ${body}` : ''}`);
+      }
+      const service = await response.json() as CloudRunService | null;
+      if (service?.name !== selectedId) {
+        throw new Error(`Cloud Run returned a different service identity; expected ${selectedId}.`);
+      }
+      return {
+        observation: 'present',
+        resource: 'service',
+        project: { id: projectId },
+        services: [this.inspectedCloudRunService(service)],
+        truncated: false,
+        partial: false,
+      };
+    }
+
+    const locationSegment = request.region ? encodeURIComponent(request.region) : '-';
+    const candidates: CloudRunService[] = [];
+    const unreachableLocations = new Set<string>();
+    const seenPageTokens = new Set<string>();
+    let pageToken: string | undefined;
+    let truncated = false;
+
+    for (let pageNumber = 0; pageNumber < 100; pageNumber++) {
+      const query = new URLSearchParams({ pageSize: String(Math.min(request.limit, 100)) });
+      if (pageToken) query.set('pageToken', pageToken);
+      const response = await fetch(
+        `https://run.googleapis.com/v2/projects/${encodeURIComponent(projectId)}/locations/${locationSegment}/services?${query.toString()}`,
+        { headers: { Authorization: `Bearer ${token}` } }
+      );
+      if (!response.ok) {
+        const body = (await response.text()).slice(0, 500);
+        throw new Error(`Cloud Run service inventory failed in ${request.region ?? 'all locations'}: ${response.status}${body ? ` ${body}` : ''}`);
+      }
+      const page = await response.json() as {
+        services?: CloudRunService[];
+        nextPageToken?: string;
+        unreachable?: string[];
+      };
+      for (const unreachable of page.unreachable ?? []) {
+        if (typeof unreachable === 'string' && unreachable.trim()) {
+          unreachableLocations.add(unreachable.trim());
+        }
+      }
+      for (const service of page.services ?? []) {
+        const identity = this.cloudRunServiceIdentity(service.name);
+        if (!identity || (request.region && identity.location !== request.region)) {
+          throw new Error(`Cloud Run returned an invalid service identity: ${service.name}`);
+        }
+        if (!request.name || service.name === request.name || identity.service === request.name) {
+          candidates.push(service);
+        }
+      }
+
+      if (!request.name && candidates.length > request.limit) {
+        truncated = true;
+        break;
+      }
+      if (request.name && candidates.length > 1) {
+        truncated = Boolean(page.nextPageToken);
+        break;
+      }
+
+      pageToken = page.nextPageToken;
+      if (!pageToken) break;
+      if (seenPageTokens.has(pageToken)) {
+        throw new Error('Cloud Run service inventory returned a repeated page token');
+      }
+      seenPageTokens.add(pageToken);
+      if (pageNumber === 99) {
+        throw new Error('Cloud Run service inventory exceeded the bounded page limit');
+      }
+    }
+
+    const warnings = unreachableLocations.size > 0
+      ? [`Cloud Run service inventory could not reach locations: ${[...unreachableLocations].sort().join(', ')}`]
+      : [];
+    const services = candidates.slice(0, request.limit).map((service) => this.inspectedCloudRunService(service));
+    const incompleteNameSearch = Boolean(request.name && warnings.length > 0);
+    return {
+      observation: request.name && candidates.length > 1
+        ? 'ambiguous'
+        : incompleteNameSearch
+        ? 'unknown'
+        : services.length > 0
+        ? 'present'
+        : warnings.length > 0
+        ? 'unknown'
+        : 'absent',
+      resource: 'service',
+      project: { id: projectId },
+      region: request.region ?? 'all',
+      services,
+      ...(request.name ? { name: request.name } : {}),
+      truncated: truncated || candidates.length > request.limit,
+      partial: warnings.length > 0,
+      ...(warnings.length > 0 ? { warnings } : {}),
+    };
+  }
+
+  async inspectSecretResources(
+    request: ProviderInspectionRequest
+  ): Promise<Record<string, unknown>> {
+    if (!this.credentials) throw new Error('Not connected. Call connect() first.');
+    const token = await this.getAccessToken();
+    const { projectId } = this.credentials;
+    let cachedProjectNumber: string | undefined;
+    const resolveProjectNumber = async (): Promise<string | undefined> => {
+      if (cachedProjectNumber !== undefined) return cachedProjectNumber;
+      const resolved = await readGcpProjectNumber(token, projectId);
+      cachedProjectNumber = resolved ?? undefined;
+      return cachedProjectNumber;
+    };
+
+    const selectedId = request.id?.trim();
+    if (selectedId) {
+      const identity = this.secretIdentity(selectedId);
+      if (!identity) {
+        throw new Error(`Secret Manager secret id must match projects/${projectId}/secrets/{secret}.`);
+      }
+      const response = await fetch(`https://secretmanager.googleapis.com/v1/${selectedId}`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (response.status === 404) {
+        return {
+          observation: 'absent',
+          resource: 'secret',
+          project: { id: projectId },
+          secrets: [],
+          id: selectedId,
+          truncated: false,
+          partial: false,
+        };
+      }
+      if (!response.ok) {
+        const body = (await response.text()).slice(0, 500);
+        throw new Error(`Secret Manager secret lookup failed: ${response.status}${body ? ` ${body}` : ''}`);
+      }
+      const secret = await response.json() as SecretManagerSecret | null;
+      const rawName = secret?.name ?? '';
+      let returnedIdentity = this.secretIdentity(rawName);
+      if (!returnedIdentity && /^projects\/[1-9]\d*\/secrets\/[^/]+$/.test(rawName)) {
+        returnedIdentity = this.secretIdentity(rawName, await resolveProjectNumber());
+      }
+      if (!secret || !returnedIdentity || returnedIdentity.secret !== identity.secret) {
+        throw new Error(`Secret Manager returned a different secret identity; expected ${selectedId}.`);
+      }
+      return {
+        observation: 'present',
+        resource: 'secret',
+        project: { id: projectId },
+        secrets: [this.inspectedSecret(secret, returnedIdentity.secret)],
+        truncated: false,
+        partial: false,
+      };
+    }
+
+    const candidates: Array<{ secret: SecretManagerSecret; secretId: string }> = [];
+    const seenPageTokens = new Set<string>();
+    let pageToken: string | undefined;
+    let truncated = false;
+
+    for (let pageNumber = 0; pageNumber < 100; pageNumber++) {
+      const query = new URLSearchParams({ pageSize: String(Math.min(request.limit, 100)) });
+      if (pageToken) query.set('pageToken', pageToken);
+      const response = await fetch(
+        `https://secretmanager.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/secrets?${query.toString()}`,
+        { headers: { Authorization: `Bearer ${token}` } }
+      );
+      if (!response.ok) {
+        const body = (await response.text()).slice(0, 500);
+        throw new Error(`Secret Manager secret inventory failed: ${response.status}${body ? ` ${body}` : ''}`);
+      }
+      const page = await response.json() as SecretManagerSecretList;
+      for (const secret of page.secrets ?? []) {
+        const rawName = secret.name ?? '';
+        let identity = this.secretIdentity(rawName);
+        if (!identity && /^projects\/[1-9]\d*\/secrets\/[^/]+$/.test(rawName)) {
+          identity = this.secretIdentity(rawName, await resolveProjectNumber());
+        }
+        if (!identity) {
+          throw new Error(`Secret Manager returned an invalid secret identity: ${rawName || '(missing)'}`);
+        }
+        const normalizedId = `projects/${projectId}/secrets/${identity.secret}`;
+        if (!request.name || normalizedId === request.name || identity.secret === request.name) {
+          candidates.push({ secret, secretId: identity.secret });
+        }
+      }
+
+      if (!request.name && candidates.length > request.limit) {
+        truncated = true;
+        break;
+      }
+      if (request.name && candidates.length > 1) {
+        truncated = Boolean(page.nextPageToken);
+        break;
+      }
+
+      pageToken = page.nextPageToken;
+      if (!pageToken) break;
+      if (seenPageTokens.has(pageToken)) {
+        throw new Error('Secret Manager secret inventory returned a repeated page token');
+      }
+      seenPageTokens.add(pageToken);
+      if (pageNumber === 99) {
+        throw new Error('Secret Manager secret inventory exceeded the bounded page limit');
+      }
+    }
+
+    const secrets = candidates
+      .slice(0, request.limit)
+      .map(({ secret, secretId }) => this.inspectedSecret(secret, secretId));
+    return {
+      observation: request.name && candidates.length > 1
+        ? 'ambiguous'
+        : secrets.length > 0
+        ? 'present'
+        : 'absent',
+      resource: 'secret',
+      project: { id: projectId },
+      secrets,
+      ...(request.name ? { name: request.name } : {}),
+      truncated: truncated || candidates.length > request.limit,
+      partial: false,
+    };
+  }
+
+  async destroyRetainedResource(
+    target: ProviderRetainedResourceTarget
+  ): Promise<Receipt> {
+    if (!this.credentials) {
+      return { success: false, message: 'Cloud Run adapter is not connected.' };
+    }
+    const { projectId } = this.credentials;
+    if (target.providerScope.projectId !== projectId) {
+      return {
+        success: false,
+        message: 'Retained resource project scope does not match the connected Google Cloud project.',
+        error: `Expected project ${projectId}, got ${target.providerScope.projectId ?? '(missing)'}.`,
+      };
+    }
+
+    const token = await this.getAccessToken();
+
+    if (target.resource === 'service') {
+      const identity = this.cloudRunServiceIdentity(target.id);
+      if (!identity || identity.location !== target.providerScope.location) {
+        return {
+          success: false,
+          message: 'Retained Cloud Run service id does not match its reviewed scope.',
+          error: `Expected projects/${projectId}/locations/${target.providerScope.location ?? '{location}'}/services/{service}, got ${target.id}.`,
+        };
+      }
+      const readResponse = await fetch(`https://run.googleapis.com/v2/${target.id}`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (readResponse.status === 404) {
+        return { success: true, message: `Retained Cloud Run service ${target.id} is already absent.` };
+      }
+      if (!readResponse.ok) {
+        const body = (await readResponse.text()).slice(0, 500);
+        return {
+          success: false,
+          message: `Could not verify retained Cloud Run service ${target.id} before deletion.`,
+          error: `HTTP ${readResponse.status}${body ? ` ${body}` : ''}`,
+        };
+      }
+      const live = await readResponse.json() as CloudRunService | null;
+      if (live?.name !== target.id) {
+        return {
+          success: false,
+          message: 'Cloud Run returned a different service identity before deletion.',
+          error: `Expected ${target.id}, got ${live?.name ?? '(missing)'}.`,
+        };
+      }
+      if (this.isHypervibeManagedCloudRunService(live)) {
+        return {
+          success: false,
+          message: `Refused to delete Hypervibe-managed Cloud Run service ${target.id} through retained cleanup.`,
+          error: 'Remove managed services from the desired spec with hv_spec and apply via hv_plan/hv_apply.',
+        };
+      }
+      const deleteResponse = await fetch(`https://run.googleapis.com/v2/${target.id}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (deleteResponse.status === 404) {
+        return { success: true, message: `Retained Cloud Run service ${target.id} is already absent.` };
+      }
+      if (!deleteResponse.ok) {
+        const body = (await deleteResponse.text()).slice(0, 500);
+        return {
+          success: false,
+          message: `Deleting retained Cloud Run service ${target.id} failed.`,
+          error: `HTTP ${deleteResponse.status}${body ? ` ${body}` : ''}`,
+        };
+      }
+      const operation = await deleteResponse.json() as ArtifactRegistryOperation;
+      await this.waitForGcpRegionalOperation(
+        token,
+        'https://run.googleapis.com/v2',
+        'Cloud Run',
+        operation,
+        identity.location
+      );
+      return { success: true, message: `Deleted retained Cloud Run service ${target.id}.` };
+    }
+
+    if (target.resource === 'artifact') {
+      const identity = this.artifactRepositoryIdentity(target.id);
+      if (!identity || identity.location !== target.providerScope.location) {
+        return {
+          success: false,
+          message: 'Retained Artifact Registry repository id does not match its reviewed scope.',
+          error: `Expected projects/${projectId}/locations/${target.providerScope.location ?? '{location}'}/repositories/{repository}, got ${target.id}.`,
+        };
+      }
+      this.configureTarget({ region: identity.location });
+      const live = await this.getArtifactRepository(target.id, token);
+      if (!live) {
+        return { success: true, message: `Retained Artifact Registry repository ${target.id} is already absent.` };
+      }
+      if (this.isHypervibeManagedArtifactRepository(live, identity.repository)) {
+        return {
+          success: false,
+          message: `Refused to delete Hypervibe-managed Artifact Registry repository ${target.id} through retained cleanup.`,
+          error: 'Hypervibe-managed build repositories cannot be deleted through retained resource cleanup.',
+        };
+      }
+      const deleteResponse = await fetch(`https://artifactregistry.googleapis.com/v1/${target.id}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (deleteResponse.status === 404) {
+        return { success: true, message: `Retained Artifact Registry repository ${target.id} is already absent.` };
+      }
+      if (!deleteResponse.ok) {
+        const body = (await deleteResponse.text()).slice(0, 500);
+        return {
+          success: false,
+          message: `Deleting retained Artifact Registry repository ${target.id} failed.`,
+          error: `HTTP ${deleteResponse.status}${body ? ` ${body}` : ''}`,
+        };
+      }
+      const operation = await deleteResponse.json() as ArtifactRegistryOperation;
+      await this.waitForGcpRegionalOperation(
+        token,
+        'https://artifactregistry.googleapis.com/v1',
+        'Artifact Registry',
+        operation,
+        identity.location
+      );
+      return { success: true, message: `Deleted retained Artifact Registry repository ${target.id}.` };
+    }
+
+    if (target.resource === 'secret') {
+      const identity = this.secretIdentity(target.id);
+      if (!identity) {
+        return {
+          success: false,
+          message: 'Retained Secret Manager secret id does not match its reviewed scope.',
+          error: `Expected projects/${projectId}/secrets/{secret}, got ${target.id}.`,
+        };
+      }
+      const readResponse = await fetch(`https://secretmanager.googleapis.com/v1/${target.id}`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (readResponse.status === 404) {
+        return { success: true, message: `Retained Secret Manager secret ${target.id} is already absent.` };
+      }
+      if (!readResponse.ok) {
+        const body = (await readResponse.text()).slice(0, 500);
+        return {
+          success: false,
+          message: `Could not verify retained Secret Manager secret ${target.id} before deletion.`,
+          error: `HTTP ${readResponse.status}${body ? ` ${body}` : ''}`,
+        };
+      }
+      const live = await readResponse.json() as SecretManagerSecret | null;
+      const rawName = live?.name ?? '';
+      let returnedIdentity = this.secretIdentity(rawName);
+      if (!returnedIdentity && /^projects\/[1-9]\d*\/secrets\/[^/]+$/.test(rawName)) {
+        const projectNumber = await readGcpProjectNumber(token, projectId);
+        returnedIdentity = this.secretIdentity(rawName, projectNumber ?? undefined);
+      }
+      if (!live || !returnedIdentity || returnedIdentity.secret !== identity.secret) {
+        return {
+          success: false,
+          message: 'Secret Manager returned a different secret identity before deletion.',
+          error: `Expected ${target.id}, got ${rawName || '(missing)'}.`,
+        };
+      }
+      if (this.isHypervibeManagedSecret(live.labels)) {
+        return {
+          success: false,
+          message: `Refused to delete Hypervibe-managed Secret Manager secret ${target.id} through retained cleanup.`,
+          error: 'Remove managed secrets from the desired spec with hv_spec and apply via hv_plan/hv_apply.',
+        };
+      }
+      const deleteResponse = await deleteSecret(token, projectId, identity.secret);
+      if (deleteResponse.status === 404) {
+        return { success: true, message: `Retained Secret Manager secret ${target.id} is already absent.` };
+      }
+      if (!deleteResponse.ok) {
+        const body = (await deleteResponse.text()).slice(0, 500);
+        return {
+          success: false,
+          message: `Deleting retained Secret Manager secret ${target.id} failed.`,
+          error: `HTTP ${deleteResponse.status}${body ? ` ${body}` : ''}`,
+        };
+      }
+      return { success: true, message: `Deleted retained Secret Manager secret ${target.id}.` };
+    }
+
+    return {
+      success: false,
+      message: `Unsupported Cloud Run retained cleanup resource: ${target.resource}.`,
+    };
+  }
+
   async inspectArtifactResources(
     request: ProviderInspectionRequest
   ): Promise<Record<string, unknown>> {
@@ -2707,10 +3185,153 @@ export class CloudRunAdapter implements
     }
   }
 
+  private isHypervibeManagedLabels(labels?: Record<string, string>): boolean {
+    if (!labels) return false;
+    return (
+      labels['managed-by'] === 'hypervibe'
+      || Boolean(labels['hv-environment'])
+      || Boolean(labels['hv-service'])
+      || Boolean(labels['hv-managed'])
+      || Boolean(labels['hv-project'])
+      || Boolean(labels['infraprint-environment'])
+      || Boolean(labels['infraprint-service'])
+      || Boolean(labels['infraprint-managed'])
+    );
+  }
+
+  private isHypervibeManagedCloudRunService(service: CloudRunService): boolean {
+    return this.isHypervibeManagedLabels(service.labels);
+  }
+
+  private isHypervibeManagedArtifactRepository(repository: ArtifactRepository, repositoryName: string): boolean {
+    return repositoryName === 'hypervibe' || this.isHypervibeManagedLabels(repository.labels);
+  }
+
+  private isHypervibeManagedSecret(labels?: Record<string, string>): boolean {
+    return this.isHypervibeManagedLabels(labels);
+  }
+
+  private cloudRunServiceIdentity(name: string): { location: string; service: string } | null {
+    if (!this.credentials) return null;
+    const match = /^projects\/([^/]+)\/locations\/([^/]+)\/services\/([^/]+)$/.exec(name);
+    if (!match || match[1] !== this.credentials.projectId) return null;
+    const location = match[2];
+    const service = match[3];
+    if (!location || !service) return null;
+    return { location, service };
+  }
+
+  private secretIdentity(name: string, projectNumber?: string): { secret: string } | null {
+    if (!this.credentials) return null;
+    const match = /^projects\/([^/]+)\/secrets\/([^/]+)$/.exec(name);
+    if (!match) return null;
+    const projectSegment = match[1];
+    const secret = match[2];
+    if (!projectSegment || !secret) return null;
+    if (projectSegment !== this.credentials.projectId && (!projectNumber || projectSegment !== projectNumber)) {
+      return null;
+    }
+    return { secret };
+  }
+
+  private inspectedCloudRunService(service: CloudRunService): Record<string, unknown> {
+    if (!this.credentials) throw new Error('Not connected. Call connect() first.');
+    const identity = this.cloudRunServiceIdentity(service.name);
+    if (!identity) throw new Error(`Cloud Run returned an invalid service identity: ${service.name}`);
+    const managedByHypervibe = this.isHypervibeManagedCloudRunService(service);
+    return {
+      id: service.name,
+      name: identity.service,
+      providerScope: {
+        projectId: this.credentials.projectId,
+        location: identity.location,
+      },
+      url: service.uri ?? null,
+      ingress: service.ingress ?? null,
+      minInstanceCount: service.template?.scaling?.minInstanceCount ?? service.scaling?.minInstanceCount ?? null,
+      maxInstanceCount: service.template?.scaling?.maxInstanceCount ?? service.scaling?.maxInstanceCount ?? null,
+      gpu: service.template?.nodeSelector?.accelerator ?? null,
+      managedByHypervibe,
+      cleanupSupported: !managedByHypervibe,
+    };
+  }
+
+  private inspectedSecret(secret: SecretManagerSecret, secretId: string): Record<string, unknown> {
+    if (!this.credentials) throw new Error('Not connected. Call connect() first.');
+    const managedByHypervibe = this.isHypervibeManagedSecret(secret.labels);
+    return {
+      id: `projects/${this.credentials.projectId}/secrets/${secretId}`,
+      name: secretId,
+      providerScope: {
+        projectId: this.credentials.projectId,
+      },
+      createTime: secret.createTime ?? null,
+      managedByHypervibe,
+      cleanupSupported: !managedByHypervibe,
+    };
+  }
+
+  private async waitForGcpRegionalOperation(
+    token: string,
+    apiBaseUrl: string,
+    serviceLabel: string,
+    operation: ArtifactRegistryOperation,
+    location: string
+  ): Promise<void> {
+    if (!this.credentials) throw new Error('Not connected. Call connect() first.');
+    const { projectId } = this.credentials;
+    const operationName = operation.name;
+    const match = operationName
+      ? /^projects\/([^/]+)\/locations\/([^/]+)\/operations\/([^/]+)$/.exec(operationName)
+      : null;
+    if (!operationName || !match || match[2] !== location || !match[3]) {
+      throw new Error(`${serviceLabel} retained deletion response did not include a trackable operation identity.`);
+    }
+    const projectSegment = match[1];
+    if (projectSegment !== projectId) {
+      const projectNumber = /^[1-9]\d*$/.test(projectSegment ?? '')
+        ? await readGcpProjectNumber(token, projectId)
+        : undefined;
+      if (!projectNumber || projectSegment !== projectNumber) {
+        throw new Error(`${serviceLabel} retained deletion operation belongs to a different project.`);
+      }
+    }
+
+    const pollDelayMs = Math.max(0, Number(process.env.HYPERVIBE_RETAINED_DELETE_DELAY_MS ?? 1000));
+    let current = operation;
+    for (let attempt = 0; attempt < 60; attempt++) {
+      if (current.name !== operationName) {
+        throw new Error(`${serviceLabel} retained deletion operation status returned a different operation identity.`);
+      }
+      if (current.done) {
+        if (current.error) {
+          throw new Error(
+            `${serviceLabel} retained deletion operation failed: ${current.error.status ?? current.error.code ?? 'unknown'} ${current.error.message ?? ''}`.trim()
+          );
+        }
+        return;
+      }
+      if (pollDelayMs > 0) {
+        await new Promise((resolve) => setTimeout(resolve, pollDelayMs));
+      }
+      const response = await fetch(`${apiBaseUrl}/${operationName}`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (!response.ok) {
+        const text = (await response.text()).slice(0, 500);
+        throw new Error(`${serviceLabel} retained deletion operation status check failed: ${response.status}${text ? ` ${text}` : ''}`);
+      }
+      current = await response.json() as ArtifactRegistryOperation;
+    }
+
+    throw new Error(`${serviceLabel} retained deletion operation did not finish before timeout`);
+  }
+
   private inspectedArtifactRepository(repository: ArtifactRepository): Record<string, unknown> {
     if (!this.credentials) throw new Error('Not connected. Call connect() first.');
     const identity = this.artifactRepositoryIdentity(repository.name);
     if (!identity) throw new Error(`Artifact Registry returned an invalid repository identity: ${repository.name}`);
+    const managedByHypervibe = this.isHypervibeManagedArtifactRepository(repository, identity.repository);
     return {
       id: repository.name,
       name: this.lastPathSegment(repository.name) ?? repository.name,
@@ -2724,7 +3345,8 @@ export class CloudRunAdapter implements
       createTime: repository.createTime ?? null,
       updateTime: repository.updateTime ?? null,
       sizeBytes: repository.sizeBytes ?? null,
-      cleanupSupported: true,
+      managedByHypervibe,
+      cleanupSupported: !managedByHypervibe,
     };
   }
 
@@ -3619,10 +4241,18 @@ providerRegistry.register({
     return adapter;
   },
   inspection: {
-    resources: ['environment', 'artifact'],
+    resources: ['environment', 'service', 'artifact', 'secret'],
     defaultResource: 'environment',
     selectors: {
       environment: { mode: 'environment-forensics', required: ['project', 'env'], optional: ['scope', 'region', 'limit'], list: true },
+      service: {
+        mode: 'provider-resource',
+        optional: ['project', 'scope', 'id', 'name', 'region', 'limit'],
+        mutuallyExclusive: [['id', 'name']],
+        list: true,
+        scopeKeys: ['projectId', 'location'],
+        collectionKey: 'services',
+      },
       artifact: {
         mode: 'provider-resource',
         optional: ['project', 'scope', 'id', 'name', 'region', 'limit'],
@@ -3631,9 +4261,25 @@ providerRegistry.register({
         scopeKeys: ['projectId', 'location'],
         collectionKey: 'artifacts',
       },
+      secret: {
+        mode: 'provider-resource',
+        optional: ['project', 'scope', 'id', 'name', 'limit'],
+        mutuallyExclusive: [['id', 'name']],
+        list: true,
+        scopeKeys: ['projectId'],
+        collectionKey: 'secrets',
+      },
     },
-    inspect: (adapter, request) => request.resource === 'artifact'
-      ? (adapter as CloudRunAdapter).inspectArtifactResources(request)
-      : (adapter as CloudRunAdapter).inspectEnvironmentResources(request),
+    inspect: (adapter, request) => {
+      const cloudRun = adapter as CloudRunAdapter;
+      if (request.resource === 'service') return cloudRun.inspectServiceResources(request);
+      if (request.resource === 'artifact') return cloudRun.inspectArtifactResources(request);
+      if (request.resource === 'secret') return cloudRun.inspectSecretResources(request);
+      return cloudRun.inspectEnvironmentResources(request);
+    },
+  },
+  retainedCleanup: {
+    resources: ['service', 'artifact', 'secret'],
+    destroy: (adapter, target) => (adapter as CloudRunAdapter).destroyRetainedResource(target),
   },
 });

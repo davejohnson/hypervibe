@@ -1041,13 +1041,13 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
           hint: pending.length ? 'Review the saved plan, apply it, then run this domain-adoption plan again.' : 'The existing hosting attachment and its traffic DNS are verified.',
           next: pending.length ? ['hv_apply'] : [] });
       }
-      if (cloudRunEnvironment && !repositoryOnly && scope !== undefined && scope !== 'full' && scope !== 'infrastructure' && scope !== 'teardown') {
+      if (cloudRunEnvironment && !repositoryOnly && scope !== undefined && scope !== 'full' && scope !== 'infrastructure' && scope !== 'teardown' && scope !== 'retained-cleanup') {
         return invalidCall(`scope="${scope}" is not supported for Cloud Run environments. Run hv_plan without scope to review OpenTofu infrastructure.`, { next: ['hv_plan'] });
       }
       // AWS and Azure plan through the engine by default too; their other scopes keep their own planners.
       const otherEngineDefault = !cloudRunEnvironment && isEngineManaged(routingSpec?.spec.environments[routingEnvironment])
         && (scope === undefined || scope === 'full');
-      if (scope === 'infrastructure' || scope === 'teardown' || otherEngineDefault || (cloudRunEnvironment && !repositoryOnly)) {
+      if (scope === 'infrastructure' || scope === 'teardown' || otherEngineDefault || (cloudRunEnvironment && !repositoryOnly && scope !== 'retained-cleanup')) {
         const supplied = [services, envVars, envFile, includeEnvFile, secretRefs, intent].some((value) => value !== undefined);
         if (supplied) return invalidCall(scope === 'teardown'
           ? 'OpenTofu teardown planning takes only project, env, scope and deleteFinalSnapshot.'

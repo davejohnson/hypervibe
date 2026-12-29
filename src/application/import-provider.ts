@@ -8,6 +8,9 @@ import {
   parseUnresolvedDatastoreMutation,
 } from '../domain/ports/database.port.js';
 import { findActiveDatastoreBindingConflict } from './active-datastore-binding.js';
+import { SpecStore } from '../domain/spec/spec.store.js';
+import { parseGitHubRepoFromRemote } from '../lib/git-remote.js';
+import { gcpConnectionScope } from '../domain/services/gcp-environment-target.js';
 
 export interface ImportProviderInput {
   provider: string;
@@ -60,9 +63,20 @@ async function retainResourceCleanup(
     });
   }
 
+  let scope: string | undefined;
+  if (provider === 'cloudrun') {
+    const hosting = new SpecStore().getForInspection(project)?.spec.environments[environment.name]?.hosting;
+    const gcpProjectId = hosting?.provider === 'cloudrun' ? hosting.gcpProjectId : undefined;
+    const repository = parseGitHubRepoFromRemote(project.gitRemoteUrl);
+    if (gcpProjectId && repository) {
+      scope = gcpConnectionScope(repository, gcpProjectId);
+    }
+  }
+
   const forensic = await inspectProvider(ctx, {
     provider,
     project: project.name,
+    ...(scope ? { scope } : {}),
     resource,
     id: externalId,
     region: input.region,
