@@ -23,18 +23,9 @@ func main() {
 }
 
 func run(ctx context.Context, args []string, in io.Reader, out io.Writer) (int, error) {
-	var commands []core.ReadCommand
-	names := make(map[string]bool)
-	for _, build := range []func() (core.ReadCommand, error){core.Inspect, core.Spec} {
-		cmd, err := build()
-		if err != nil {
-			return 1, fmt.Errorf("prepare read command: %w", err)
-		}
-		if names[cmd.Name] {
-			return 1, fmt.Errorf("duplicate command %q", cmd.Name)
-		}
-		names[cmd.Name] = true
-		commands = append(commands, cmd)
+	commands, err := core.ReadCommands()
+	if err != nil {
+		return 1, err
 	}
 	if len(args) == 0 || len(args) == 1 && args[0] == "mcp" {
 		if err := serve(ctx, commands); err != nil {

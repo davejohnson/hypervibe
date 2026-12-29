@@ -25,24 +25,29 @@ function snapshot() {
   });
 }
 
-async function inspect(input = {}) {
+async function call(name, input) {
   const before = snapshot();
-  const cli = spawnSync(command, ['inspect', '--input', '-', '--json'], {
+  const cli = spawnSync(command, [name, '--input', '-', '--json'], {
     cwd: dir, env, input: JSON.stringify(input), encoding: 'utf8', timeout: 15_000,
   });
   if (cli.error) throw cli.error;
   const result = JSON.parse(cli.stdout);
   assert.equal(cli.status, result.ok ? 0 : 1, cli.stderr);
-  const mcp = await client.callTool({ name: 'hv_inspect', arguments: input });
+  const mcp = await client.callTool({ name: 'hv_' + name, arguments: input });
   assert.deepEqual(mcp.structuredContent, result);
   assert.equal(mcp.isError ?? false, !result.ok);
+  assert.doesNotMatch(cli.stdout + cli.stderr + JSON.stringify(mcp), /fixture-secret|untrusted-marker|sk-proj-|_ghp_|SG\./);
+  assert.deepEqual(snapshot(), before, 'inspection changed SQLite files or permissions');
+  return { result, mcp };
+}
+
+async function inspect(input = {}) {
+  const { result, mcp } = await call('inspect', input);
   for (const provider of result.data?.providers ?? []) {
     for (const { scope, status } of provider.connections) {
       assert(mcp.content.some(item => item.text?.includes(`${scope ?? 'global'} · saved status ${status}`)));
     }
   }
-  assert.doesNotMatch(cli.stdout + cli.stderr + JSON.stringify(mcp), /fixture-secret|untrusted-marker|sk-proj-|_ghp_|SG\./);
-  assert.deepEqual(snapshot(), before, 'inspection changed SQLite files or permissions');
   return result;
 }
 
@@ -152,6 +157,9 @@ try {
     await blocked();
     SqliteAdapter.resetInstance();
   }
+  writeFileSync(file, base);
+  const { checkRuns } = await import('./runs.mjs');
+  await checkRuns(initializeDatabase(file).getDb(), client, call);
 } finally {
   SqliteAdapter.resetInstance();
   await client.close();

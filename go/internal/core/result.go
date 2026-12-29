@@ -141,7 +141,11 @@ func (r Result) Text() (string, error) {
 		}
 		return strings.Join(lines, "\n"), nil
 	}
-	return r.Data.text(), nil
+	text := r.Data.text()
+	if r.AgentInstruction != nil {
+		text += "\n" + r.AgentInstruction.Message
+	}
+	return text, nil
 }
 
 func (c catalog) text() string {

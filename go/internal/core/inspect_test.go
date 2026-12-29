@@ -6,12 +6,14 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/davejohnson/hypervibe/go/internal/state"
 )
 
 func candidate(t *testing.T) ReadCommand {
 	t.Helper()
 	t.Setenv("HYPERVIBE_DATA_DIR", t.TempDir())
-	cmd, err := Inspect()
+	cmd, err := inspect(state.NewReader())
 	if err != nil {
 		t.Fatal(err)
 	}
