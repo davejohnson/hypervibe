@@ -11,7 +11,7 @@ import { adapterFactory } from './adapter.factory.js';
 
 const serviceRepo = new ServiceRepository();
 
-type HealthCheckResult = {
+export type HealthCheckResult = {
   name: string;
   url: string;
   ok: boolean;
@@ -331,6 +331,89 @@ function parseJsonPreview(text: string, contentType: string | null): unknown | u
     return JSON.parse(trimmed);
   } catch {
     return undefined;
+  }
+}
+
+export type PrivateCloudRunHealthAuthResult =
+  | { ok: true; headers: Record<string, string> }
+  | { ok: false; error: string };
+
+type IdTokenProviderAdapter = {
+  engineIdToken: (audience: string) => Promise<string>;
+};
+
+function hasEngineIdToken(adapter: unknown): adapter is IdTokenProviderAdapter {
+  return (
+    typeof adapter === 'object'
+    && adapter !== null
+    && 'engineIdToken' in adapter
+    && typeof adapter.engineIdToken === 'function'
+  );
+}
+
+/**
+ * Mints a short-lived Google OIDC identity token for authenticated health checks
+ * against private (`public: false`, non-IAP) Cloud Run web services.
+ * Never falls back to unauthenticated requests.
+ */
+export async function resolvePrivateCloudRunHealthAuth(params: {
+  project: Project;
+  environment: Environment;
+  baseUrl: string;
+}): Promise<PrivateCloudRunHealthAuthResult> {
+  let audience: string;
+  try {
+    const parsed = new URL(params.baseUrl);
+    if (parsed.protocol !== 'https:') {
+      return {
+        ok: false,
+        error: 'Private Cloud Run OIDC identity tokens can only be sent to https:// service URLs.',
+      };
+    }
+    audience = parsed.origin;
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    return {
+      ok: false,
+      error: `Private Cloud Run health check could not parse service URL for OIDC identity token audience: ${message}`,
+    };
+  }
+
+  const resolved = await adapterFactory.getProviderAdapter('cloudrun', params.project, undefined, {
+    environment: params.environment,
+  });
+  if (!resolved.success || !resolved.adapter) {
+    const detail = resolved.error ? ` ${resolved.error}` : '';
+    return {
+      ok: false,
+      error: `Private Cloud Run health check could not mint an OIDC identity token: no verified Google Cloud connection is available.${detail}`,
+    };
+  }
+  if (!hasEngineIdToken(resolved.adapter)) {
+    return {
+      ok: false,
+      error: 'Private Cloud Run health check could not mint an OIDC identity token: the Cloud Run adapter does not support OIDC identity tokens.',
+    };
+  }
+
+  try {
+    const idToken = await resolved.adapter.engineIdToken(audience);
+    if (!idToken.trim()) {
+      return {
+        ok: false,
+        error: 'Private Cloud Run health check received an empty OIDC identity token.',
+      };
+    }
+    return {
+      ok: true,
+      headers: { Authorization: `Bearer ${idToken}` },
+    };
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    return {
+      ok: false,
+      error: `Private Cloud Run health check failed to mint an OIDC identity token: ${message}`,
+    };
   }
 }
 

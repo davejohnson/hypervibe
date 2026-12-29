@@ -23,8 +23,10 @@ import {
   normalizeBaseUrl,
   joinUrl,
   resolveServiceBaseUrl,
+  resolvePrivateCloudRunHealthAuth,
   runHttpCheck,
   collectProjectDeploymentHealth,
+  type HealthCheckResult,
 } from '../domain/services/health.service.js';
 import type { CommandContext } from '../application/context.js';
 import { projectField, envField } from './schemas.js';
@@ -382,6 +384,7 @@ export function registerHvObservabilityTools(commands: CommandRegistrar, ctx: Co
       let resolvedProject: ReturnType<CommandContext['resolveProjectOrThrow']> | undefined;
       let resolvedEnvironment: Environment | undefined;
       let resolvedEnvironmentSpec: EnvironmentSpec | undefined;
+      let resolvedDesiredService: EnvironmentSpec['services'][string] | undefined;
       let projectSpec: ProjectSpec | null = null;
 
       if (url) {
@@ -406,6 +409,7 @@ export function registerHvObservabilityTools(commands: CommandRegistrar, ctx: Co
         if (!storedService && !desiredService) {
           throw new HvError('NOT_FOUND', `Service not found: ${resolvedName}`);
         }
+        resolvedDesiredService = desiredService;
         resolvedService = resolvedName;
         if (publicEndpointOnly && (!desiredService || desiredService.workloadKind !== 'web' || desiredService.public === false)) {
           throw new HvError('NOT_FOUND', 'No public web service with that name.');
@@ -461,16 +465,61 @@ export function registerHvObservabilityTools(commands: CommandRegistrar, ctx: Co
         }
       }
 
-      const check = baseUrl ? await runHttpCheck({
-        name: 'health',
-        url: joinUrl(baseUrl, healthPath ?? '/'),
-        method: 'GET',
-        timeoutMs,
-        followRedirects: false,
-        expectedStatusMin: 200,
-        expectedStatusMax: 399,
-        bodyPreviewBytes: 2048,
-      }) : undefined;
+      const hostingProvider = resolvedEnvironment
+        ? detectProviderName(
+          resolvedEnvironmentSpec?.hosting.provider ?? resolvedProject?.defaultPlatform,
+          (resolvedEnvironment.platformBindings as { provider?: string }).provider
+        )
+        : undefined;
+      const requiresPrivateCloudRunOidc = Boolean(
+        !url
+        && !publicEndpointOnly
+        && baseUrl
+        && resolvedProject
+        && resolvedEnvironment
+        && hostingProvider === 'cloudrun'
+        && resolvedDesiredService?.public === false
+        && !resolvedDesiredService.gcpIap
+      );
+
+      let check: HealthCheckResult | undefined;
+      let privateAuthFailed = false;
+      if (baseUrl) {
+        const checkUrl = joinUrl(baseUrl, healthPath ?? '/');
+        let checkHeaders: Record<string, string> | undefined;
+        if (requiresPrivateCloudRunOidc && resolvedProject && resolvedEnvironment) {
+          const auth = await resolvePrivateCloudRunHealthAuth({
+            project: resolvedProject,
+            environment: resolvedEnvironment,
+            baseUrl,
+          });
+          if (!auth.ok) {
+            privateAuthFailed = true;
+            check = {
+              name: 'health',
+              url: checkUrl,
+              ok: false,
+              latencyMs: 0,
+              error: auth.error,
+            };
+          } else {
+            checkHeaders = auth.headers;
+          }
+        }
+        if (!check) {
+          check = await runHttpCheck({
+            name: 'health',
+            url: checkUrl,
+            method: 'GET',
+            timeoutMs,
+            followRedirects: false,
+            expectedStatusMin: 200,
+            expectedStatusMax: 399,
+            bodyPreviewBytes: 2048,
+            ...(checkHeaders ? { headers: checkHeaders } : {}),
+          });
+        }
+      }
 
       if (publicEndpointOnly && check) {
         const { ok, status, latencyMs, url: checkedUrl } = check;
@@ -507,7 +556,9 @@ export function registerHvObservabilityTools(commands: CommandRegistrar, ctx: Co
         },
         {
           hint: check && !check.ok
-            ? 'Check hv_logs source="service" errorsOnly=true for the failing service.'
+            ? privateAuthFailed
+              ? 'Verify the Google Cloud connection and deploy/runtime service account IAM roles (roles/iam.serviceAccountTokenCreator and roles/run.invoker) with hv_connections.'
+              : 'Check hv_logs source="service" errorsOnly=true for the failing service.'
             : deploymentFailure
               ? `Latest deployment failure: ${deploymentFailure.environment}/${deploymentFailure.service} on ${deploymentFailure.provider} (${deploymentFailure.status}). Inspect that environment with hv_logs source="deployments" and source="build" where supported.`
               : undefined,

@@ -1110,4 +1110,250 @@ describe('hv_health', () => {
     expect(result.hint).toContain('production/web');
     await t.close();
   });
+
+  it('authenticates private Cloud Run web service checks with an OIDC identity token without leaking the token', async () => {
+    const request = vi.fn(async (_input: string | URL, init?: RequestInit) => {
+      const headers = new Headers(init?.headers);
+      expect(headers.get('authorization')).toBe('Bearer secret-oidc-token-123');
+      return new Response(JSON.stringify({ status: 'ok' }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    });
+    vi.stubGlobal('fetch', request);
+    const project = new ProjectRepository().create({
+      name: 'private-cloudrun-health',
+      defaultPlatform: 'cloudrun',
+    });
+    const serviceUrl = 'https://transcoder-7aae2f0da4-ccwf67k3ja-uc.a.run.app';
+    new EnvironmentRepository().create({
+      projectId: project.id,
+      name: 'staging',
+      platformBindings: {
+        provider: 'cloudrun',
+        projectId: 'sequence-papercut-stg',
+        environmentId: 'us-central1',
+        services: {
+          transcoder: { serviceId: 'transcoder-7aae2f0da4', url: serviceUrl },
+        },
+      },
+    });
+    new SpecStore().replace(project, projectSpecSchema.parse({
+      version: 1,
+      project: project.name,
+      environments: {
+        staging: {
+          hosting: { provider: 'cloudrun', gcpProjectId: 'sequence-papercut-stg', region: 'us-central1' },
+          services: {
+            transcoder: { workloadKind: 'web', public: false, healthCheckPath: '/health' },
+          },
+        },
+      },
+    }));
+    const engineIdToken = vi.fn(async () => 'secret-oidc-token-123');
+    vi.spyOn(adapterFactory, 'getProviderAdapter').mockResolvedValue({
+      success: true,
+      adapter: {
+        name: 'cloudrun',
+        engineIdToken,
+        getDeployStatus: async () => ({ status: 'deployed' }),
+      } as never,
+    });
+
+    const t = await makeClient();
+    try {
+      const result = await t.call('hv_health', {
+        project: project.name,
+        env: 'staging',
+        service: 'transcoder',
+      });
+      expect(result.ok).toBe(true);
+      expect(engineIdToken).toHaveBeenCalledTimes(1);
+      expect(engineIdToken).toHaveBeenCalledWith(serviceUrl);
+      expect(request).toHaveBeenCalledTimes(1);
+      expect(String(request.mock.calls[0]?.[0])).toBe(`${serviceUrl}/health`);
+      expect(result.data.check.ok).toBe(true);
+      expect(result.data.check.status).toBe(200);
+      expect(JSON.stringify(result)).not.toContain('secret-oidc-token-123');
+    } finally {
+      await t.close();
+    }
+  });
+
+  it('fails loudly without calling the endpoint unauthenticated when OIDC token minting fails for a private Cloud Run service', async () => {
+    const request = vi.fn(async () => new Response('forbidden', { status: 403 }));
+    vi.stubGlobal('fetch', request);
+    const project = new ProjectRepository().create({
+      name: 'private-cloudrun-health-fail',
+      defaultPlatform: 'cloudrun',
+    });
+    const serviceUrl = 'https://transcoder-fail-uc.a.run.app';
+    new EnvironmentRepository().create({
+      projectId: project.id,
+      name: 'staging',
+      platformBindings: {
+        provider: 'cloudrun',
+        projectId: 'sequence-papercut-stg',
+        environmentId: 'us-central1',
+        services: {
+          transcoder: { serviceId: 'transcoder-fail', url: serviceUrl },
+        },
+      },
+    });
+    new SpecStore().replace(project, projectSpecSchema.parse({
+      version: 1,
+      project: project.name,
+      environments: {
+        staging: {
+          hosting: { provider: 'cloudrun', gcpProjectId: 'sequence-papercut-stg', region: 'us-central1' },
+          services: {
+            transcoder: { workloadKind: 'web', public: false, healthCheckPath: '/health' },
+          },
+        },
+      },
+    }));
+    const engineIdToken = vi.fn(async () => {
+      throw new Error('could not mint OIDC identity token for private health check (HTTP 403).');
+    });
+    vi.spyOn(adapterFactory, 'getProviderAdapter').mockResolvedValue({
+      success: true,
+      adapter: {
+        name: 'cloudrun',
+        engineIdToken,
+        getDeployStatus: async () => ({ status: 'deployed' }),
+      } as never,
+    });
+
+    const t = await makeClient();
+    try {
+      const result = await t.call('hv_health', {
+        project: project.name,
+        env: 'staging',
+        service: 'transcoder',
+      });
+      expect(result.ok).toBe(true);
+      expect(request).not.toHaveBeenCalled();
+      expect(result.data.check.ok).toBe(false);
+      expect(result.data.check.status).toBeUndefined();
+      expect(result.data.check.error).toContain('OIDC identity token');
+      expect(result.data.check.error).toContain('HTTP 403');
+      expect(result.hint).toContain('hv_connections');
+    } finally {
+      await t.close();
+    }
+  });
+
+  it('never mints or attaches a Cloud Run OIDC token for explicit url checks', async () => {
+    const request = vi.fn(async (_input: string | URL, init?: RequestInit) => {
+      const headers = new Headers(init?.headers);
+      expect(headers.get('authorization')).toBeNull();
+      return new Response('ok', { status: 200 });
+    });
+    vi.stubGlobal('fetch', request);
+    const project = new ProjectRepository().create({
+      name: 'explicit-url-no-oidc',
+      defaultPlatform: 'cloudrun',
+    });
+    new EnvironmentRepository().create({
+      projectId: project.id,
+      name: 'staging',
+      platformBindings: {
+        provider: 'cloudrun',
+        projectId: 'sequence-papercut-stg',
+        environmentId: 'us-central1',
+        services: {
+          transcoder: { serviceId: 'transcoder', url: 'https://transcoder-uc.a.run.app' },
+        },
+      },
+    });
+    new SpecStore().replace(project, projectSpecSchema.parse({
+      version: 1,
+      project: project.name,
+      environments: {
+        staging: {
+          hosting: { provider: 'cloudrun', gcpProjectId: 'sequence-papercut-stg', region: 'us-central1' },
+          services: {
+            transcoder: { workloadKind: 'web', public: false, healthCheckPath: '/health' },
+          },
+        },
+      },
+    }));
+    const adapterSpy = vi.spyOn(adapterFactory, 'getProviderAdapter');
+
+    const t = await makeClient();
+    try {
+      const result = await t.call('hv_health', {
+        url: 'https://transcoder-uc.a.run.app/health',
+        project: project.name,
+        env: 'staging',
+        service: 'transcoder',
+      });
+      expect(result.ok).toBe(true);
+      expect(result.data.check.ok).toBe(true);
+      expect(adapterSpy).not.toHaveBeenCalled();
+      expect(request).toHaveBeenCalledTimes(1);
+    } finally {
+      await t.close();
+    }
+  });
+
+  it('does not mint a Cloud Run service-audience OIDC token for gcpIap-protected private services', async () => {
+    const request = vi.fn(async (_input: string | URL, init?: RequestInit) => {
+      const headers = new Headers(init?.headers);
+      expect(headers.get('authorization')).toBeNull();
+      return new Response('redirect', { status: 302 });
+    });
+    vi.stubGlobal('fetch', request);
+    const project = new ProjectRepository().create({
+      name: 'iap-cloudrun-health',
+      defaultPlatform: 'cloudrun',
+    });
+    new EnvironmentRepository().create({
+      projectId: project.id,
+      name: 'staging',
+      platformBindings: {
+        provider: 'cloudrun',
+        projectId: 'sequence-papercut-stg',
+        environmentId: 'us-central1',
+        services: {
+          admin: { serviceId: 'admin', url: 'https://admin-uc.a.run.app' },
+        },
+      },
+    });
+    new SpecStore().replace(project, projectSpecSchema.parse({
+      version: 1,
+      project: project.name,
+      environments: {
+        staging: {
+          hosting: { provider: 'cloudrun', gcpProjectId: 'sequence-papercut-stg', region: 'us-central1' },
+          services: {
+            admin: { workloadKind: 'web', public: false, gcpIap: true, healthCheckPath: '/health' },
+          },
+        },
+      },
+    }));
+    const engineIdToken = vi.fn(async () => 'should-not-be-called');
+    vi.spyOn(adapterFactory, 'getProviderAdapter').mockResolvedValue({
+      success: true,
+      adapter: {
+        name: 'cloudrun',
+        engineIdToken,
+        getDeployStatus: async () => ({ status: 'deployed' }),
+      } as never,
+    });
+
+    const t = await makeClient();
+    try {
+      const result = await t.call('hv_health', {
+        project: project.name,
+        env: 'staging',
+        service: 'admin',
+      });
+      expect(result.ok).toBe(true);
+      expect(engineIdToken).not.toHaveBeenCalled();
+      expect(request).toHaveBeenCalledTimes(1);
+    } finally {
+      await t.close();
+    }
+  });
 });
