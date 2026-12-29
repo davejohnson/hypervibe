@@ -151,6 +151,26 @@ failed, with `interrupted` set to true. Every non-success status tells the
 agent to stop and report. The candidate cannot verify cloud outcomes, mark a
 run interrupted, wait for changes or restart an operation.
 
+### Checking encrypted credentials
+
+Only the [compatibility test](../../go/internal/state/credentials_integration_test.go)
+selects encrypted connection and sign-in records. The Go CLI and MCP server
+still read connection metadata only. Neither command opens the local key.
+
+The [TypeScript fixture](../../test/runtime/credentials.mjs) uses the shipping
+secret store and repositories in a temporary home with freshly generated
+synthetic data. It runs once with a private key file and once with an injected
+key. Go reads a SQLite snapshot and compares the authenticated JSON with the
+original input. A fresh TypeScript process then reopens the unchanged database
+and checks both the original records and new copies sealed in memory by the Go
+test. The test also checks that another operator's key cannot open the records.
+
+The reader accepts the existing SecretBox format and bounds each base64
+record at 1 MiB. A nonblank override takes precedence. Missing, malformed or
+unsafe keys stop the read. Go never generates a replacement key or changes
+permissions. This checks file and message compatibility only. It does not
+test live credentials, select an account, renew sessions or migrate a store.
+
 ## Check both interfaces
 
 Run the [packaged test](../../src/__tests__/packaged-mcp.test.ts) with the
@@ -189,6 +209,7 @@ With repository dependencies and the candidate built, run
 ```sh
 node node_modules/typescript/bin/tsc -p tsconfig.build.json --noCheck --declaration false --declarationMap false --sourceMap false --outDir .build/runtime-source
 cp package.json .build/package.json
+go -C go test -race -count=1 -tags=integration ./...
 node test/runtime/sqlite.mjs .build/hypervibe
 node test/runtime/project.mjs .build/hypervibe
 ```
@@ -200,12 +221,10 @@ node test/runtime/project.mjs .build/hypervibe
    [Go check](../../.github/workflows/go-contract.yml) runs the shared
    contract, `go vet` and race-enabled tests on changes to the candidate
    and its test inputs. Keep the candidate out of installers.
-2. **Existing projects.** Connection discovery, checkout summaries and run
-   receipts now exercise SQLite history, specs and repository bindings. Next
-   check credential compatibility with synthetic encrypted data. Prove that
-   corrupt, unknown and ambiguous state stops safely. Test upgrades and returning
-   to the old executable before enabling writes. Preserve access for a second
-   operator with their own credentials.
+2. **Existing projects.** Connection discovery, checkout summaries, run
+   receipts and synthetic credentials now exercise SQLite history, specs and
+   repository bindings. Before enabling writes, test upgrades and returning
+   to the old executable with unchanged app files and separate operator keys.
 3. **Plans and execution.** Compare action sets, dependencies, costs, approvals
    and blockers on identical recorded observations. Keep private pinned OpenTofu.
    Test zero writes for a no-op, exact reviewed artifacts, duplicate requests,
