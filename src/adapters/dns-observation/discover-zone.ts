@@ -130,6 +130,22 @@ async function listZones(provider: DnsProvider, name: string, material: Material
   return candidates;
 }
 
+/** A pre-delegated Google domain could start serving an empty zone on creation. */
+export async function outsideGoogleDns(name: string) {
+  const signal = AbortSignal.timeout(12_000);
+  const result = await publicDelegation(name, signal);
+  check(result?.name === name && result.names.length && !result.names.some(ns => ns.endsWith('.googledomains.com')));
+  const parent = name.slice(name.indexOf('.') + 1);
+  const client = new PublicDnsClient();
+  const response = await client.queryRecords(parent, 2, signal);
+  check(response.status === 'known' && response.code === 0);
+  const hosts = canonicalNameservers(response.answers.filter(row => row.type === 2 && normalizeDnsName(row.name) === parent).map(row => row.data));
+  check(hosts.length >= 2);
+  const answers = await Promise.all(hosts.slice(0, 2).map(host => client.referral(name, host, signal)));
+  check(answers.every(list => canonicalNameservers(list).join(',') === result.names.join(',')));
+  return result.names;
+}
+
 /** Inventory only. A matching zone is not a delegation or a DNS connection. */
 export async function inspectGoogleDnsZone(projectId: string, name: string, token: string) {
   const signal = AbortSignal.timeout(30_000);

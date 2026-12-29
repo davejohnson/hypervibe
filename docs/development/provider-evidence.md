@@ -29,8 +29,11 @@ cloud authentication, successful import/apply, propagation, certificates or nati
 absence after a live teardown. Installed live profile requirements are described
 in [provider conformance](../provider-conformance.md); no live pass is asserted here.
 
-Only existing explicitly selected zones are supported by the configuration.
-Zone creation, DNSSEC signing, registrar DS/delegation changes and automatic CAA
+Record plans require existing explicitly selected zones. Separate Google
+project setup can create one empty public zone. Google provider 8.9.0 validated
+and planned one creation offline for a synthetic domain. Browser approval,
+replay and numeric identity checks use fixtures. Live creation is unverified.
+DNSSEC signing, registrar DS/delegation changes and automatic CAA
 security policy mutations are unavailable. Security requirements are observed
 and blocked when unsatisfied or unknown. DNS provider selection does not promote
 the corresponding hosting provider's capability status.

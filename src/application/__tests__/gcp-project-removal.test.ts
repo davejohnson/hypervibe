@@ -21,7 +21,6 @@ vi.mock('../../adapters/db/repositories/connection.repository.js', () => ({ Conn
 vi.mock('../../adapters/db/repositories/audit.repository.js', () => ({ AuditRepository: class { create(entry: { action: string }) { audits.push(entry); } } }));
 vi.mock('../../adapters/secrets/secret-store.js', () => ({ getSecretStore: () => ({ decryptObject: (value: string) => JSON.parse(value) }) }));
 vi.mock('../../domain/services/cloud-prepare.execute.js', () => ({ buildSourceBucketName: (id: string) => `${id}-hv-build-source`, getDefaultAdminAccessToken: vi.fn() }));
-vi.mock('../../domain/services/gcp-project-setup.service.js', () => ({ readGcpBootstrappedProject: vi.fn() }));
 
 const { runGcpProjectRemoval } = await import('../gcp-project-removal.js');
 const { engineStatePaths } = await import('../../adapters/engine/opentofu/workspace.js');
@@ -71,6 +70,7 @@ function run(cloud: Cloud, input: { previewId?: string; confirm?: boolean } = {}
     }
     const match = Object.entries(cloud.lists).find(([part]) => url.includes(part));
     if (match) return typeof match[1] === 'function' ? match[1]() : match[1].clone();
+    if (url.includes('dns.googleapis.com')) return json(200, { kind: 'dns#managedZonesListResponse' });
     return url.includes('recaptcha') || url.includes('apikeys') || url.includes('redis') ? disabled() : json(200, {});
   });
   return runGcpProjectRemoval({ project, gcpProjectId: GCP, ...input }, {
@@ -79,6 +79,24 @@ function run(cloud: Cloud, input: { previewId?: string; confirm?: boolean } = {}
 const untouched = (cloud: Cloud) => { expect(cloud.calls.filter((call) => call.startsWith('DELETE'))).toEqual([]); expect(connections).toHaveLength(4); };
 
 describe('removing a Google project Hypervibe created', () => {
+  it('keeps a recorded DNS zone when the project API is off', async () => {
+    const root = engineStatePaths({ provider: 'gcp', projectId: 'p1', environmentId: GCP, partition: 'project-shared' }, dataDir).root;
+    fs.writeFileSync(path.join(root, 'setup-manifest.json'), JSON.stringify({ contributions: { 'dns-zone-hv-123': {} } }));
+    const cloud = google({ lists: { 'dns.googleapis.com': disabled } });
+    expect(await run(cloud)).toMatchObject({ success: false, status: 'blocked' });
+    untouched(cloud);
+  });
+
+  it('retains a DNS zone even after the app has gone and the project removal was previewed', async () => {
+    const cloud = google({ labels: { 'managed-by': 'hypervibe', 'hv-created-by': 'bootstrap' } });
+    const noLocalRecord = { ok: true, created: false };
+    const preview = await run(cloud, {}, noLocalRecord);
+    expect(preview.success).toBe(true);
+    cloud.lists['dns.googleapis.com'] = json(200, { kind: 'dns#managedZonesListResponse', managedZones: [{ name: 'example', dnsName: 'example.org.' }] });
+    expect(await run(cloud, {}, noLocalRecord)).toMatchObject({ status: 'blocked' });
+    expect(await run(cloud, { previewId: preview.previewId, confirm: true }, noLocalRecord)).toMatchObject({ status: 'blocked' });
+    untouched(cloud);
+  });
   it('refuses a removal preview after changing the project login', async () => {
     const cloud = google();
     const preview = await operatorScope.run(() => ({ project: 'demo', key: 'alice' }), () => run(cloud));

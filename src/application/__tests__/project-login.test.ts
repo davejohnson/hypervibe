@@ -14,6 +14,7 @@ import { SecretStore } from '../../adapters/secrets/secret-store.js';
 import { getDefaultAdminAccessToken } from '../../domain/services/cloud-prepare.execute.js';
 import * as setup from '../../domain/services/gcp-project-setup.service.js';
 import { browserAccessBlocker } from '../google-private-browser.js';
+import { PublicDnsClient } from '../../adapters/dns/public-dns.client.js';
 import { createCommandContext } from '../context.js';
 import { createCommandRegistry } from '../commands.js';
 import { projectGoogleLogin, resetCompletedProjectLogins, withProjectLogin } from '../project-login.js';
@@ -375,15 +376,17 @@ function googleZone() {
     expect(init.signal).toBeDefined();
     if (url.startsWith('https://dns.google/resolve?')) {
       expect(auth).toBeNull();
-      return Response.json({ Status: 0, TC: false, AD: false, CD: false, Question: [{ name: 'example.org.', type: 2 }],
-        Answer: names.map(data => ({ name: 'example.org.', type: 2, data })) });
+      const name = new URL(url).searchParams.get('name') + '.';
+      const hosts = name === 'org.' ? ['ns1.registry.org.', 'ns2.registry.org.'] : names;
+      return Response.json({ Status: 0, TC: false, AD: false, CD: false, Question: [{ name, type: 2 }],
+        Answer: hosts.map(data => ({ name, type: 2, data })) });
     }
     expect(auth).toBe('Bearer token-42-first');
     if (url === 'https://www.googleapis.com/oauth2/v2/userinfo') return Response.json(user);
     if (url === 'https://cloudresourcemanager.googleapis.com/v3/projects/shop-test') return Response.json(project);
     if (url === 'https://serviceusage.googleapis.com/v1/projects/shop-test/services/dns.googleapis.com') return Response.json(service);
-    if (url === base + '/shop-site') return Response.json(zone);
-    if (url.startsWith(base + '?dnsName=example.org.&maxResults=100')) return zones(url);
+    if (url === base + '/' + zone.name) return Response.json(zone);
+    if (['example.org', 'other.org'].some(name => url.startsWith(base + '?dnsName=' + name + '.&maxResults=100'))) return zones(url);
     throw new Error('Unexpected target');
   });
   return { read, signIn, select, project, ctx, shop, zone, names, list, calls, respond, service, user };
@@ -462,7 +465,8 @@ it('refuses Google zone lookup overrides, conflicting targets and changes of acc
 });
 
 function dnsSetup() {
-  const { ctx, shop, signIn, respond, project, service, select, user } = googleZone();
+  vi.spyOn(PublicDnsClient.prototype, 'referral').mockResolvedValue(['ns1.example.net.', 'ns2.example.net.']);
+  const { ctx, shop, signIn, respond, project, service, select, user, zone } = googleZone();
   signIn();
   respond();
   service.state = 'DISABLED';
@@ -485,8 +489,76 @@ function dnsSetup() {
   const prepare = (extra = {}) => commands.execute('hv_connections', {
     project: shop.name, environment: 'test', provider: 'gcp-dns', action: 'prepare', ...extra,
   });
-  return { prepare, service, planId, run, retained, select, user, project };
+  return { prepare, service, planId, run, retained, select, user, project, commands, ctx, shop, respond, zone };
 }
+
+it('isolates an explicitly requested empty Google DNS zone from API enablement, records and releases', async () => {
+  const { commands, shop, service, run, respond, planId, zone } = dnsSetup();
+  const request = { project: shop.name, env: 'test', scope: 'dns-zone' };
+  const plan = (extra = {}) => commands.execute('hv_plan', { ...request, ...extra });
+  service.state = 'ENABLED';
+  respond(() => Response.json({ kind: 'dns#managedZonesListResponse' }));
+  expect(await plan()).toMatchObject({ ok: false });
+  const spec = new SpecStore();
+  const declare = (googleDnsZone: string) => spec.replace(shop, { version: 1, project: shop.name, environments: {
+    test: { hosting: { provider: 'cloudrun', gcpProjectId: 'shop-test' }, googleDnsZone, services: { web: { public: false } } },
+  } });
+  declare('Example.org.');
+  expect(await plan({ services: ['web'] })).toMatchObject({ ok: false });
+  vi.mocked(PublicDnsClient.prototype.referral).mockResolvedValueOnce(['ns-cloud-c1.googledomains.com.', 'ns2.example.net.']);
+  expect(await plan()).toMatchObject({ ok: false });
+  expect(run).not.toHaveBeenCalled();
+  run.mockImplementation(async params => ({ success: true, mode: params.authorization.mode === 'preview' ? 'preview' : 'confirm', planId,
+    actions: Object.values(params.contribution.configuration.resources).map(mapping => ({
+      id: mapping.actionId, type: 'create' as const, resource: { provider: 'gcp', kind: mapping.kind, name: mapping.name },
+      reason: 'missing', verified: true, billable: mapping.billable, requiresConfirm: mapping.requiresConfirm,
+    })) }));
+  const review = await plan();
+  expect(review).toMatchObject({ ok: true, data: { planId, scope: 'dns-zone', environment: 'test', projectId: 'shop-test',
+    actions: [{ type: 'create', billable: true, requiresConfirm: true, resource: { name: 'example.org' } }] } });
+  expect(JSON.stringify(review)).not.toMatch(/token-42-first|renew-user/);
+  const preview = run.mock.calls[0][0];
+  expect(preview.authorizationPolicy).toBe('browser_only');
+  expect(preview.authorization.mode).toBe('preview');
+  const config = preview.contribution.configuration;
+  expect(Object.keys(config.resources)).toEqual([expect.stringMatching(/^google_dns_managed_zone\./)]);
+  const { resource } = JSON.parse(JSON.stringify(config.files['project-setup.tf.json']));
+  expect(Object.keys(resource)).toEqual(['google_dns_managed_zone']);
+  expect(Object.values(resource.google_dns_managed_zone)).toEqual([expect.objectContaining({
+    project: 'shop-test', dns_name: 'example.org.', visibility: 'public', force_destroy: false, lifecycle: { prevent_destroy: true },
+  })]);
+  const apply = (extra = {}) => commands.execute('hv_apply', { project: shop.name, env: 'test', planId, ...extra });
+  expect(await apply({ confirmActions: ['enable'] })).toMatchObject({ ok: false });
+  expect(await apply({ env: 'live', useBrowserApproval: true })).toMatchObject({ ok: false });
+  expect(run).toHaveBeenCalledTimes(1);
+  zone.name = Object.keys(resource.google_dns_managed_zone)[0];
+  run.mockImplementationOnce(async () => {
+    respond();
+    return { success: true, mode: 'confirm', planId };
+  });
+  expect(await apply({ useBrowserApproval: true })).toMatchObject({ ok: true, data: {
+    status: 'verified', zoneId: zone.name, nameservers: ['ns-cloud-c1.googledomains.com', 'ns-cloud-c2.googledomains.com'],
+  } });
+  expect(run.mock.calls[1][0]).toMatchObject({ authenticationScope: preview.authenticationScope, authorization: { mode: 'browser_approval', planId } });
+  respond(() => Response.json({ kind: 'dns#managedZonesListResponse' }));
+  declare('other.org');
+  await apply({ useBrowserApproval: true });
+  expect(run.mock.calls[2][0].authenticationScope).not.toBe(preview.authenticationScope);
+});
+
+it('does not plan a Google DNS purchase for ambiguous or existing zones or disabled services', async () => {
+  const { commands, shop, service, run, respond } = dnsSetup();
+  new SpecStore().replace(shop, { version: 1, project: shop.name, environments: {
+    test: { hosting: { provider: 'cloudrun', gcpProjectId: 'shop-test' }, googleDnsZone: 'example.org', services: { web: {} } },
+  } });
+  const plan = () => commands.execute('hv_plan', { project: shop.name, env: 'test', scope: 'dns-zone' });
+  expect(await plan()).toMatchObject({ ok: false });
+  service.state = 'ENABLED';
+  expect(await plan()).toMatchObject({ ok: false });
+  respond(() => new Response('untrusted', { status: 403 }));
+  expect(await plan()).toMatchObject({ ok: false });
+  expect(run).not.toHaveBeenCalled();
+});
 
 it('reviews only the Cloud DNS API and verifies enablement before reporting success', async () => {
   const { prepare, service, planId, run } = dnsSetup();

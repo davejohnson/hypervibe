@@ -1,4 +1,6 @@
 import { renameEnvironment } from '../application/environment-rename.js';
+import { isValidSetupPlanId } from '../domain/plan/setup-authorization.js';
+import { reviewDnsZone } from '../application/google-dns-setup.js';
 import { transferGitHubRepository } from '../application/github-transfer.js';
 import { recordedVersions, versionDisagreements } from '../domain/spec/software-versions.js';
 import { environmentKey, mapSpecEnvironmentNames, publicSpec } from '../domain/spec/environment-names.js';
@@ -811,7 +813,7 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
       project: projectField,
       env: envField,
       intent: z.enum(['remove']).optional().describe('Requires scope="shared-database".'),
-      scope: z.enum(['full', 'repository', 'pause-autodeploy', 'retained-cleanup', 'secrets', 'backups', 'spend', 'recaptcha', 'recaptcha-install', 'turnstile', 'turnstile-install', 'email-routing', 'domain-redirects', 'infrastructure', 'teardown', 'shared-database', 'domain-adoption', 'domain-handoff']).optional().describe('Plan scope (default full; GCP/AWS/Azure always plan via OpenTofu, alias infrastructure, without releasing code): repository (GitHub files/settings), pause-autodeploy (disable native push deploys), secrets (update delegated secretRefs in managed CI), backups (isolated backup setup), spend (capped AWS/GCP billing report), recaptcha / recaptcha-install, turnstile / turnstile-install, email-routing (Cloudflare Email Routing), domain-redirects (Cloudflare canonical redirects), domain-adoption (import existing DNS), domain-handoff (move adopted domain), teardown (remove whole GCP/AWS/Azure environment), shared-database (with intent="remove", two-step GCP shared DB server removal), retained-cleanup (destroy retained resources from hv_import).'),
+      scope: z.enum(['full', 'repository', 'pause-autodeploy', 'retained-cleanup', 'secrets', 'backups', 'spend', 'recaptcha', 'recaptcha-install', 'turnstile', 'turnstile-install', 'email-routing', 'dns-zone', 'domain-redirects', 'infrastructure', 'teardown', 'shared-database', 'domain-adoption', 'domain-handoff']).optional().describe('Plan scope (default full; GCP/AWS/Azure always plan via OpenTofu, alias infrastructure, without releasing code): repository (GitHub files/settings), pause-autodeploy (disable native push deploys), secrets (update delegated secretRefs in managed CI), backups (isolated backup setup), spend (capped AWS/GCP billing report), recaptcha / recaptcha-install, turnstile / turnstile-install, email-routing (Cloudflare Email Routing), dns-zone (empty public zone only), domain-redirects (Cloudflare canonical redirects), domain-adoption (import existing DNS), domain-handoff (move adopted domain), teardown (remove whole GCP/AWS/Azure environment), shared-database (with intent="remove", two-step GCP shared DB server removal), retained-cleanup (destroy retained resources from hv_import).'),
       services: z.array(z.string().min(1)).optional().describe('Restrict a full plan to this subset of spec services.'),
       envVars: z.record(z.string(), z.string()).optional().describe('One-off env var overrides encrypted in this plan (wins over .env/spec). Put durable values in spec.'),
       envFile: z.string().optional().describe('Local .env file to load as encrypted deploy input (reads .env.<env> plus missing keys from .env; read-only).'),
@@ -835,6 +837,15 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
       }
       if ((scope === 'shared-database') !== (intent === 'remove')) {
         return commandError('VALIDATION', 'To remove the app\'s shared database server use scope="shared-database" together with intent="remove".', { next: ['hv_plan'] });
+      }
+      if (scope === 'dns-zone') {
+        if (!projectRef || !env?.trim() || [services, envVars, envFile, includeEnvFile, secretRefs, acceptLiveSecrets,
+          intent, sharedRecord, allowPendingCertificate, retireForwarder].some(value => value !== undefined)) {
+          return invalidCall('DNS zone setup takes only project, env and scope.');
+        }
+        const result = await reviewDnsZone(ctx, project.name, env.trim(), { mode: 'preview' });
+        return commandSuccess(result, 'planId' in result ? { agentInstruction: { action: 'ask_user',
+          message: 'Review creating this empty DNS zone in the browser. Google charges for the zone even before traffic moves.' } } : {});
       }
       if (scope === 'shared-database') {
         // The server belongs to the app, not to an environment: this plan takes no deploy inputs and no environment's spec.
@@ -2071,11 +2082,18 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
     {
       project: projectField,
       planId: z.string().describe('Plan id returned by hv_plan'),
+      env: envField.describe('Required only for a saved dns-zone review. Use the original environment.'),
       useBrowserApproval: z.boolean().optional().describe('Use the approval recorded in the browser for this exact plan. Omit confirmActions when using this option.'),
       confirmActions: z.array(z.string()).optional().describe('Exact action ids for consequential confirmation-gated changes such as purchases, deletion, or replacing an application secret.'),
     },
-    wrapCommandHandler(async ({ project: projectRef, planId, confirmActions, useBrowserApproval }) => {
+    wrapCommandHandler(async ({ project: projectRef, env, planId, confirmActions, useBrowserApproval }) => {
       if (useBrowserApproval && confirmActions) return commandError('VALIDATION', 'Use the browser approval or supply explicitly confirmed action IDs.');
+      if (env !== undefined || isValidSetupPlanId(planId)) {
+        if (!projectRef?.trim() || !env?.trim() || !isValidSetupPlanId(planId) || !useBrowserApproval || confirmActions) {
+          return invalidCall('Use project, env, the saved DNS zone plan ID and its browser approval together. Omit env for ordinary plans.');
+        }
+        return commandSuccess(await reviewDnsZone(ctx, projectRef, env.trim(), { mode: 'browser_approval', planId }));
+      }
       const project = ctx.resolveProjectOrThrow({ project: projectRef });
       const specResult = specStore.get(project);
       if (!specResult) {

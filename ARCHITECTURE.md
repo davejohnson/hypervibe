@@ -115,7 +115,8 @@ expose narrow operational capabilities where the engine is not the right owner.
 | Desired app, environment policy, exact approval and result reporting | Hypervibe application layer |
 | New cloud resource lifecycle and native resource state | OpenTofu with pinned provider plugins |
 | Records in an explicitly selected existing Cloudflare, Cloud DNS, Route 53 or Azure DNS zone | Shared saved OpenTofu DNS plan and encrypted state; Hypervibe owns scoped observation, consumer dependencies and exact adoption approval |
-| DNS security policy and certificate readiness | Hypervibe observation and blockers; zone creation, DNSSEC/registrar changes and automatic CAA policy mutations are unavailable |
+| Empty public Google DNS zone | Separate browser-approved Google project setup for a registered domain still served elsewhere. The zone survives app removal. Record changes require a separate selection and plan. |
+| DNS security policy and certificate readiness | Hypervibe observation and blockers. DNSSEC/registrar changes and automatic CAA policy mutations are unavailable |
 | Account discovery, sign-in and credential refresh | Hypervibe connection capabilities |
 | GCP project setup, billing attachment, APIs, identities, IAM and build resources | Project-shared OpenTofu state with exact setup approval |
 | Source build, immutable release, rollout, logs and app checks | Hypervibe deployment and operations capabilities |

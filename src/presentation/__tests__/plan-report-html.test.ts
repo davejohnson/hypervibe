@@ -253,6 +253,17 @@ describe('the review page states each fact once', () => {
     status: 'Awaiting approval', approval: { digest: 'a'.repeat(64) } }, '/v/token/', '/v/token/r/saved-id', [], 'csrf-token');
   const count = (html: string, text: string) => html.split(text).length - 1;
 
+  it('shows the public DNS zone, payer project and cost before consent without expanding details', () => {
+    const address = 'google_dns_managed_zone.hv-1234';
+    const input = report([action('project-setup:' + address, 'example.org', {
+      addresses: [address], billable: true, requiresConfirm: true,
+    })], { target: 'shop-live', approval: 'whole-plan' });
+    const html = local(input);
+    const before = html.slice(html.indexOf('<h1>'), html.indexOf('<form hidden id="approval"'));
+    for (const fact of ['example.org', 'shop-live', 'US$0.20']) expect(before).toContain(fact);
+    expect(before).not.toContain('<details');
+  });
+
   it('makes one decision for the whole plan and links each secret to its own evidence', () => {
     const id = 'hv-production-gcp-wor-bb14d716';
     const account = id + '@example-project.iam.gserviceaccount.com';

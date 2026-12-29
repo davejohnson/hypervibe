@@ -673,6 +673,17 @@ needs no separate transfer-access preparation.
   approval and verification, check the zone again. Stop on other blocks. Keep the
   current delegation until all records and forwarding rules are accounted for,
   replacement answers are verified, and the owner approves the switch.
+- **Empty public Google zone:** If the zone is absent and another provider
+  serves the registered domain, use `hv_spec` to set `googleDnsZone` on the
+  original Hypervibe-created Google environment. Use `hv_plan` with project,
+  env and `scope="dns-zone"` alone. The delegation check requires `/usr/bin/dig`
+  and access to parent nameservers. Show the saved browser review. Google
+  [charges for the zone](https://cloud.google.com/dns/pricing) from creation,
+  even before delegation. Only after approval, use `hv_apply` with the same
+  project, env, planId and `useBrowserApproval=true`. Verify the returned zone
+  and nameservers. A failed or interrupted apply must be checked before a fresh
+  review. Removing the app or clearing the field leaves the zone in place.
+  This step copies no records and never changes registrar settings.
 - **DNS selection:** Configure `environment.dns` independently of hosting
   (Cloudflare, Google Cloud DNS, Route 53, or Azure DNS) using an existing
   verified zone ID and scope (never infer ownership from a name match). Plan

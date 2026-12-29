@@ -34,6 +34,8 @@ export function approvalGuidance(command: string, id: string, data: Fields, inpu
     if ((command === 'hv_launch' || command === 'hv_migrate') && typeof data.accessId === 'string') {
       if (data.accessId === 'gcp-setup' && !options.bootstrapConnection) return undefined;
       browser = 'Continue ' + command + ' with browserAccess=' + data.accessId + ' and gcpSetupPlanId ' + id + ', omitting approveAccess.';
+    } else if (command === 'hv_plan' && input.scope === 'dns-zone') {
+      browser = 'Use hv_apply with the same project and env, planId ' + id + ' and useBrowserApproval=true.';
     } else if (command === 'hv_connections') {
       if (input.action === 'bootstrap' && !options.bootstrapConnection) return undefined;
       browser = 'Continue the same hv_connections call with gcpSetupPlanId ' + id + ', omitting confirm and recoverProjectState.';

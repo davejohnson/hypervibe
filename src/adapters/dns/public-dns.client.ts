@@ -1,4 +1,6 @@
 import { z } from 'zod';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 
 const responseSchema = z.object({
   Status: z.number().int().min(0).max(15), TC: z.boolean(), AD: z.boolean(), CD: z.boolean(),
@@ -10,6 +12,18 @@ export const normalizeDnsName = (name: string): string => name.toLowerCase().rep
 
 /** Account-free public DNS observation. No connection credentials enter requests. */
 export class PublicDnsClient {
+  /** Recursive NS answers can be the child's self-published records. Read the parent's referral independently. */
+  async referral(name: string, server: string, signal: AbortSignal): Promise<string[]> {
+    if (![name, server].every(value => /^[a-z0-9][a-z0-9.-]{0,251}[a-z0-9]$/.test(value))) throw new Error('Invalid DNS name.');
+    const { stdout } = await promisify(execFile)('/usr/bin/dig',
+      ['+noall', '+authority', '+norecurse', '+time=3', '+tries=1', '@' + server + '.', name + '.', 'NS'],
+      { signal, timeout: 5000, maxBuffer: 32768, env: { HOME: '/var/empty', LC_ALL: 'C' } });
+    return stdout.split('\n').flatMap(line => {
+      const [owner, ttl, group, type, target, extra] = line.trim().split(/\s+/);
+      return normalizeDnsName(owner) === name && /^\d+$/.test(ttl) && group === 'IN' && type === 'NS' && target && !extra ? [target] : [];
+    });
+  }
+
   /** Keep the DNSSEC validation outcome while comparing only records that carry application data. */
   async queryRecords(name: string, type: Parameters<PublicDnsClient['query']>[1], signal: AbortSignal): Promise<PublicDnsRead> {
     const read = await this.query(name, type, signal);

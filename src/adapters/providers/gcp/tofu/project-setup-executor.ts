@@ -22,6 +22,7 @@ import type { EngineAuthentication, EngineConfiguration, EngineStateIdentity, In
 import { engineSegmentOf } from '../../../../domain/ports/infrastructure-engine.port.js';
 import type { PlanAction } from '../../../../domain/plan/plan.types.js';
 import { verifyProjectRenamePlan, withGcpProjectDisplayName, type ProjectRenameReview } from './project-display-name.js';
+import { onlyPublicZoneCreate, publicZone, publicZoneState, type PublicZoneReview } from './public-zone.js';
 import { verifyCiTransferPlan, type CiReleaseTransfer } from '../gcp-ci-identity-adoption.js';
 import {
   billingRetryConfiguration, bootstrapProjectAddress, bootstrappedProjectNumber, configuredBootstrapProject, isInPlaceBillingUpdate, matchesProjectInstance, matchesRecoveryObservation, selectedProjectBilling, soleProjectAction, verifyBootstrapBillingPlan,
@@ -74,6 +75,7 @@ export interface GcpProjectSetupParams {
   recoverProjectState?: string;
   /** Verify single-API setup under the lock, including retries after delayed readback. */
   observeApiEnabled?: () => Promise<boolean>;
+  publicZoneReview?: PublicZoneReview;
   /** Verify the exact browser grant while still holding the project setup lock. */
   verifyBrowserAccess?: () => Promise<boolean>;
   reviewAfterVerification?: boolean;
@@ -389,6 +391,15 @@ export async function executeGcpProjectSetup(backend: InfrastructureEngineBacken
   // API enablement can be reviewed even when the app's unrelated project setup has drifted.
   const provider = params.contribution.id === 'recaptcha-api' ? 'google-recaptcha' : 'gcp';
   const observeApi = params.observeApiEnabled;
+  const zoneReview = params.publicZoneReview;
+  const zone = zoneReview && publicZone(params.gcpProjectId, zoneReview.domain);
+  if (Boolean(zone) !== params.contribution.id.startsWith('dns-zone-') || zone && (
+    policy !== 'browser_only' || !params.authenticationScope || params.contribution.id !== zone.id ||
+    digest(params.contribution.configuration) !== digest(zone.configuration) || params.extraContributions?.length ||
+    params.allowDestroyAddresses?.length || params.allowReplaceAddresses?.length || params.allowImportAddresses?.length ||
+    observeApi || params.verifyBrowserAccess || params.reviewAfterVerification)) {
+    return fail('Review a public DNS zone by itself with the original Google project and browser approval.');
+  }
   const reportScope = { ...params, provider } as const;
   const state: EngineStateIdentity = { provider, projectId: params.projectId, environmentId: params.gcpProjectId, partition: 'project-shared' };
   const paths = engineStatePaths(state, params.dataDir);
@@ -583,7 +594,10 @@ export async function executeGcpProjectSetup(backend: InfrastructureEngineBacken
         }
         if (attempt) return fail('The selected API is still off. Preview a new setup review before trying to enable it again.');
       }
-      if (preview.baseline !== baseline) return fail('Google Cloud setup changed since preview. Preview the current setup again before confirming.');
+      if (zone && (!preview.createdAt || !(Date.now() - Date.parse(preview.createdAt) < 60 * 60_000) || Date.parse(preview.createdAt) > Date.now())) {
+        return fail('This DNS zone review expired. Prepare a new review.');
+      }
+      if (!zone && preview.baseline !== baseline) return fail('Google Cloud setup changed since preview. Preview the current setup again before confirming.');
       saved = { ...preview, createdAt: preview.createdAt ?? fs.statSync(previewFile).mtime.toISOString() };
     } else {
       saved = { planId: `setup-${randomUUID()}`, reviewContributionId: params.contribution.id, createdAt: new Date().toISOString(), projectName: params.projectName,
@@ -601,6 +615,34 @@ export async function executeGcpProjectSetup(backend: InfrastructureEngineBacken
       engine = new OpenTofuEngine({ binary: binary.binary, cipher: getSecretStore(), pluginCacheDir: enginePluginCacheDir(), dataDir: params.dataDir });
     }
     if (rename) saved.setupPurpose = 'google-project-rename';
+    const checkZone = async (after: boolean) => {
+      if (!zone || !zoneReview) return;
+      const live = await zoneReview.observe();
+      const present = live.status === 'found';
+      if (present && (live.zoneId !== zone.resource.name || !live.providerNativeId || !existing.contributions[zone.id] && !after)) {
+        throw new Error('A Google DNS zone already exists for this domain. It will not be adopted or replaced.');
+      }
+      const stateRead = await engine.inspectState?.({ backend, configuration, state, auth: params.auth, exactIntegerField: 'managed_zone_id',
+        project: raw => publicZoneState(raw, zone, zoneReview.projectNumber, present ? live.providerNativeId : undefined) });
+      if (!stateRead?.ok || !stateRead.present || !stateRead.value || after && !present) {
+        throw new Error('Google and the saved project state could not confirm the same DNS zone. Check the project before continuing.');
+      }
+      return live;
+    };
+    if (zone) {
+      const current = await checkZone(false);
+      const attempt = confirming && readReviewHistory(dataDir).setups.find(run => run.projectId === params.projectId &&
+        run.targetId === params.gcpProjectId && run.planId === saved.planId && run.digest === originalReviewDigest);
+      if (current?.status === 'found') {
+        if (confirming && !attempt) return fail('This zone appeared after review. No change was applied.');
+        if (attempt && attempt.status !== 'applied') recordSetupReviewExecution(dataDir, params.projectId, params.gcpProjectId,
+          saved.planId, attempt.digest, 'applied');
+        return { success: true, mode, actions: [] };
+      }
+      if (attempt || (confirming && saved.baseline !== digest(existing))) {
+        return fail('The Google project or its DNS zone changed. Check the previous setup before creating anything.');
+      }
+    }
     const inspectBackupAccess = async (when: 'before' | 'after') => {
       const checked = await engine.inspectState?.({ backend, configuration, state, auth: params.auth,
         project: raw => matchesBackupAccessState(raw, backupAccess!, when) });
@@ -613,7 +655,9 @@ export async function executeGcpProjectSetup(backend: InfrastructureEngineBacken
       let verifiedBilling = false;
       let verifiedRename = false;
       let verifiedCiTransfer = false;
+      let verifiedZone = false;
       const planInput = { backend, configuration, auth: params.auth, state, planId: saved.planId,
+        ...(zone && { verifyPlannedChanges: (raw: unknown) => verifiedZone = onlyPublicZoneCreate(raw, zone) }),
         ...(transfer && { verifyPlannedChanges: (raw: unknown) => verifiedCiTransfer = verifyTransfer(raw) }),
         ...(backupAccess ? { verifyPlannedChanges: (raw: unknown) => verifiedBackupAccess = verifyBackupAccessPlan(raw, backupAccess, originalAddresses) } : {}),
         ...(bootstrap ? { verifyPlannedChanges: (document: unknown) => {
@@ -652,6 +696,15 @@ export async function executeGcpProjectSetup(backend: InfrastructureEngineBacken
         planned = await engine.plan(planInput);
         if (!planned.ok) return fail(`The local project state was repaired. The new setup preview failed. ${planned.error}`);
       } else if (recoveryRequested) return fail(staleRecovery);
+      if (zone) {
+        const changes = planned.actions.filter(action => action.type !== 'noop');
+        const [create] = changes;
+        if (!verifiedZone || planned.unmanagedDeletes.length || changes.length !== 1 || !create.verified ||
+            !create.billable || !create.requiresConfirm || create.type !== 'create' || create.resource.name !== zoneReview?.domain ||
+            digest(engineSegmentOf(create)?.addresses ?? []) !== digest([zone.address])) {
+          return fail('Only the selected empty public DNS zone can be created in this review.');
+        }
+      }
       if (rename && (!verifiedRename || planned.unmanagedDeletes.length)) return fail('The native plan must change only the verified Google project display name.');
       if (transfer && (!verifiedCiTransfer || planned.unmanagedDeletes.length)) return fail(transferMismatch);
       if (observed || linked) {
@@ -766,7 +819,8 @@ export async function executeGcpProjectSetup(backend: InfrastructureEngineBacken
     if (addresses.length > 0) {
       const applied = await engine.apply({ backend, auth: params.auth, state, planId: saved.planId,
         segment: { ...saved.planned.segment, addresses }, approvedAddresses: addresses,
-        ...((archiveGuards.length || transfer) && { verifySavedPlan: (raw: unknown) => verifyTransfer(raw)
+        ...((archiveGuards.length || transfer || zone) && { verifySavedPlan: (raw: unknown) => verifyTransfer(raw)
+          && (!zone || onlyPublicZoneCreate(raw, zone))
           && (!backupAccess || verifyBackupAccessPlan(raw, backupAccess, originalAddresses))
           && (!archiveGuards.length || preservesBackupAccess(raw, configuration, archiveGuards)) }) });
       if (addresses.some((address) => applied.outcomes[address] !== 'succeeded')) {
@@ -775,6 +829,7 @@ export async function executeGcpProjectSetup(backend: InfrastructureEngineBacken
         return fail((diagnostics || 'Project setup has not converged. Preview again to inspect the remaining work.') + propagation);
       }
     }
+    if (zone) await checkZone(true);
     if (params.verifyBrowserAccess) {
       if (!await params.verifyBrowserAccess()) return fail('Google did not confirm the browser access change. Check it again before continuing.');
       if (removingBrowserGrant) writeJson(manifestFile, saved.manifest);
@@ -791,7 +846,7 @@ export async function executeGcpProjectSetup(backend: InfrastructureEngineBacken
       catch { return false; }
     };
     // Keep approved plans that can verify a retry from live state.
-    if (!observeApi) fs.unlinkSync(previewFile);
+    if (!observeApi && !zone) fs.unlinkSync(previewFile);
     if (saved.requiresPlanId && hardenPrivateFile(marker)) fs.unlinkSync(marker);
     if (!params.reviewAfterVerification) recordSetupReviewExecution(dataDir, params.projectId, params.gcpProjectId, saved.planId, executionDigest, 'applied');
     if (ciRelease && reviewedAllCiResources([params.contribution.configuration, ...(params.extraContributions ?? []).map(item => item.configuration)], saved.planned.actions)) {

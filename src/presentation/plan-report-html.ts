@@ -545,7 +545,8 @@ export function renderPlanTarget(report: PlanReport): string {
     fact('Environment', report.environment ? escape(report.environment) : undefined),
     fact('Website', hostname ? `<a href="https://${hostname}" target="_blank" rel="noopener noreferrer">${hostname}</a>` : undefined),
     fact('Cloud', host ? cloudLabel(host, true) : undefined),
-    fact('Google project ID', renameId ? escape(renameId) : (browser || pending.some(clientPermission)) && report.target ? escape(report.target) : undefined),
+    fact('Google project ID', renameId ? escape(renameId) : (browser || pending.some(clientPermission)
+      || pending.some(action => setupResource(action)?.operation === 'zone')) && report.target ? escape(report.target) : undefined),
     fact('Google account', browser ? escape(browser.account) : undefined),
     fact('Service', browser ? escape(browser.target) : undefined),
     fact('Region', browser ? escape(browser.region) : undefined),
