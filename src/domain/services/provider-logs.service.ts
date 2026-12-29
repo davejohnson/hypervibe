@@ -1,6 +1,11 @@
 import { adapterFactory } from './adapter.factory.js';
 import { UNCONFIGURED_HOSTING_PROVIDER, type Project } from '../entities/project.entity.js';
 import type { Environment } from '../entities/environment.entity.js';
+import {
+  classifyErrorToDiagnostic,
+  FailureDiagnosticError,
+  type FailureDiagnostic,
+} from '../errors/failure-diagnostic.js';
 import { NotSupportedError } from '../errors/not-supported.error.js';
 import { providerRegistry } from '../registry/provider.registry.js';
 import {
@@ -28,10 +33,23 @@ export interface ProviderLogsReadErrorDetails {
   cause?: string;
   causeCode?: string;
   httpStatus?: number;
+  diagnostic?: FailureDiagnostic;
 }
 
-function providerLogsReadErrorDetails(error: unknown): ProviderLogsReadErrorDetails {
+function providerLogsReadErrorDetails(
+  error: unknown,
+  provider: string,
+  operation: string
+): ProviderLogsReadErrorDetails {
   const message = (error instanceof Error ? error.message : String(error)).slice(0, 1000);
+  if (error instanceof FailureDiagnosticError) {
+    return {
+      message,
+      ...(error.diagnostic.causeCode ? { causeCode: error.diagnostic.causeCode } : {}),
+      ...(error.diagnostic.httpStatus !== undefined ? { httpStatus: error.diagnostic.httpStatus } : {}),
+      diagnostic: error.diagnostic,
+    };
+  }
   const record = error && typeof error === 'object'
     ? error as { cause?: unknown; code?: unknown; response?: { status?: unknown } }
     : {};
@@ -52,23 +70,30 @@ function providerLogsReadErrorDetails(error: unknown): ProviderLogsReadErrorDeta
   const httpStatus = typeof record.response?.status === 'number'
     ? record.response.status
     : undefined;
+  const classified = classifyErrorToDiagnostic(error, { provider, operation });
+  const includeDiagnostic = classified.category !== 'unknown'
+    || classified.httpStatus !== undefined
+    || classified.causeCode !== undefined
+    || classified.providerCode !== undefined;
   return {
     message,
     ...(causeMessage && causeMessage !== message ? { cause: causeMessage } : {}),
     ...(causeCode ? { causeCode } : {}),
     ...(httpStatus ? { httpStatus } : {}),
+    ...(includeDiagnostic ? { diagnostic: classified } : {}),
   };
 }
 
 export class ProviderLogsReadError extends Error {
   readonly details: ProviderLogsReadErrorDetails;
+  readonly diagnostic?: FailureDiagnostic;
 
   constructor(
     readonly provider: string,
     readonly operation: string,
     error: unknown
   ) {
-    const details = providerLogsReadErrorDetails(error);
+    const details = providerLogsReadErrorDetails(error, provider, operation);
     const cause = [
       details.message,
       details.cause,
@@ -78,6 +103,7 @@ export class ProviderLogsReadError extends Error {
     super(`${provider} ${operation} failed: ${cause}`);
     this.name = 'ProviderLogsReadError';
     this.details = details;
+    this.diagnostic = details.diagnostic;
   }
 }
 

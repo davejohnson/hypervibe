@@ -163,7 +163,8 @@ describe('Cloudflare managed web domain proxy defaults and drift checks (#1222)'
     });
     expect((await observeCloudflareWebDomainDrift({ environmentSpec: dnsOnlyAws })).warnings).toEqual([]);
 
-    // Honors dns.connectionScope and dns.zone scope, and never throws when credential decryption fails.
+    // Honors dns.connectionScope and dns.zone scope, never throws when credential decryption fails,
+    // and surfaces an honest warning + diagnostic without leaking raw error text.
     const scopedSpec = environmentSpecSchema.parse({
       hosting: { provider: 'aws', region: 'us-east-1' },
       domain: 'app.example.com',
@@ -172,7 +173,17 @@ describe('Cloudflare managed web domain proxy defaults and drift checks (#1222)'
     const getAdapterSpy = vi.spyOn(cloudflareOps, 'getCloudflareAdapter').mockImplementation(() => {
       throw new Error('corrupt key');
     });
-    expect((await observeCloudflareWebDomainDrift({ environmentSpec: scopedSpec })).warnings).toEqual([]);
+    const failedDrift = await observeCloudflareWebDomainDrift({ environmentSpec: scopedSpec });
+    expect(failedDrift.checks).toEqual([]);
+    expect(failedDrift.warnings).toHaveLength(1);
+    expect(failedDrift.warnings[0]).toContain('app.example.com');
+    expect(failedDrift.warnings[0]).not.toContain('corrupt key');
+    expect(failedDrift.diagnostics).toHaveLength(1);
+    expect(failedDrift.diagnostics![0]).toMatchObject({
+      category: 'unknown',
+      provider: 'cloudflare',
+      operation: 'observe_domain_drift',
+    });
     expect(getAdapterSpy).toHaveBeenCalledWith('org/repo');
   });
 });

@@ -1,4 +1,11 @@
 import type { EngineReleaseResult } from '../../../domain/ports/infrastructure-engine.port.js';
+import {
+  classifyHttpFailure,
+  failureDiagnostic,
+  parseRetryAfterSeconds,
+  sanitizeProviderCode,
+  type FailureDiagnostic,
+} from '../../../domain/errors/failure-diagnostic.js';
 import { cloudRunExecutionId } from './cloudrun-release-command.js';
 import { fetchWithRetry } from '../../../utils/fetch-retry.js';
 import { z } from 'zod';
@@ -14,7 +21,7 @@ export interface CloudRunTarget { gcpProjectId: string; region: string }
 export type WorkloadKind = 'services' | 'jobs' | 'workerPools';
 
 /** Present, absent or unknown: only a confirmed 404 is absence. */
-export type CloudRunObservation<T> = { state: 'present'; value: T } | { state: 'absent' } | { state: 'unknown'; reason: string };
+export type CloudRunObservation<T> = { state: 'present'; value: T } | { state: 'absent' } | { state: 'unknown'; reason: string; diagnostic?: FailureDiagnostic };
 
 /** The single container of a service, or of a job's task template. */
 export function workloadContainers(kind: WorkloadKind, value: Record<string, any>): Array<Record<string, any>> {
@@ -36,7 +43,33 @@ export async function cloudRunGet(token: string, gcpProjectId: string, region: s
     headers: { Authorization: `Bearer ${token}` },
   });
   if (response.status === 404) return { state: 'absent' };
-  if (!response.ok) return { state: 'unknown', reason: `Cloud Run returned HTTP ${response.status} for ${name}.` };
+  if (!response.ok) {
+    let providerCode: string | undefined;
+    try {
+      const body = await response.json() as { error?: { status?: unknown; code?: unknown } };
+      const raw = typeof body?.error?.status === 'string'
+        ? body.error.status
+        : typeof body?.error?.code === 'string'
+          ? body.error.code
+          : undefined;
+      providerCode = sanitizeProviderCode(raw);
+    } catch {
+      // Unparseable error body; HTTP status still classifies the failure.
+    }
+    const retryAfterSeconds = parseRetryAfterSeconds(response.headers?.get?.('retry-after'));
+    return {
+      state: 'unknown',
+      reason: `Cloud Run returned HTTP ${response.status} for ${name}.`,
+      diagnostic: failureDiagnostic({
+        category: classifyHttpFailure(response.status),
+        provider: 'cloudrun',
+        operation: 'read_deployment',
+        httpStatus: response.status,
+        ...(providerCode ? { providerCode } : {}),
+        ...(retryAfterSeconds !== undefined ? { retryAfterSeconds } : {}),
+      }),
+    };
+  }
   return { state: 'present', value: await response.json() as Record<string, any> };
 }
 

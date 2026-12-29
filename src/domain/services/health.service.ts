@@ -1,4 +1,5 @@
 import { hasWorkloadDiagnostics, type WorkloadActivity } from '../ports/workload-diagnostics.port.js';
+import { classifyErrorToDiagnostic, type FailureDiagnostic } from '../errors/failure-diagnostic.js';
 import { ServiceRepository } from '../../adapters/db/repositories/service.repository.js';
 import { serviceWorkloadKind } from '../entities/service.entity.js';
 import type { Environment } from '../entities/environment.entity.js';
@@ -46,6 +47,7 @@ export type ProjectDeploymentHealth = {
       runtime?: WorkloadActivity;
       url?: string;
       reason?: string;
+      diagnostic?: FailureDiagnostic;
     }>;
     reason?: string;
   }>;
@@ -177,6 +179,7 @@ export async function collectProjectDeploymentHealth(params: {
             : state === 'unknown'
               ? { reason: `${provider} returned deployment status "${observed.status}".` }
               : {}),
+          ...('diagnostic' in observed && observed.diagnostic ? { diagnostic: observed.diagnostic } : {}),
         });
       } catch (error) {
         services.push({
@@ -184,6 +187,7 @@ export async function collectProjectDeploymentHealth(params: {
           state: 'unknown',
           status: 'unknown',
           reason: error instanceof Error ? error.message : String(error),
+          diagnostic: classifyErrorToDiagnostic(error, { provider, operation: 'read_deployment' }),
         });
       }
     }

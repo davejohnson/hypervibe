@@ -1,4 +1,9 @@
 import type { Environment } from '../domain/entities/environment.entity.js';
+import {
+  classifyErrorToDiagnostic,
+  failureDiagnostic,
+  type FailureDiagnostic,
+} from '../domain/errors/failure-diagnostic.js';
 import type { EnvironmentSpec } from '../domain/spec/spec.schema.js';
 import { getCloudflareAdapter } from '../domain/services/cloudflare-ops.service.js';
 
@@ -14,6 +19,15 @@ export interface CloudflareDomainDriftCheck {
 export interface CloudflareDomainDriftResult {
   warnings: string[];
   checks: CloudflareDomainDriftCheck[];
+  diagnostics?: FailureDiagnostic[];
+}
+
+function driftDiagnosticLabel(diagnostic: FailureDiagnostic): string {
+  const parts: string[] = [diagnostic.category];
+  if (diagnostic.httpStatus !== undefined) parts.push(`HTTP ${diagnostic.httpStatus}`);
+  if (diagnostic.causeCode) parts.push(diagnostic.causeCode);
+  if (diagnostic.providerCode) parts.push(`code ${diagnostic.providerCode}`);
+  return parts.join(', ');
 }
 
 function asRecord(value: unknown): Record<string, unknown> | null {
@@ -110,23 +124,54 @@ export async function observeCloudflareWebDomainDrift(params: {
 
   const warnings: string[] = [];
   const checks: CloudflareDomainDriftCheck[] = [];
+  const diagnostics: FailureDiagnostic[] = [];
   const warnedSslZones = new Set<string>();
 
   const observations = await Promise.all(targets.map(async (target) => {
     try {
       const cloudflare = getCloudflareAdapter(target.connectionScope ?? target.hostname);
-      if ('error' in cloudflare || typeof cloudflare.adapter.inspectWebDomainProxyAndSsl !== 'function') {
+      if ('error' in cloudflare) {
+        return {
+          kind: 'unavailable' as const,
+          target,
+          diagnostic: failureDiagnostic({
+            category: 'authorization',
+            provider: 'cloudflare',
+            operation: 'observe_domain_drift',
+          }),
+        };
+      }
+      if (typeof cloudflare.adapter.inspectWebDomainProxyAndSsl !== 'function') {
         return undefined;
       }
-      return { target, observed: await cloudflare.adapter.inspectWebDomainProxyAndSsl(target.hostname, target.zoneScope) };
-    } catch {
-      // Read-only drift check must not crash hv_status or hv_plan when Cloudflare credentials are unreadable or API is unreachable.
-      return undefined;
+      return {
+        kind: 'ok' as const,
+        target,
+        observed: await cloudflare.adapter.inspectWebDomainProxyAndSsl(target.hostname, target.zoneScope),
+      };
+    } catch (error) {
+      // Read-only drift check must not crash hv_status or hv_plan, but must honestly report
+      // that Cloudflare proxy/SSL posture could not be verified.
+      return {
+        kind: 'unavailable' as const,
+        target,
+        diagnostic: classifyErrorToDiagnostic(error, {
+          provider: 'cloudflare',
+          operation: 'observe_domain_drift',
+        }),
+      };
     }
   }));
 
   for (const item of observations) {
     if (!item) continue;
+    if (item.kind === 'unavailable') {
+      diagnostics.push(item.diagnostic);
+      warnings.push(
+        `Cloudflare proxy/SSL drift check unavailable for ${item.target.hostname} (${driftDiagnosticLabel(item.diagnostic)}). Proxy and SSL/TLS posture could not be verified; unrelated operations are not blocked.`
+      );
+      continue;
+    }
     const { target, observed } = item;
     checks.push({
       hostname: observed.hostname,
@@ -152,8 +197,18 @@ export async function observeCloudflareWebDomainDrift(params: {
       warnings.push(
         `Cloudflare SSL/TLS drift for ${observed.zoneName}: zone encryption mode is "${observed.sslMode}" instead of "Full" or "Full (strict)", which causes redirect loops or broken HTTPS when proxied. Change SSL/TLS encryption mode at ${observed.sslUrl}.`
       );
+    } else if (observed.sslMode === 'unknown' && observed.sslDiagnostic && !warnedSslZones.has(observed.zoneId)) {
+      warnedSslZones.add(observed.zoneId);
+      diagnostics.push(observed.sslDiagnostic);
+      warnings.push(
+        `Cloudflare SSL/TLS drift check unavailable for ${observed.zoneName} (${driftDiagnosticLabel(observed.sslDiagnostic)}). Zone encryption mode could not be verified; unrelated operations are not blocked.`
+      );
     }
   }
 
-  return { warnings, checks };
+  return {
+    warnings,
+    checks,
+    ...(diagnostics.length ? { diagnostics } : {}),
+  };
 }

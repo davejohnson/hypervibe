@@ -1,6 +1,13 @@
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import {
+  classifyErrorToDiagnostic,
+  classifyResponseBodyError,
+  FailureDiagnosticError,
+  parseRetryAfterSeconds,
+  type FailureDiagnostic,
+} from '../../../domain/errors/failure-diagnostic.js';
+import {
   providerRegistry,
   type ProviderInspectionRequest,
 } from '../../../domain/registry/provider.registry.js';
@@ -207,8 +214,13 @@ interface CloudflareResponse<T> {
   };
 }
 
-class CloudflareApiError extends Error {
-  constructor(message: string, readonly status?: number, readonly providerCodes: number[] = []) {
+export class CloudflareApiError extends Error {
+  constructor(
+    message: string,
+    readonly status?: number,
+    readonly providerCodes: number[] = [],
+    readonly retryAfterSeconds?: number
+  ) {
     super(message);
     this.name = 'CloudflareApiError';
   }
@@ -360,7 +372,25 @@ export class CloudflareAdapter implements IDnsProvider, IEdgeMaintenanceAdapter,
     // No request waits forever on a stalled connection.
     options.signal = AbortSignal.timeout(60_000);
     const response = await fetch(`${CLOUDFLARE_API_URL}${endpoint}`, options);
-    const data = (await response.json()) as CloudflareResponse<T>;
+    const retryAfterSeconds = parseRetryAfterSeconds(response.headers?.get?.('retry-after'));
+    let data: CloudflareResponse<T>;
+    try {
+      data = (await response.json()) as CloudflareResponse<T>;
+    } catch (parseError) {
+      // Never throw CloudflareApiError on unreadable/non-JSON bodies (e.g. intermediary HTML 404),
+      // because callers treat CloudflareApiError(404) as Cloudflare-confirmed resource absence.
+      const bodyDiagnostic = classifyResponseBodyError(parseError, {
+        provider: 'cloudflare',
+        operation: 'api_request',
+        httpStatus: response.status,
+        retryAfterSeconds,
+        ok: true,
+      });
+      throw new FailureDiagnosticError(
+        bodyDiagnostic,
+        `Cloudflare returned unreadable JSON (HTTP ${response.status}).`
+      );
+    }
 
     if (!response.ok || data.success !== true) {
       // Only the purchase response can establish that Cloudflare refused this attempt.
@@ -370,6 +400,9 @@ export class CloudflareAdapter implements IDnsProvider, IEdgeMaintenanceAdapter,
         && data.errors.some(error => Number.isInteger(error?.code) && typeof error.message === 'string' && error.message.trim())) {
         throw new RegistrarPurchaseRejected(response.status);
       }
+      const providerCodes = Array.isArray(data.errors)
+        ? data.errors.map((error) => error?.code).filter((code): code is number => Number.isInteger(code))
+        : [];
       const errorMsg = Array.isArray(data.errors)
         ? data.errors.map((error) => error.message).join(', ')
         : '';
@@ -380,7 +413,9 @@ export class CloudflareAdapter implements IDnsProvider, IEdgeMaintenanceAdapter,
         : '';
       throw new CloudflareApiError(
         `Cloudflare API error: ${errorMsg || `HTTP ${response.status}`}${dnsEditHint}`,
-        response.status
+        response.status,
+        providerCodes,
+        retryAfterSeconds
       );
     }
 
@@ -437,6 +472,7 @@ export class CloudflareAdapter implements IDnsProvider, IEdgeMaintenanceAdapter,
     trafficRecords: Array<{ id: string; name: string; type: string; content: string; proxied: boolean }>;
     proxied: boolean | null;
     sslMode: 'off' | 'flexible' | 'full' | 'strict' | 'unknown';
+    sslDiagnostic?: FailureDiagnostic;
   }> {
     const normalizedHost = normalizedEdgeHostname(hostname);
     const scope = zoneScope?.zoneId
@@ -475,14 +511,19 @@ export class CloudflareAdapter implements IDnsProvider, IEdgeMaintenanceAdapter,
       : trafficRecords.some((record) => record.proxied === true);
 
     let sslMode: 'off' | 'flexible' | 'full' | 'strict' | 'unknown' = 'unknown';
+    let sslDiagnostic: FailureDiagnostic | undefined;
     try {
       const sslSetting = await this.request<{ id?: string; value?: string }>('GET', `/zones/${scope.zoneId}/settings/ssl`);
       const value = sslSetting.result?.value?.toLowerCase();
       if (value === 'off' || value === 'flexible' || value === 'full' || value === 'strict') {
         sslMode = value;
       }
-    } catch {
-      // Zone Settings:Read is optional on older custom tokens; keep unknown without failing.
+    } catch (error) {
+      // Zone Settings:Read may be missing or transiently unreachable; keep unknown and record why.
+      sslDiagnostic = classifyErrorToDiagnostic(error, {
+        provider: 'cloudflare',
+        operation: 'observe_domain_drift',
+      });
     }
 
     return {
@@ -495,6 +536,7 @@ export class CloudflareAdapter implements IDnsProvider, IEdgeMaintenanceAdapter,
       trafficRecords,
       proxied,
       sslMode,
+      ...(sslDiagnostic ? { sslDiagnostic } : {}),
     };
   }
 
@@ -999,7 +1041,7 @@ catch{return new Response("Temporarily unavailable for maintenance\\n",{status:5
     await this.request<{ id: string }>('GET', '/user/tokens/verify', undefined, token);
   }
 
-  private async verifyToken(domain?: string): Promise<{ success: true; kind: 'user' | 'account' | 'unknown'; warning?: string } | { success: false; error: string }> {
+  private async verifyToken(domain?: string): Promise<{ success: true; kind: 'user' | 'account' | 'unknown'; warning?: string } | { success: false; error: string; diagnostic?: FailureDiagnostic }> {
     if (!this.credentials) {
       return { success: false, error: 'Not connected. Call connect() first.' };
     }
@@ -1024,7 +1066,11 @@ catch{return new Response("Temporarily unavailable for maintenance\\n",{status:5
         };
       } catch (error) {
         const msg = error instanceof Error ? error.message : String(error);
-        return { success: false, error: `${tokenSetupHelp('account', domain)} Cloudflare response: ${msg}` };
+        return {
+          success: false,
+          error: `${tokenSetupHelp('account', domain)} Cloudflare response: ${msg}`,
+          diagnostic: classifyErrorToDiagnostic(error, { provider: 'cloudflare', operation: 'verify' }),
+        };
       }
     }
 
@@ -1033,6 +1079,7 @@ catch{return new Response("Temporarily unavailable for maintenance\\n",{status:5
       return { success: true, kind };
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error);
+      const diagnostic = classifyErrorToDiagnostic(error, { provider: 'cloudflare', operation: 'verify' });
       if (this.credentials.accountId?.trim()) {
         try {
           await this.request<{ id: string; status?: string }>('GET', `/accounts/${this.credentials.accountId.trim()}/tokens/verify`);
@@ -1052,36 +1099,44 @@ catch{return new Response("Temporarily unavailable for maintenance\\n",{status:5
         return {
           success: false,
           error: `${tokenSetupHelp(kind, domain)} Cloudflare response: ${msg}`,
+          diagnostic,
         };
       }
-      return { success: false, error: msg };
+      return { success: false, error: msg, diagnostic };
     }
   }
 
-  private async verifyRegistrarToken(domain?: string): Promise<string | undefined> {
+  private async verifyRegistrarToken(domain?: string): Promise<{ error: string; diagnostic?: FailureDiagnostic } | undefined> {
     if (!this.credentials?.registrarApiToken) return undefined;
     const token = this.credentials.registrarApiToken;
     const kind = cloudflareTokenKind(token);
     if (kind === 'account') {
-      return `${registrarTokenSetupHelp(domain)} The configured registrarApiToken is an Account API Token.`;
+      return { error: `${registrarTokenSetupHelp(domain)} The configured registrarApiToken is an Account API Token.` };
     }
     try {
       await this.verifyUserToken(token);
       return undefined;
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error);
-      return `${registrarTokenSetupHelp(domain)} Cloudflare response: ${msg}`;
+      return {
+        error: `${registrarTokenSetupHelp(domain)} Cloudflare response: ${msg}`,
+        diagnostic: classifyErrorToDiagnostic(error, { provider: 'cloudflare', operation: 'verify' }),
+      };
     }
   }
 
-  async verify(domain?: string): Promise<{ success: boolean; error?: string; zones?: string[]; warning?: string; tokenKind?: 'user' | 'account' | 'unknown' }> {
+  async verify(domain?: string): Promise<{ success: boolean; error?: string; zones?: string[]; warning?: string; tokenKind?: 'user' | 'account' | 'unknown'; diagnostic?: FailureDiagnostic }> {
     const verified = await this.verifyToken(domain);
     if (!verified.success) {
       return verified;
     }
     const registrarError = await this.verifyRegistrarToken(domain);
     if (registrarError) {
-      return { success: false, error: registrarError };
+      return {
+        success: false,
+        error: registrarError.error,
+        ...(registrarError.diagnostic ? { diagnostic: registrarError.diagnostic } : {}),
+      };
     }
 
     if (domain) {

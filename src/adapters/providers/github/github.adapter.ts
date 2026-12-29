@@ -1,4 +1,11 @@
 import { gitHubApiFetch, GitHubApiError, RejectedGitHubToken } from './github-api-fetch.js';
+import {
+  classifyErrorToDiagnostic,
+  classifyHttpFailure,
+  failureDiagnostic,
+  parseRetryAfterSeconds,
+  type FailureDiagnostic,
+} from '../../../domain/errors/failure-diagnostic.js';
 import { workflowProgress } from './github-actions-progress.js';
 export { GitHubApiError } from './github-api-fetch.js';
 import type { GitHubCodeScanningReader, GitHubRepositoryInfo } from '../../../domain/ports/github-scanning.port.js';
@@ -70,6 +77,7 @@ export interface GitHubVerifyResult {
   id?: number;
   login?: string;
   scopes?: string[];
+  diagnostic?: FailureDiagnostic;
 }
 
 export interface GitHubLabel {
@@ -83,6 +91,26 @@ export interface GitHubActionsVariable {
   value: string;
   created_at?: string;
   updated_at?: string;
+}
+
+function gitHubRateLimitDetails(
+  status: number,
+  headers: Headers | undefined,
+  message: string
+): { rateLimited: boolean; retryAfterSeconds?: number } {
+  const retryAfterHeader = parseRetryAfterSeconds(headers?.get?.('retry-after'));
+  const remaining = headers?.get?.('x-ratelimit-remaining') ?? null;
+  const resetHeader = headers?.get?.('x-ratelimit-reset') ?? null;
+  const rateLimited = status === 429
+    || (status === 403 && (remaining === '0' || retryAfterHeader !== undefined || /rate limit/i.test(message)));
+  if (!rateLimited) return { rateLimited: false };
+  if (retryAfterHeader !== undefined) return { rateLimited: true, retryAfterSeconds: retryAfterHeader };
+  if (remaining === '0' && resetHeader && /^\d+$/.test(resetHeader.trim())) {
+    const resetEpoch = Number(resetHeader.trim());
+    const delta = Math.max(0, Math.min(86400, resetEpoch - Math.floor(Date.now() / 1000)));
+    return { rateLimited: true, retryAfterSeconds: delta };
+  }
+  return { rateLimited: true };
 }
 
 function isGitHubNotFound(error: unknown): error is GitHubApiError {
@@ -162,7 +190,14 @@ export class GitHubAdapter implements GitHubWorkflowPublicationPort, RollbackHis
       } catch {
         // Ignore JSON parse errors
       }
-      throw new GitHubApiError(errorMessage, response.status, documentationUrl);
+      const rateLimit = gitHubRateLimitDetails(response.status, response.headers, errorMessage);
+      throw new GitHubApiError(
+        errorMessage,
+        response.status,
+        documentationUrl,
+        rateLimit.retryAfterSeconds,
+        rateLimit.rateLimited ? true : undefined
+      );
     }
 
     if (responseOptions?.expectedStatus !== undefined && response.status !== responseOptions.expectedStatus) {
@@ -235,7 +270,18 @@ export class GitHubAdapter implements GitHubWorkflowPublicationPort, RollbackHis
         } catch {
           // Ignore JSON parse errors.
         }
-        throw new Error(errorMessage);
+        const rateLimit = gitHubRateLimitDetails(response.status, response.headers, errorMessage);
+        return {
+          success: false,
+          error: errorMessage,
+          diagnostic: failureDiagnostic({
+            category: rateLimit.rateLimited ? 'rate_limit' : classifyHttpFailure(response.status),
+            provider: 'github',
+            operation: 'verify',
+            httpStatus: response.status,
+            ...(rateLimit.retryAfterSeconds !== undefined ? { retryAfterSeconds: rateLimit.retryAfterSeconds } : {}),
+          }),
+        };
       }
       const user = await response.json() as GitHubUser;
       const scopes = (response.headers.get('x-oauth-scopes') ?? '')
@@ -244,7 +290,11 @@ export class GitHubAdapter implements GitHubWorkflowPublicationPort, RollbackHis
         .filter(Boolean);
       return { success: true, login: user.login, ...(typeof user.id === 'number' ? { id: user.id } : {}), ...(scopes.length > 0 ? { scopes } : {}) };
     } catch (error) {
-      return { success: false, error: error instanceof Error ? error.message : String(error) };
+      return {
+        success: false,
+        error: error instanceof Error ? error.message : String(error),
+        diagnostic: classifyErrorToDiagnostic(error, { provider: 'github', operation: 'verify' }),
+      };
     }
   }
 

@@ -1,4 +1,11 @@
 import { isDeepStrictEqual } from 'node:util';
+import {
+  auditSafeDiagnostic,
+  classifyErrorToDiagnostic,
+  failureDiagnosticSchema,
+  redactDiagnostic,
+  type FailureDiagnostic,
+} from '../errors/failure-diagnostic.js';
 import { ConnectionRepository } from '../../adapters/db/repositories/connection.repository.js';
 import { AuditRepository } from '../../adapters/db/repositories/audit.repository.js';
 import { getSecretStore } from '../../adapters/secrets/secret-store.js';
@@ -7,6 +14,7 @@ import { secretManagerRegistry } from '../registry/secretmanager.registry.js';
 import { githubCiDeployPermissionProblem } from './ci-deploy.service.js';
 import { normalizeConnectionScope, type Connection } from '../entities/connection.entity.js';
 import { redactExactValues } from '../../utils/redact-exact-values.js';
+import { redactSensitiveString } from '../../utils/redact-sensitive-string.js';
 
 const connectionRepo = new ConnectionRepository();
 const auditRepo = new AuditRepository();
@@ -147,8 +155,8 @@ export type VerifyConnectionOutcome =
   | { kind: 'unknown_provider'; error: string }
   | { kind: 'changed'; error: string }
   | { kind: 'verified'; message: string; data: Record<string, unknown> }
-  | { kind: 'failed'; error: string }
-  | { kind: 'threw'; error: string };
+  | { kind: 'failed'; error: string; diagnostic?: FailureDiagnostic }
+  | { kind: 'threw'; error: string; diagnostic?: FailureDiagnostic };
 
 /**
  * Verify a stored provider connection by instantiating its adapter and
@@ -186,21 +194,47 @@ export async function verifyConnection(provider: string, scope?: string): Promis
     collectSuppliedValues(credentials);
     return credentials;
   };
+  const scrubValue = <T>(value: T): T => {
+    const exactScrubbed = redactExactValues(value, suppliedValues);
+    const scrubPatterns = (node: unknown): unknown => {
+      if (typeof node === 'string') return redactSensitiveString(node);
+      if (Array.isArray(node)) return node.map(scrubPatterns);
+      if (node && typeof node === 'object') {
+        return Object.fromEntries(Object.entries(node).map(([k, v]) => [k, scrubPatterns(v)]));
+      }
+      return node;
+    };
+    return scrubPatterns(exactScrubbed) as T;
+  };
+  const scrubDiagnostic = (diagnostic: FailureDiagnostic): FailureDiagnostic =>
+    redactDiagnostic(diagnostic, (text) => redactSensitiveString(redactExactValues(text, suppliedValues)));
   const finish = (outcome: Extract<VerifyConnectionOutcome, { kind: 'verified' | 'failed' | 'threw' }>,
     auditDetails?: Record<string, unknown>, enriched?: Record<string, unknown>): VerifyConnectionOutcome => {
     const status = outcome.kind === 'verified' ? 'verified' : 'failed';
+    const safeOutcome: Extract<VerifyConnectionOutcome, { kind: 'verified' | 'failed' | 'threw' }> =
+      outcome.kind !== 'verified' && outcome.diagnostic
+        ? { ...outcome, diagnostic: scrubDiagnostic(outcome.diagnostic) }
+        : outcome;
+    const safeAuditDetails = auditDetails
+      ? {
+          ...auditDetails,
+          ...('diagnostic' in safeOutcome && safeOutcome.diagnostic
+            ? { diagnostic: auditSafeDiagnostic(safeOutcome.diagnostic) }
+            : {}),
+        }
+      : undefined;
     try {
       const stored = enriched && (registeredProvider?.credentialStorage?.encode(enriched) ?? enriched);
       const encrypted = stored ? secretStore.encryptObject(stored) : connection.credentialsEncrypted;
-      const saved = connectionRepo.recordVerificationIfUnchanged(connection, status, encrypted, auditDetails && {
+      const saved = connectionRepo.recordVerificationIfUnchanged(connection, status, encrypted, safeAuditDetails && {
         action: `connection.${status}`, resourceType: 'connection', resourceId: connection.id,
-        details: redactExactValues({ provider, scope: scope || null, ...auditDetails }, suppliedValues),
+        details: scrubValue({ provider, scope: scope || null, ...safeAuditDetails }),
       });
       if (!saved) return { kind: 'changed', error: 'The connection changed during verification. Verify the current connection to refresh its status.' };
     } catch {
       return { kind: 'threw', error: 'The verification result could not be saved. Retry verification against the current connection.' };
     }
-    return redactExactValues(outcome, suppliedValues);
+    return scrubValue(safeOutcome);
   };
 
   // Secret managers verify through their own registry/adapter interface.
@@ -217,15 +251,20 @@ export async function verifyConnection(provider: string, scope?: string): Promis
           data: { ...(result.identity ? { identity: result.identity } : {}) },
         }, {});
       }
+      const parsedDiag = failureDiagnosticSchema.safeParse((result as { diagnostic?: unknown }).diagnostic);
+      const diagnostic = parsedDiag.success ? parsedDiag.data : undefined;
       return finish({
         kind: 'failed',
         error: result.error ?? 'Verification failed',
-      });
+        ...(diagnostic ? { diagnostic } : {}),
+      }, diagnostic ? { diagnostic: auditSafeDiagnostic(diagnostic) } : undefined);
     } catch (error) {
+      const diagnostic = classifyErrorToDiagnostic(error, { provider, operation: 'verify' });
       return finish({
         kind: 'threw',
         error: error instanceof Error ? error.message : String(error),
-      });
+        diagnostic,
+      }, { diagnostic: auditSafeDiagnostic(diagnostic) });
     }
   }
 
@@ -262,6 +301,7 @@ export async function verifyConnection(provider: string, scope?: string): Promis
         workspaceId?: string;
         workspaces?: Array<{ id: string; name?: string }>;
         tokenKind?: 'user' | 'account' | 'unknown';
+        diagnostic?: unknown;
       }>
     }).verify(scope || undefined);
 
@@ -307,10 +347,19 @@ export async function verifyConnection(provider: string, scope?: string): Promis
       }, { email: result.email, accountId: result.accountId, version: result.version }, enriched);
     } else {
       const errorMsg = `${registeredProvider.metadata.displayName} verification failed: ${result.error}.`;
-      return finish({ kind: 'failed', error: errorMsg }, { reason: result.error });
+      const parsedDiag = failureDiagnosticSchema.safeParse(result.diagnostic);
+      const diagnostic = parsedDiag.success ? parsedDiag.data : undefined;
+      return finish(
+        { kind: 'failed', error: errorMsg, ...(diagnostic ? { diagnostic } : {}) },
+        { reason: result.error, ...(diagnostic ? { diagnostic: auditSafeDiagnostic(diagnostic) } : {}) }
+      );
     }
   } catch (error) {
-    return finish({ kind: 'threw', error: `Verification failed: ${error}.` }, { error: String(error) });
+    const diagnostic = classifyErrorToDiagnostic(error, { provider, operation: 'verify' });
+    return finish(
+      { kind: 'threw', error: `Verification failed: ${error}.`, diagnostic },
+      { error: String(error), diagnostic: auditSafeDiagnostic(diagnostic) }
+    );
   }
 }
 

@@ -1,4 +1,11 @@
 import { RejectedCloudCredential } from '../../../domain/errors/rejected-cloud-credential.js';
+import {
+  classifyHttpFailure,
+  failureDiagnostic,
+  FailureDiagnosticError,
+  parseRetryAfterSeconds,
+  sanitizeProviderCode,
+} from '../../../domain/errors/failure-diagnostic.js';
 import { scramVerifier } from '../../../utils/scram.js';
 import crypto from 'crypto';
 import { AZURE_DATABASE_ROOTS } from './azure-database-roots.js';
@@ -49,7 +56,19 @@ export async function azureClientToken(access: AzureAccess, scope: string, fetch
     if (onCredentialRejected?.()) throw new RejectedCloudCredential('Azure');
     throw new InvalidAzureClientSecret(message);
   }
-  throw new Error(message);
+  const providerCode = sanitizeProviderCode(body.error);
+  const retryAfterSeconds = parseRetryAfterSeconds(response.headers?.get?.('retry-after'));
+  throw new FailureDiagnosticError(
+    failureDiagnostic({
+      category: classifyHttpFailure(response.status),
+      provider: 'azure',
+      operation: 'token',
+      httpStatus: response.status,
+      ...(providerCode ? { providerCode } : {}),
+      ...(retryAfterSeconds !== undefined ? { retryAfterSeconds } : {}),
+    }),
+    message
+  );
 }
 
 export interface AzureTokenProvider { get(scope: string): Promise<string>; readonly fetchImpl: typeof fetch }
@@ -68,7 +87,7 @@ export class AzureTokens {
   }
 }
 
-export interface RestResult { status: number; body: Record<string, unknown> }
+export interface RestResult { status: number; body: Record<string, unknown>; retryAfterSeconds?: number }
 
 export async function azureRest(tokens: AzureTokenProvider, scope: string, method: string, url: string, body?: unknown, headers: Record<string, string> = {}): Promise<RestResult> {
   const response = await tokens.fetchImpl(url, {
@@ -78,7 +97,8 @@ export async function azureRest(tokens: AzureTokenProvider, scope: string, metho
   const text = await response.text();
   let parsed: Record<string, unknown> = {};
   try { parsed = text ? JSON.parse(text) as Record<string, unknown> : {}; } catch { parsed = { text: text.slice(0, 2000) }; }
-  return { status: response.status, body: parsed };
+  const retryAfterSeconds = parseRetryAfterSeconds(response.headers?.get?.('retry-after'));
+  return { status: response.status, body: parsed, ...(retryAfterSeconds !== undefined ? { retryAfterSeconds } : {}) };
 }
 
 export function azureError(result: RestResult): string {
