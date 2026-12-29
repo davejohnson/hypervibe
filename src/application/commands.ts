@@ -33,7 +33,7 @@ import { registerHvCloudConnectionsTools } from '../tools/hv-cloud-connections.t
 import { registerHvCloudSecretsTools } from '../tools/hv-cloud-secrets.tools.js';
 import { registerBackupFile } from './backup-file.js';
 import { registerCloudRequestCommands } from './cloud-requests.js';
-import { getPluginCommands } from '../plugin/registry.js';
+import { getPluginCommand, getPluginCommands } from '../plugin/registry.js';
 import { createPluginCommandContext } from '../plugin/runtime-context.js';
 
 /** Commands use the classic public schema API for CLI parsing and guidance. */
@@ -259,10 +259,19 @@ export function createCommandRegistry(ctx: CommandContext, readCloudLogin?: Clou
       entry.command.name,
       entry.command.description,
       entry.command.inputShape,
-      (args) => entry.command.execute(
-        createPluginCommandContext(ctx, entry.allowedProviders, { allowAppStoreSubmit: entry.allowAppStoreSubmit }),
-        args
-      ),
+      (args) => {
+        const current = getPluginCommand(entry.command.name);
+        if (!current || current.pluginName !== entry.pluginName || current.command !== entry.command) {
+          return commandError(
+            'UNSUPPORTED',
+            `Command "${entry.command.name}" is unavailable because plugin "${entry.pluginName}" is no longer loaded.`
+          );
+        }
+        return current.command.execute(
+          createPluginCommandContext(ctx, current.allowedProviders, { allowAppStoreSubmit: current.allowAppStoreSubmit }),
+          args
+        );
+      },
       { access: entry.command.access }
     );
   }

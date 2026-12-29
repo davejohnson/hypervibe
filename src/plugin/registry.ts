@@ -16,7 +16,11 @@ import {
   unregisterPluginCredentialRoles,
 } from '../domain/services/connection-roles.js';
 import { isProviderOnlyDeployEnvKey } from '../domain/services/deploy-env-file.js';
-import { createPluginIosBindingContext, createStandalonePluginReadContext } from './runtime-context.js';
+import {
+  createPluginIosApplyContext,
+  createPluginIosPlanContext,
+  createStandalonePluginReadContext,
+} from './runtime-context.js';
 import {
   SUPPORTED_PLUGIN_API_VERSIONS,
   type HypervibePlugin,
@@ -188,17 +192,33 @@ function assertSafeConfirmationField(pluginName: string, commandName: string, fi
       `Plugin "${pluginName}" command "${commandName}" confirmation field "${fieldName}" must be a plain z.boolean().optional() without defaults or transforms.`
     );
   }
-  const inner = schema.unwrap();
-  const coerceFlag = (inner as { def?: { coerce?: boolean } }).def?.coerce === true;
-  if (!(inner instanceof z.ZodBoolean) || coerceFlag) {
+  const outerChecks = (schema as { def?: { checks?: unknown[] } }).def?.checks;
+  if (Array.isArray(outerChecks) && outerChecks.length > 0) {
     throw new Error(
-      `Plugin "${pluginName}" command "${commandName}" confirmation field "${fieldName}" must be a plain non-coerced z.boolean().optional().`
+      `Plugin "${pluginName}" command "${commandName}" confirmation field "${fieldName}" must not attach checks or overwrites.`
+    );
+  }
+  const inner = schema.unwrap();
+  const innerDef = (inner as { def?: { coerce?: boolean; checks?: unknown[] } }).def;
+  if (!(inner instanceof z.ZodBoolean) || innerDef?.coerce === true || (Array.isArray(innerDef?.checks) && innerDef.checks.length > 0)) {
+    throw new Error(
+      `Plugin "${pluginName}" command "${commandName}" confirmation field "${fieldName}" must be a plain non-coerced z.boolean().optional() without checks or overwrites.`
     );
   }
   const omitted = schema.safeParse(undefined);
-  const stringFalse = schema.safeParse('false');
+  const literalFalse = schema.safeParse(false);
   const literalTrue = schema.safeParse(true);
-  if (!omitted.success || omitted.data !== undefined || stringFalse.success || !literalTrue.success || literalTrue.data !== true) {
+  const stringFalse = schema.safeParse('false');
+  const stringTrue = schema.safeParse('true');
+  const numberOne = schema.safeParse(1);
+  if (
+    !omitted.success || omitted.data !== undefined
+    || !literalFalse.success || literalFalse.data !== false
+    || !literalTrue.success || literalTrue.data !== true
+    || stringFalse.success
+    || stringTrue.success
+    || numberOne.success
+  ) {
     throw new Error(
       `Plugin "${pluginName}" command "${commandName}" confirmation field "${fieldName}" failed strict boolean confirmation validation.`
     );
@@ -418,8 +438,8 @@ export function registerPlugin(plugin: HypervibePlugin): void {
     if (iosIntegration) {
       registerPluginIosIntegration({
         owner: name,
-        plan: (params) => iosIntegration.plan(createPluginIosBindingContext(allowedProviders), params),
-        applyAction: (params) => iosIntegration.applyAction(createPluginIosBindingContext(allowedProviders), params),
+        plan: (params) => iosIntegration.plan(createPluginIosPlanContext(allowedProviders, params.environment?.id ?? null), params),
+        applyAction: (params) => iosIntegration.applyAction(createPluginIosApplyContext(allowedProviders, params.project.id, params.envName), params),
         ciSecrets: (params) => iosIntegration.ciSecrets(createStandalonePluginReadContext(allowedProviders), params),
         submissionClient: (scopeHint) => iosIntegration.submissionClient(createStandalonePluginReadContext(allowedProviders), scopeHint),
       });

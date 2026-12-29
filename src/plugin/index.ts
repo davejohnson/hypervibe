@@ -24,7 +24,8 @@ export {
   type PluginGcpCloudRunServicePatch,
   type PluginGcpCloudRunStartupProbePatch,
   type PluginHostingProvider,
-  type PluginIosBindingContext,
+  type PluginIosApplyContext,
+  type PluginIosPlanContext,
   type PluginLogSourceOutcome,
   type PluginProjectSummary,
   type PluginReadContext,
@@ -76,7 +77,8 @@ export {
 export {
   createPluginCommandContext,
   createPluginConnectContext,
-  createPluginIosBindingContext,
+  createPluginIosApplyContext,
+  createPluginIosPlanContext,
   createPluginReadContext,
   createStandalonePluginReadContext,
 } from './runtime-context.js';

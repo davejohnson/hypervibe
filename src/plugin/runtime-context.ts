@@ -17,7 +17,8 @@ import type {
   PluginConnectionSummary,
   PluginDecryptedCredentials,
   PluginEnvironmentInspection,
-  PluginIosBindingContext,
+  PluginIosApplyContext,
+  PluginIosPlanContext,
   PluginReadContext,
   PluginVerifiedConnectionResolution,
 } from './types.js';
@@ -327,16 +328,47 @@ export function createStandalonePluginReadContext(
 }
 
 /**
- * Scoped context for iOS plan/apply hooks: can read and merge ONLY `platformBindings.ios`
- * on the target environment, never unrelated bindings.
+ * Read-only, target-bound context for iOS planning: can read ONLY `platformBindings.ios`
+ * on the single target environment resolved by core, and cannot mutate any environment.
  */
-export function createPluginIosBindingContext(
-  allowedProviders: ReadonlySet<string>
-): PluginIosBindingContext {
+export function createPluginIosPlanContext(
+  allowedProviders: ReadonlySet<string>,
+  targetEnvironmentId: string | null
+): PluginIosPlanContext {
   const base = createStandalonePluginReadContext(allowedProviders);
   const envRepo = new EnvironmentRepository();
 
-  const readRecord = (environmentId: string): Record<string, unknown> => {
+  const readRecord = (): Record<string, unknown> => {
+    if (!targetEnvironmentId) return {};
+    const environment = envRepo.findById(targetEnvironmentId);
+    const raw = environment?.platformBindings?.ios;
+    return raw && typeof raw === 'object' && !Array.isArray(raw) ? raw as Record<string, unknown> : {};
+  };
+
+  return {
+    ...base,
+    readIosBindings(): Record<string, unknown> {
+      return readRecord();
+    },
+  };
+}
+
+/**
+ * Writable, target-bound context for iOS apply: resolves the single target environment
+ * for `(projectId, envName)` and allows reading/merging ONLY its `platformBindings.ios`.
+ */
+export function createPluginIosApplyContext(
+  allowedProviders: ReadonlySet<string>,
+  projectId: string,
+  envName: string
+): PluginIosApplyContext {
+  const envRepo = new EnvironmentRepository();
+  const resolveTargetId = (): string | null =>
+    envRepo.findByProjectAndName(projectId, envName)?.id ?? null;
+  const base = createStandalonePluginReadContext(allowedProviders);
+
+  const readRecord = (environmentId: string | null): Record<string, unknown> => {
+    if (!environmentId) return {};
     const environment = envRepo.findById(environmentId);
     const raw = environment?.platformBindings?.ios;
     return raw && typeof raw === 'object' && !Array.isArray(raw) ? raw as Record<string, unknown> : {};
@@ -344,12 +376,12 @@ export function createPluginIosBindingContext(
 
   return {
     ...base,
-    readIosBindings(environmentId: string): Record<string, unknown> {
-      return readRecord(environmentId);
+    readIosBindings(): Record<string, unknown> {
+      return readRecord(resolveTargetId());
     },
-    mergeIosBindings(environmentId: string, patch: (current: Record<string, unknown>) => Record<string, unknown>): void {
-      const environment = envRepo.findById(environmentId);
-      if (!environment) return;
+    mergeIosBindings(patch: (current: Record<string, unknown>) => Record<string, unknown>): void {
+      const environmentId = resolveTargetId();
+      if (!environmentId) return;
       const next = patch(readRecord(environmentId));
       envRepo.updatePlatformBindings(environmentId, {
         ios: { ...next, updatedAt: new Date().toISOString() },

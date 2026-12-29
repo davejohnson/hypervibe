@@ -4,6 +4,7 @@ import type { PlanAction } from '../plan/plan.types.js';
 import {
   missingAppStorePluginMessage,
   validateAppStoreCiSecrets,
+  validateIosActionForSpec,
   validateIosPluginActions,
 } from '../plan/ios-action.contract.js';
 import type { EnvironmentSpec } from '../spec/spec.schema.js';
@@ -90,7 +91,7 @@ export async function planIosThroughRegistry(params: {
   }
   const result = await active.plan(params);
   return {
-    actions: validateIosPluginActions(result.actions),
+    actions: validateIosPluginActions(result.actions, params.environmentSpec.ios.bundleId),
     warnings: result.warnings,
   };
 }
@@ -106,6 +107,22 @@ export async function applyIosActionThroughRegistry(params: {
     const message = missingAppStorePluginMessage();
     return { success: false, status: 'blocked', message, error: message };
   }
+  const spec = params.environmentSpec.ios;
+  if (!spec) {
+    return {
+      success: false,
+      message: 'iOS action without ios spec',
+      error: 'The spec no longer declares an ios section for this environment.',
+    };
+  }
+  const checked = validateIosActionForSpec(params.action, spec.bundleId);
+  if (!checked.ok) {
+    return {
+      success: false,
+      message: checked.message,
+      error: checked.error,
+    };
+  }
   return active.applyAction(params);
 }
 
@@ -120,9 +137,11 @@ export function resolveAppStoreCiSecretsThroughRegistry(params: {
     return { secrets: [], error: missingAppStorePluginMessage('Syncing App Store Connect CI secrets') };
   }
   const resolved = active.ciSecrets(params);
+  if (resolved.error) {
+    return { secrets: [], error: resolved.error };
+  }
   return {
     secrets: validateAppStoreCiSecrets(resolved.secrets),
-    ...(resolved.error ? { error: resolved.error } : {}),
   };
 }
 

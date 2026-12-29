@@ -327,20 +327,25 @@ export interface HypervibePluginCommand {
   ) => Promise<CommandEnvelope> | CommandEnvelope;
 }
 
-export interface PluginIosBindingContext extends PluginReadContext {
-  readIosBindings(environmentId: string): Record<string, unknown>;
-  mergeIosBindings(environmentId: string, patch: (current: Record<string, unknown>) => Record<string, unknown>): void;
+/** Read-only iOS binding context bound by core to the single target environment during hv_plan. */
+export interface PluginIosPlanContext extends PluginReadContext {
+  readIosBindings(): Record<string, unknown>;
+}
+
+/** Writable iOS binding context bound by core to the single resolved target environment during hv_apply. */
+export interface PluginIosApplyContext extends PluginIosPlanContext {
+  mergeIosBindings(patch: (current: Record<string, unknown>) => Record<string, unknown>): void;
 }
 
 export interface HypervibePluginIosIntegration {
   provider: 'appstoreconnect';
   packageName?: string;
   plan(
-    ctx: PluginIosBindingContext,
+    ctx: PluginIosPlanContext,
     params: { project: Project; environmentSpec: EnvironmentSpec; environment: Environment | null }
   ): Promise<{ actions: PlanAction[]; warnings: string[] }>;
   applyAction(
-    ctx: PluginIosBindingContext,
+    ctx: PluginIosApplyContext,
     params: { project: Project; envName: string; environmentSpec: EnvironmentSpec; action: PlanAction }
   ): Promise<{ success: boolean; status?: 'pending' | 'blocked'; message: string; error?: string; data?: Record<string, unknown> }>;
   ciSecrets(
