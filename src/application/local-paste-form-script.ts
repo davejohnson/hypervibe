@@ -72,6 +72,10 @@ document.querySelectorAll('form').forEach(form => {
         savingInputs.push(input);
       }
     } else {
+      // Native submissions omit disabled controls. Keep the clicked confirmation only.
+      if (event.submitter?.name === 'copy') {
+        form.addEventListener('formdata', e => e.formData.set(button.name, button.value), { once: true });
+      }
       for (const input of form.querySelectorAll('input[type=password]')) {
         input.readOnly = true;
         savingInputs.push(input);

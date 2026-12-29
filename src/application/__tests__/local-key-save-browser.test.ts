@@ -144,6 +144,48 @@ describe('saving on the local setup pages', { timeout: 60_000 }, () => {
     } finally { await page.close(); }
   });
 
+  it('keeps a key copy pending through a second click and permits a retry after rejection', async () => {
+    const opened = Promise.withResolvers<string>();
+    const release = Promise.withResolvers<void>();
+    const attempts: string[] = [];
+    const result = servePastePage({
+      key: 'browser-test-copy', provider: 'test', scope: 'staging', waitMs: 15000, openBrowser: opened.resolve,
+      spec: { confirmCopy: true, tabTitle: 'Example', titleHtml: 'Example', leadHtml: '', rows: [], agent: 'Codex',
+        storedWhere: 'Test', done: { title: 'Complete', note: '' } },
+      accept: async value => {
+        attempts.push(value);
+        if (attempts.length === 1) { await release.promise; return { ok: false, error: 'Rejected' }; }
+        return { ok: true, message: 'Saved' };
+      },
+    });
+    const page = await browser.newPage();
+    try {
+      const url = await opened.promise;
+      await page.goto(url);
+      await page.evaluate("document.querySelector('form').requestSubmit()");
+      await page.getByRole('alert').waitFor();
+      expect(attempts).toEqual([]);
+      await page.goto(url);
+      const pending = await page.evaluate(`(() => {
+        const button = document.querySelector('button[type=submit]');
+        let submissions = 0;
+        button.form.addEventListener('submit', () => submissions++);
+        button.click();
+        button.click();
+        return { disabled: button.disabled, busy: button.getAttribute('aria-busy'), submissions };
+      })()`);
+      expect(pending).toEqual({ disabled: true, busy: 'true', submissions: 1 });
+      release.resolve();
+      await page.getByRole('alert').waitFor();
+      expect(attempts).toEqual(['yes']);
+      const retry = page.locator('button[type=submit]');
+      await retry.click();
+      await retry.waitFor({ state: 'detached' });
+      expect(attempts).toEqual(['yes', 'yes']);
+      expect((await result).status).toBe('connected');
+    } finally { release.resolve(); await page.close(); }
+  });
+
   it('shows progress on the native single-value form and allows a corrected value after rejection', async () => {
     const opened = Promise.withResolvers<string>();
     const checking = Promise.withResolvers<void>();
