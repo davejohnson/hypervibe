@@ -86,6 +86,20 @@ export function readPluginConfig(dataDir = getDataDir()): PluginConfigFile {
 }
 
 /**
+ * Re-check plugins.json on disk to verify a configured plugin is still installed
+ * and enabled. Fails closed if the config was removed, corrupted, or no longer
+ * lists the plugin as enabled.
+ */
+export function isConfiguredPluginEnabled(name: string, dataDir = getDataDir()): boolean {
+  try {
+    const config = readPluginConfig(dataDir);
+    return config.plugins.some((entry) => entry.name === name && entry.enabled);
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Atomically write `<dataDir>/plugins.json` using an O_EXCL private temp file and rename,
  * rejecting any existing symlink or non-regular file at the target path.
  */
@@ -266,7 +280,7 @@ export async function loadConfiguredPlugins(options: { dataDir?: string } = {}):
     if (!entry.enabled || alreadyLoaded.has(entry.name)) continue;
     try {
       const plugin = await importPluginModule(entry.entry);
-      registerPlugin(plugin);
+      registerPlugin(plugin, { isEnabledOnDisk: () => isConfiguredPluginEnabled(plugin.name, dataDir) });
       loaded.push(plugin);
       alreadyLoaded.add(plugin.name);
     } catch (error) {
@@ -349,8 +363,9 @@ export async function installPlugin(
   const previousPlugin = getRegisteredPlugin(plugin.name);
 
   if (previousPlugin) unregisterPlugin(plugin.name);
+  const diskEnabledCheck = () => isConfiguredPluginEnabled(plugin.name, dataDir);
   try {
-    registerPlugin(plugin);
+    registerPlugin(plugin, { isEnabledOnDisk: diskEnabledCheck });
   } catch (error) {
     if (previousPlugin) {
       try { registerPlugin(previousPlugin); } catch { /* best-effort restore */ }

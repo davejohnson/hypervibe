@@ -26,6 +26,8 @@ export interface AppStoreSubmissionClient {
 export interface IosIntegrationHandler {
   /** Plugin or built-in source name for diagnostics/ownership. */
   owner: string;
+  /** Optional liveness check so cross-process removal revokes execution immediately. */
+  isActive?: () => boolean;
   plan(params: {
     project: Project;
     environmentSpec: EnvironmentSpec;
@@ -61,11 +63,16 @@ export function unregisterPluginIosIntegration(owner: string): void {
 }
 
 export function getActiveIosIntegration(): IosIntegrationHandler | undefined {
+  if (!pluginIosIntegration) return undefined;
+  if (pluginIosIntegration.isActive && !pluginIosIntegration.isActive()) {
+    pluginIosIntegration = undefined;
+    return undefined;
+  }
   return pluginIosIntegration;
 }
 
 export function hasActiveIosIntegration(): boolean {
-  return Boolean(pluginIosIntegration);
+  return Boolean(getActiveIosIntegration());
 }
 
 export async function planIosThroughRegistry(params: {

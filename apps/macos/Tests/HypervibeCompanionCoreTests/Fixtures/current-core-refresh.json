@@ -1795,6 +1795,40 @@
     },
     "hint": "Follow each returned connectionAction with hv_connections. For other missing connections use action=\"describe\" with the provider, project and scope."
   },
+  "iosPluginMissingNeeds": {
+    "ok": true,
+    "data": {
+      "project": {
+        "id": "00000000-0000-4000-8000-000000000003",
+        "name": "companion-ios-upgrade"
+      },
+      "connections": [
+        {
+          "provider": "appstoreconnect",
+          "status": "plugin_missing",
+          "scope": "com.example.companion",
+          "environments": [
+            "production"
+          ],
+          "reasons": [
+            "iOS bundle ID / TestFlight"
+          ],
+          "guidance": "iOS App Store Connect management requires @hypervibe/plugin-appstoreconnect. Install it with: hypervibe plugin add @hypervibe/plugin-appstoreconnect"
+        },
+        {
+          "provider": "cloudrun",
+          "environments": [
+            "production"
+          ],
+          "reasons": [
+            "hosting"
+          ],
+          "status": "missing"
+        }
+      ]
+    },
+    "hint": "Follow each returned connectionAction with hv_connections. For other missing connections use action=\"describe\" with the provider, project and scope."
+  },
   "cloudAccounts": {
     "ok": true,
     "data": {

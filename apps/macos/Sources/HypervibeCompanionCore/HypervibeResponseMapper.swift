@@ -329,7 +329,8 @@ enum HypervibeResponseMapper {
                 // Anything not confirmed is shown as needing a look, never as fine.
                 status: ConnectionNeed.Status(rawValue: need.status) ?? .unverified,
                 purposes: need.reasons ?? [],
-                environments: need.environments ?? []
+                environments: need.environments ?? [],
+                guidance: need.guidance
             )
         }
     }
@@ -1277,6 +1278,7 @@ private struct ConnectionNeedsToolData: Decodable {
         let scope: String?
         let environments: [String]?
         let reasons: [String]?
+        let guidance: String?
     }
 }
 

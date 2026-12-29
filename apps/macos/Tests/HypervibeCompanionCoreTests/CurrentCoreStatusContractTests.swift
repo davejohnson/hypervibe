@@ -192,6 +192,11 @@ struct CurrentCoreStatusContractTests {
         #expect(!catalog.connections.contains { saved in needs.contains { $0.mayUse(saved) } })
         #expect(HypervibeMCPClient.connectionNeedsArguments(projectName: "shop")
             == ["project": "shop", "view": "requirements"])
+
+        let iosUpgradeNeeds = try HypervibeResponseMapper.decodeConnectionNeeds(refreshFixture("iosPluginMissingNeeds"))
+        let appStoreNeed = try #require(iosUpgradeNeeds.first { $0.provider == "appstoreconnect" })
+        #expect(appStoreNeed.status == .pluginMissing)
+        #expect(appStoreNeed.guidance?.contains("hypervibe plugin add @hypervibe/plugin-appstoreconnect") == true)
     }
 
     @Test

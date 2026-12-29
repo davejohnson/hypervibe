@@ -214,6 +214,12 @@ export async function planIos(
 
   const adapterResult = resolveAppStoreConnectAdapter(ctx, spec.bundleId);
   if ('error' in adapterResult) {
+    if (adapterResult.unreadable) {
+      return {
+        actions: unverifiedDesiredActions(spec, appName),
+        warnings: [`Cannot plan iOS for ${spec.bundleId}: ${adapterResult.error} iOS actions are unverified.`],
+      };
+    }
     return {
       actions: [],
       warnings: [`Cannot plan iOS for ${spec.bundleId}: ${adapterResult.error}`],

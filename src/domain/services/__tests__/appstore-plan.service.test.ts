@@ -93,6 +93,21 @@ describe('appstore-plan.service', () => {
     expect(result.warnings[0]).toContain(BUNDLE);
   });
 
+  it('marks iOS actions unverified instead of returning a clean empty plan when a verified key cannot be decrypted', async () => {
+    const repo = new ConnectionRepository();
+    const connection = repo.create({
+      provider: 'appstoreconnect',
+      credentialsEncrypted: 'corrupted-ciphertext-cannot-decrypt',
+    });
+    repo.updateStatus(connection.id, 'verified');
+
+    const result = await planIos({ project, environmentSpec: envSpec(), environment });
+    expect(result.actions.length).toBeGreaterThan(0);
+    expect(result.actions.every((action) => action.verified === false)).toBe(true);
+    expect(result.actions.every((action) => action.metadata?.blockedReason === 'ios_observation_unknown')).toBe(true);
+    expect(result.warnings[0]).toContain('could not be decrypted');
+  });
+
   it('plans the full chain with dependsOn when nothing exists', async () => {
     seedConnection();
     spyObserve({});

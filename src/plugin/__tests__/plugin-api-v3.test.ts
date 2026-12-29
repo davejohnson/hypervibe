@@ -35,6 +35,7 @@ import {
   getPluginCommand,
   installPlugin,
   loadConfiguredPlugins,
+  pluginsConfigPath,
   registerPlugin,
   removePlugin,
   resetPlugins,
@@ -513,6 +514,43 @@ describe('Plugin API v3: iOS action validation, scoped contexts, and missing-plu
     expect(registryWithoutPlugin.get('hv_appstore_status')).toBeUndefined();
     expect(registryWithoutPlugin.get('hv_appstore_submit')).toBeUndefined();
 
+    // hv_status reports unknown/plugin_missing instead of bundleIdRegistered:false or inSync:true
+    vi.spyOn(PlanService.prototype, 'observeEnvironment').mockResolvedValueOnce({
+      observed: {
+        provider: 'railway',
+        observedAt: '2026-12-29T00:00:00.000Z',
+        projectExists: true,
+        services: [{
+          name: 'web',
+          externalId: 'svc-1',
+          workloadKind: 'web',
+          customDomains: [],
+          config: {},
+          envVarKeys: [],
+          envVarHashes: {},
+          status: 'running',
+        }],
+        databases: [],
+        partial: false,
+        warnings: [],
+      },
+      warnings: [],
+    });
+    const statusWithoutPlugin = await registryWithoutPlugin.execute('hv_status', { project: project.name, env: 'staging' });
+    expect(statusWithoutPlugin.ok).toBe(true);
+    expect(statusWithoutPlugin.data).toMatchObject({
+      inSync: false,
+      ios: {
+        bundleId: 'com.example.app',
+        observed: false,
+        status: 'plugin_missing',
+        bundleIdRegistered: 'unknown',
+        capabilitiesMissing: 'unknown',
+        appRecord: 'unknown',
+        message: expect.stringContaining(`hypervibe plugin add ${APPSTORE_PLUGIN_PACKAGE}`),
+      },
+    });
+
     const preflight = new PlanService().preflight(envSpec, 'staging', spec);
     expect(preflight).toContainEqual(expect.objectContaining({
       category: 'prerequisite',
@@ -650,5 +688,66 @@ describe('Plugin API v3: iOS action validation, scoped contexts, and missing-plu
     expect(getPluginCommand('hv_appstore_status')).toBeUndefined();
     const afterRemoval = await registry.execute('hv_appstore_status', { appIdentifier: 'com.example.app' });
     expect(afterRemoval).toMatchObject({ ok: false, error: { code: 'UNSUPPORTED' } });
+  });
+
+  it('revokes commands and iOS actions in an already-running process immediately when another process removes the plugin on disk', async () => {
+    const pluginDir = path.resolve(process.cwd(), 'plugins/appstoreconnect');
+    await installPlugin(pluginDir, { dataDir: directory });
+
+    // Simulate long-running MCP process starting up and building its CommandRegistry once
+    resetPlugins();
+    const loaded = await loadConfiguredPlugins({ dataDir: directory });
+    expect(loaded.loaded.map((plugin) => plugin.name)).toContain(APPSTORE_PLUGIN_PACKAGE);
+    const ctx = createCommandContext();
+    const runningRegistry = createCommandRegistry(ctx);
+    const project = ctx.repos.projects.create({ name: 'mcp-live-revoke', defaultPlatform: 'railway' });
+    const env = ctx.repos.environments.create({ projectId: project.id, name: 'staging' });
+    const envSpec = environmentSpecSchema.parse({
+      hosting: { provider: 'railway' },
+      services: { web: {} },
+      ios: { bundleId: 'com.example.revoke' },
+    });
+
+    // Simulate another process (CLI `hypervibe plugin remove`) updating plugins.json on disk
+    // without touching this running process's in-memory registries.
+    fs.writeFileSync(pluginsConfigPath(directory), JSON.stringify({ schema: 1, plugins: [] }), 'utf8');
+
+    const statusResult = await runningRegistry.execute('hv_appstore_status', { appIdentifier: 'com.example.revoke' });
+    expect(statusResult).toMatchObject({ ok: false, error: { code: 'UNSUPPORTED' } });
+
+    const submitResult = await runningRegistry.execute('hv_appstore_submit', {
+      environment: 'staging',
+      appIdentifier: 'com.example.revoke',
+    });
+    expect(submitResult).toMatchObject({ ok: false, error: { code: 'UNSUPPORTED' } });
+
+    const applyAfterCrossProcessRemoval = await applyIosActionThroughRegistry({
+      project,
+      envName: 'staging',
+      environmentSpec: envSpec,
+      action: {
+        id: 'ios:bundle-id:com.example.revoke',
+        type: 'create',
+        resource: { kind: 'ios', name: 'com.example.revoke', provider: 'appstoreconnect' },
+        verified: true,
+        reason: 'Register',
+        metadata: { operation: IOS_OPERATIONS.bundleIdRegister, bundleId: 'com.example.revoke' },
+      },
+    });
+    expect(applyAfterCrossProcessRemoval).toMatchObject({
+      success: false,
+      status: 'blocked',
+      error: expect.stringContaining(`hypervibe plugin add ${APPSTORE_PLUGIN_PACKAGE}`),
+    });
+
+    const planAfterCrossProcessRemoval = await planIosThroughRegistry({ project, environmentSpec: envSpec, environment: env });
+    expect(planAfterCrossProcessRemoval.actions).toEqual([]);
+    expect(planAfterCrossProcessRemoval.warnings[0]).toContain(`hypervibe plugin add ${APPSTORE_PLUGIN_PACKAGE}`);
+
+    const submissionAfterRemoval = resolveAppStoreSubmissionClientThroughRegistry('com.example.revoke');
+    expect(submissionAfterRemoval).toMatchObject({
+      pluginMissing: true,
+      error: expect.stringContaining(`hypervibe plugin add ${APPSTORE_PLUGIN_PACKAGE}`),
+    });
   });
 });

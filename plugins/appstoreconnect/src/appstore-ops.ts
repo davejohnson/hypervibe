@@ -19,13 +19,16 @@ export interface BetaTesterInput {
 export function resolveAppStoreConnectCredentials(
   ctx: PluginReadContext,
   scopeHint?: string
-): { credentials: AppStoreConnectCredentials } | { error: string; connectionMissing?: true } {
+): { credentials: AppStoreConnectCredentials } | { error: string; connectionMissing?: true; unreadable?: true } {
   const resolved = ctx.resolveVerifiedConnection<AppStoreConnectCredentials>('appstoreconnect', scopeHint);
   if (resolved.kind === 'ok') {
     return { credentials: resolved.credentials };
   }
   if (resolved.kind === 'missing') {
     return { connectionMissing: true, error: resolved.error };
+  }
+  if (resolved.kind === 'unreadable') {
+    return { unreadable: true, error: resolved.error };
   }
   return { error: resolved.error };
 }
@@ -36,7 +39,7 @@ export function resolveAppStoreConnectCredentials(
 export function resolveAppStoreConnectAdapter(
   ctx: PluginReadContext,
   scopeHint?: string
-): { adapter: AppStoreConnectAdapter } | { error: string; connectionMissing?: true } {
+): { adapter: AppStoreConnectAdapter } | { error: string; connectionMissing?: true; unreadable?: true } {
   const result = resolveAppStoreConnectCredentials(ctx, scopeHint);
   if ('error' in result) return result;
   const adapter = new AppStoreConnectAdapter();

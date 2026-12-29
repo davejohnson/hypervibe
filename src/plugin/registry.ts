@@ -71,6 +71,12 @@ export const BUILTIN_LOG_OPTION_NAMES = new Set([
 export interface RegisteredPluginRecord {
   plugin: HypervibePlugin;
   allowedProviders: ReadonlySet<string>;
+  isEnabledOnDisk?: () => boolean;
+}
+
+export interface RegisterPluginOptions {
+  /** Optional cross-process disk-liveness predicate supplied by the plugin loader. */
+  isEnabledOnDisk?: () => boolean;
 }
 
 export interface PluginLoadFailure {
@@ -259,7 +265,7 @@ function validatePluginShape(plugin: unknown): asserts plugin is HypervibePlugin
   }
 }
 
-export function registerPlugin(plugin: HypervibePlugin): void {
+export function registerPlugin(plugin: HypervibePlugin, options: RegisterPluginOptions = {}): void {
   validatePluginShape(plugin);
   const name = plugin.name.trim();
   if (registeredPlugins.has(name)) {
@@ -438,6 +444,7 @@ export function registerPlugin(plugin: HypervibePlugin): void {
     if (iosIntegration) {
       registerPluginIosIntegration({
         owner: name,
+        isActive: () => ensurePluginActive(name),
         plan: (params) => iosIntegration.plan(createPluginIosPlanContext(allowedProviders, params.environment?.id ?? null), params),
         applyAction: (params) => iosIntegration.applyAction(createPluginIosApplyContext(allowedProviders, params.project.id, params.envName), params),
         ciSecrets: (params) => iosIntegration.ciSecrets(createStandalonePluginReadContext(allowedProviders), params),
@@ -477,7 +484,26 @@ export function registerPlugin(plugin: HypervibePlugin): void {
     });
   }
 
-  registeredPlugins.set(name, { plugin, allowedProviders });
+  registeredPlugins.set(name, {
+    plugin,
+    allowedProviders,
+    ...(options.isEnabledOnDisk ? { isEnabledOnDisk: options.isEnabledOnDisk } : {}),
+  });
+}
+
+/**
+ * Verify that a registered plugin is still active. For disk-configured plugins,
+ * re-checks plugins.json so a removal performed in another process (such as CLI
+ * `hypervibe plugin remove` while an MCP server is running) revokes execution immediately.
+ */
+export function ensurePluginActive(name: string): boolean {
+  const existing = registeredPlugins.get(name);
+  if (!existing) return false;
+  if (existing.isEnabledOnDisk && !existing.isEnabledOnDisk()) {
+    unregisterPlugin(name);
+    return false;
+  }
+  return true;
 }
 
 export function unregisterPlugin(name: string): boolean {
