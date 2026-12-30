@@ -30,25 +30,42 @@ type componentStep struct {
 	shared    bool
 }
 
+// Browser reviews and fresh plans use the same labels for local recovery
+// and for already verified components, independent of provider descriptions.
+const (
+	finalizeComponent = "Finalize the acknowledged component after exact observation; no provider mutation."
+	boundComponent    = "Exact retained filesystem component verified (control plane only)."
+)
+
+func componentKeys() func(string) bool {
+	pattern := regexp.MustCompile(`^[a-z][a-z0-9-]*$`)
+	seen := make(map[string]bool)
+	return func(key string) bool {
+		if seen[key] || key == "constructor" || !pattern.MatchString(key) {
+			return false
+		}
+		seen[key] = true
+		return true
+	}
+}
+
 // Validate the whole graph before any read. Resolve edges and snapshot
 // bindings here so a provider callback cannot change a later step.
 func volumeSteps(name string, target VolumeTarget, components []VolumeComponent, bindings map[string]VolumeBinding) ([]componentStep, error) {
 	if !target.validMount(name) || len(components) == 0 || len(bindings) != len(components) {
 		return nil, errors.New("expected one resolved mount and an explicit binding state for every component")
 	}
-	keyPattern := regexp.MustCompile(`^[a-z][a-z0-9-]*$`)
+	addKey := componentKeys()
 	prefix := "volume:" + name + ":"
 	steps := make([]componentStep, len(components))
-	seen := make(map[string]bool)
 	remaining := make([]int, len(components))
 	children := make(map[string][]int)
 	for i, c := range components {
-		if !keyPattern.MatchString(c.Key) || c.Key == "constructor" || seen[c.Key] || strings.TrimSpace(c.Description) == "" ||
+		if !addKey(c.Key) || strings.TrimSpace(c.Description) == "" ||
 			c.DependsOn == nil || c.Billable == nil || (c.Operation != CreateVolume && c.Operation != UpdateVolume) ||
 			(c.SharedPrerequisite && c.Operation != UpdateVolume) {
 			return nil, errors.New("invalid volume component declaration")
 		}
-		seen[c.Key] = true
 		scope := target
 		scope.Component = c.Key
 		binding := bindings[c.Key]

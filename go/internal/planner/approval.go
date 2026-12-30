@@ -96,6 +96,19 @@ func (a ApprovedVolumePlan) Changes() []ComponentDecision {
 	})
 }
 
+// BoundComponents preserves the evidence needed to resume a partial mount.
+// A shared prerequisite without a retained identity confers no ownership.
+func (a ApprovedVolumePlan) BoundComponents() []VolumeAction {
+	var bound []VolumeAction
+	for _, step := range a.review.plan.steps {
+		action := step.Decision.action
+		if action.Operation == NoopVolume && action.Target.Component != "" && action.ExternalID != "" {
+			bound = append(bound, action)
+		}
+	}
+	return bound
+}
+
 // CheckApproval compares fresh evidence with the entire approved artifact.
 // Only the original plan can be returned, never a regenerated substitute.
 func (p VolumePlan) CheckApproval(ctx context.Context, current ReviewScope, read ReadVolumeApproval) (ApprovedVolumePlan, error) {

@@ -188,6 +188,9 @@ func TestApplyWorker(t *testing.T) {
 		if point == "during write" || point == "before verification" {
 			f.exitDuringExecution(t, point)
 		}
+		if point == "network dispatch" || point == "network verification" {
+			f.exitDuringNetwork(t, point)
+		}
 		f.db = f.open(t)
 		claim := claimApply(t, f.db, f.approved(t, f.Staged))
 		next := finishDisk(t, beginStep(t, claim))

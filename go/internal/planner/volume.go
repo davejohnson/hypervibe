@@ -165,9 +165,14 @@ func planVolume(ctx context.Context, action VolumeAction, binding VolumeBinding,
 		action.Operation = FinalizeVolume
 		if action.Target.Component == "" {
 			action.Billable = false
+		} else {
+			action.Description = finalizeComponent
 		}
 	case binding.State == Bound:
 		action.Operation = NoopVolume
+		if action.Target.Component != "" {
+			action.Description = boundComponent
+		}
 	default:
 		return VolumeDecision{}
 	}

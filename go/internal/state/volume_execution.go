@@ -14,7 +14,14 @@ import (
 type VolumeDriver struct {
 	Provider, AccountID string
 	Observe             planner.ObserveVolume
-	Write               func(context.Context, planner.VolumeAction) (VolumeWrite, error)
+	Write               func(context.Context, VolumeChange) (VolumeWrite, error)
+}
+
+// Prerequisites maps each direct dependency's component key to the exact
+// verified identity. The driver receives its own copy for this write.
+type VolumeChange struct {
+	planner.VolumeAction
+	Prerequisites map[string]string
 }
 
 // The zero value means the effect is unknown. Only an explicit refusal
@@ -34,9 +41,15 @@ func (c ApplyClaim) Execute(ctx context.Context, driver VolumeDriver) error {
 		return errors.New("missing volume apply claim")
 	}
 	first, ok := c.remaining[0].Decision.Action()
-	if !ok || !c.browser || driver.AccountID != c.scope.AccountID || driver.Provider != first.Target.Provider ||
-		driver.Observe == nil || (first.Operation != planner.FinalizeVolume && driver.Write == nil) {
+	if !ok || !c.browser || driver.AccountID != c.scope.AccountID || driver.Provider != first.Target.Provider || driver.Observe == nil {
 		return c.stop(ctx, errors.New("expected a scoped driver and saved browser approval"))
+	}
+	// A recovery plan may combine a local finalization and a later write.
+	for _, change := range c.remaining {
+		action, ok := change.Decision.Action()
+		if !ok || (driver.Write == nil && action.Operation != planner.FinalizeVolume) {
+			return c.stop(ctx, errors.New("driver cannot execute all reviewed changes"))
+		}
 	}
 	mount, err := c.readMount(ctx, first)
 	if err != nil {
@@ -72,7 +85,25 @@ func (d VolumeDriver) confirms(ctx context.Context, target planner.VolumeTarget,
 }
 
 func (c ApplyClaim) executeNext(ctx context.Context, driver VolumeDriver, m *volumeMount) (*ApplyClaim, error) {
-	action, ok := c.remaining[0].Decision.Action()
+	change := c.remaining[0]
+	// Recheck the reviewed no-ops in dependency order. A successful write
+	// in this attempt never adds a prerequisite to the reviewed set.
+	ready := make(map[string]planner.VolumeAction, len(c.bound))
+	for _, a := range c.bound {
+		if !driver.confirms(ctx, a.Target, a.ExternalID) {
+			return nil, c.stop(ctx, errors.New("retained volume component is no longer ready"))
+		}
+		ready[a.ID] = a
+	}
+	prerequisites := make(map[string]string, len(change.DependsOn))
+	for _, id := range change.DependsOn {
+		a, ok := ready[id]
+		if !ok {
+			return nil, c.stop(ctx, errors.New("missing reviewed volume prerequisite"))
+		}
+		prerequisites[a.Target.Component] = a.ExternalID
+	}
+	action, ok := change.Decision.Action()
 	if !ok || !driver.confirms(ctx, action.Target, action.ExternalID) {
 		return nil, c.stop(ctx, errors.New("volume observation no longer confirms the reviewed action"))
 	}
@@ -95,7 +126,7 @@ func (c ApplyClaim) executeNext(ctx context.Context, driver VolumeDriver, m *vol
 	}
 	id := action.ExternalID
 	if action.Operation != planner.FinalizeVolume {
-		id, err = step.write(ctx, driver, m, intent)
+		id, err = step.write(ctx, driver, m, intent, prerequisites)
 		if err != nil {
 			return nil, err
 		}
@@ -121,11 +152,11 @@ func (s applyStep) interrupt(ctx context.Context, cause error) error {
 	return errors.Join(cause, ctx.Err(), err)
 }
 
-func (s *applyStep) write(ctx context.Context, driver VolumeDriver, m *volumeMount, intent *bindingEdit) (string, error) {
+func (s *applyStep) write(ctx context.Context, driver VolumeDriver, m *volumeMount, intent *bindingEdit, prerequisites map[string]string) (string, error) {
 	result := VolumeNotAttempted()
 	var writeErr error
 	if ctx.Err() == nil {
-		result, writeErr = driver.Write(ctx, s.action)
+		result, writeErr = driver.Write(ctx, VolumeChange{VolumeAction: s.action, Prerequisites: prerequisites})
 	}
 	if result.refused && writeErr == nil {
 		local, cancel := settlement(ctx)

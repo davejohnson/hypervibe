@@ -50,6 +50,7 @@ type applyAttempt struct {
 type ApplyClaim struct {
 	applyAttempt
 	spent     *atomic.Bool
+	bound     []planner.VolumeAction
 	remaining []planner.ComponentDecision
 	receipts  []applyReceipt
 }
@@ -132,7 +133,7 @@ func ReserveVolumeApply(ctx context.Context, db *sql.DB, approved planner.Approv
 	}
 	return ApplyClaim{
 		applyAttempt: applyAttempt{db: db, scope: scope, browser: browser, id: id.String(), document: string(raw), started: now},
-		spent:        new(atomic.Bool), remaining: changes,
+		spent:        new(atomic.Bool), bound: approved.BoundComponents(), remaining: changes,
 	}, nil
 }
 

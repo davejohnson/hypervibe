@@ -9,6 +9,7 @@ import { EnvironmentRepository } from '../../.build/runtime-source/adapters/db/r
 import { ProjectSpecRepository } from '../../.build/runtime-source/adapters/db/repositories/spec.repository.js';
 import { RunRepository } from '../../.build/runtime-source/adapters/db/repositories/run.repository.js';
 import { parseServiceVolumeBindings, planServiceVolumes } from '../../.build/runtime-source/domain/services/service-volume.service.js';
+import { applyVolumeComponent, observeVolumeComponents } from '../../.build/runtime-source/domain/services/service-volume-components.js';
 
 const input = JSON.parse(readFileSync(0, 'utf8'));
 assert.equal(process.env.HOME, process.cwd());
@@ -71,7 +72,7 @@ async function approve(runs, fixture) {
       assert.deepEqual(confirmed, ['volume:[redacted]']);
       break;
     }
-    assert.deepEqual(confirmed, run.plan.actions.map(action => action.id));
+    assert.deepEqual(confirmed, run.plan.actions.filter(action => action.type !== 'noop').map(action => action.id));
   }
 }
 
@@ -105,6 +106,60 @@ function bindings(runs) {
   return { web, next: action.verified ? action.type : 'blocked' };
 }
 
+async function interruptedComponents(runs) {
+  const { environmentId, plan } = runs.findById(input.id);
+  const attempt = reserve(runs);
+  assert.equal(attempt.reason, 'reserved');
+  const environments = new EnvironmentRepository();
+  const driver = {
+    async applyComponent(_, key) {
+      return { success: true, mutationAttempted: true, externalId: key === 'filesystem' ? 'disk-1' : 'net-1' };
+    },
+    async observeComponent(_, key) {
+      if (key === 'network') throw new Error('Simulated verification timeout');
+      return { state: 'present', externalId: 'disk-1', pendingDeletion: false };
+    },
+  };
+  for (const action of plan.actions) {
+    const retained = parseServiceVolumeBindings(environments.findById(environmentId));
+    const result = await applyVolumeComponent({ driver, action, retained, save(serviceVolumes) {
+      const current = environments.findById(environmentId);
+      assert.ok(environments.replacePlatformBindingsIfUnchanged(current, { ...current.platformBindings, serviceVolumes }));
+    } });
+    assert.equal(result.success, action.metadata.component === 'filesystem');
+    runs.addReceipt(attempt.id, { step: action.id, status: result.success ? 'success' : result.status, timestamp: new Date().toISOString() });
+  }
+  runs.updateStatus(attempt.id, 'blocked');
+  return attempt;
+}
+
+async function components(runs) {
+  const { projectId, environmentId, plan } = runs.findById(input.id);
+  const environment = new EnvironmentRepository().findById(environmentId);
+  const binding = parseServiceVolumeBindings(environment).web;
+  const { target } = plan.actions[0].metadata;
+  assert.deepEqual(binding.target, target);
+  const driver = {
+    components: () => [
+      ...['filesystem', 'network'].map(key => ({ key, description: key, dependsOn: [], operation: 'create', billable: true })),
+      { key: 'attachment', description: 'Attach disk', dependsOn: ['filesystem', 'network'], operation: 'update', billable: false },
+    ],
+    async observeComponent(_, key, retained) {
+      const externalId = retained[key]?.externalId;
+      return externalId ? { state: 'present', externalId, pendingDeletion: false } : { state: 'absent' };
+    },
+  };
+  const web = { provider: 'fixture', target, binding, components: await observeVolumeComponents(driver, target, binding) };
+  const environmentSpec = { hosting: { provider: web.provider }, services: { web: { volume: { mountPath: target.mountPath } } } };
+  const { actions } = planServiceVolumes({ environment, environmentSpec, observed: { serviceVolumes: { web } } });
+  if (actions.some(action => !action.verified)) return { next: 'blocked' };
+  if (actions.every(action => action.type === 'noop')) return { next: 'noop' };
+  const first = runs.create({ projectId, environmentId, type: 'plan', plan: { ...plan, actions } }).id;
+  runs.updateStatus(first, 'succeeded');
+  await approve(runs, { first, projectId });
+  return { first, next: actions.filter(a => a.requiresConfirm).map(a => a.metadata.component).join(',') };
+}
+
 function inspect(runs) {
   const { status, receipts } = runs.findById(input.id);
   return { status, receipts };
@@ -133,9 +188,9 @@ function reserve(runs) {
 try {
   initializeDatabase();
   const runs = new RunRepository();
-  const operations = { seed, reserve, inspect, bindings };
+  const operations = { seed, reserve, inspect, bindings, components, interruptedComponents };
   assert.ok(Object.hasOwn(operations, input.operation));
-  const result = operations[input.operation](runs);
+  const result = await operations[input.operation](runs);
   if ((input.operation === 'seed' && input.review) || (input.operation === 'bindings' && input.recover)) await approve(runs, result);
   process.stdout.write(JSON.stringify(result));
 } finally {

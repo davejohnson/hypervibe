@@ -56,7 +56,7 @@ func TestVolumeExecutionRequiresDurableEvidence(t *testing.T) {
 	claim := f.executionClaim(t, f.First, "")
 	driver := testDriver()
 	var writes, reads int
-	driver.Write = func(_ context.Context, action planner.VolumeAction) (VolumeWrite, error) {
+	driver.Write = func(_ context.Context, action VolumeChange) (VolumeWrite, error) {
 		writes++
 		if action.ID != "volume:web" || action.Operation != planner.CreateVolume || reads != 1 {
 			t.Fatalf("unexpected write %+v after %d reads", action, reads)
@@ -92,7 +92,7 @@ func TestVolumeExecutionStopsAtFirstUnverifiedComponent(t *testing.T) {
 	claim := f.executionClaim(t, f.Staged, "")
 	driver := testDriver()
 	writes := 0
-	driver.Write = func(_ context.Context, a planner.VolumeAction) (VolumeWrite, error) {
+	driver.Write = func(_ context.Context, a VolumeChange) (VolumeWrite, error) {
 		writes++
 		if a.Target.Component != "filesystem" {
 			t.Fatal("released the next step")
@@ -117,7 +117,7 @@ func TestVolumeExecutionPartialRefusal(t *testing.T) {
 	f := newBrowserFixture(t, "scoped")
 	claim := f.executionClaim(t, f.Staged, "")
 	driver := testDriver()
-	driver.Write = func(_ context.Context, a planner.VolumeAction) (VolumeWrite, error) {
+	driver.Write = func(_ context.Context, a VolumeChange) (VolumeWrite, error) {
 		switch a.Target.Component {
 		case "filesystem":
 			return AcknowledgedVolume("fs-1"), nil
@@ -142,7 +142,7 @@ func TestVolumeExecutionPartialRefusal(t *testing.T) {
 func (f *applyFixture) exitDuringExecution(t *testing.T, point string) {
 	claim := f.executionClaim(t, f.First, "")
 	driver := testDriver()
-	driver.Write = func(context.Context, planner.VolumeAction) (VolumeWrite, error) {
+	driver.Write = func(context.Context, VolumeChange) (VolumeWrite, error) {
 		if point == "during write" {
 			os.Exit(17)
 		}
@@ -183,7 +183,7 @@ func TestVolumeExecutionCrashRecovery(t *testing.T) {
 				// A separate, still valid browser approval cannot overwrite the unresolved intent.
 				second := f.executionClaim(t, f.Staged, "")
 				driver := testDriver()
-				driver.Write = func(context.Context, planner.VolumeAction) (VolumeWrite, error) {
+				driver.Write = func(context.Context, VolumeChange) (VolumeWrite, error) {
 					t.Fatal("duplicate write")
 					return VolumeWrite{}, nil
 				}
@@ -234,7 +234,7 @@ func TestVolumeExecutionWriteEvidence(t *testing.T) {
 				}
 				return observeDisk(ctx, target, id)
 			}
-			driver.Write = func(context.Context, planner.VolumeAction) (VolumeWrite, error) {
+			driver.Write = func(context.Context, VolumeChange) (VolumeWrite, error) {
 				if tc.cancel {
 					cancel()
 				}
@@ -271,7 +271,7 @@ func TestVolumeExecutionEditsDuringWrite(t *testing.T) {
 			f := newBrowserFixture(t, "scoped")
 			claim := f.executionClaim(t, f.First, "")
 			driver := testDriver()
-			driver.Write = func(context.Context, planner.VolumeAction) (VolumeWrite, error) {
+			driver.Write = func(context.Context, VolumeChange) (VolumeWrite, error) {
 				if _, err := f.db.Exec(tc.mutation, f.EnvironmentID); err != nil {
 					t.Fatal(err)
 				}
@@ -336,7 +336,7 @@ func TestVolumeExecutionRejectsUnsafeStarts(t *testing.T) {
 			case "wrong provider":
 				driver.Provider = "other"
 			}
-			driver.Write = func(context.Context, planner.VolumeAction) (VolumeWrite, error) {
+			driver.Write = func(context.Context, VolumeChange) (VolumeWrite, error) {
 				t.Fatal("unsafe write")
 				return VolumeWrite{}, nil
 			}
@@ -374,7 +374,7 @@ func TestVolumeExecutionCopiesCannotReplay(t *testing.T) {
 	claim := f.executionClaim(t, f.First, "")
 	var writes atomic.Int32
 	driver := testDriver()
-	driver.Write = func(context.Context, planner.VolumeAction) (VolumeWrite, error) {
+	driver.Write = func(context.Context, VolumeChange) (VolumeWrite, error) {
 		writes.Add(1)
 		return AcknowledgedVolume("disk-1"), nil
 	}
@@ -402,7 +402,7 @@ func TestVolumeExecutionRejectsStaleResults(t *testing.T) {
 			f := newBrowserFixture(t, "scoped")
 			claim := f.executionClaim(t, f.First, "")
 			driver := testDriver()
-			driver.Write = func(context.Context, planner.VolumeAction) (VolumeWrite, error) {
+			driver.Write = func(context.Context, VolumeChange) (VolumeWrite, error) {
 				return AcknowledgedVolume("disk-1"), nil
 			}
 			driver.Observe = func(ctx context.Context, target planner.VolumeTarget, id string) (planner.VolumeObservation, error) {

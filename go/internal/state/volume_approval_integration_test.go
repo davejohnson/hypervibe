@@ -287,26 +287,31 @@ func TestVolumeApprovalRejectsRedactedConfirmation(t *testing.T) {
 
 func TestVolumeApprovalRejectsInvalidDocuments(t *testing.T) {
 	f := newBrowserFixture(t, "scoped")
-	for name, mutation := range map[string]string{
+	f.rejectSavedChanges(t, f.Staged, map[string]string{
 		"missing unmanaged identity": "json_set(plan,'$.unmanaged',json('[{}]'))",
 		"nonbillable create":         "json_set(plan,'$.actions[0].billable',json('false'))",
 		"null warnings":              "json_set(plan,'$.warnings',null)",
 		"unknown field":              "json_set(plan,'$.actions[0].metadata.unknown',1)",
 		"duplicate component":        "json_set(plan,'$.actions[1]',plan -> '$.actions[0]')",
 		"extra coordinate":           "json_set(plan,'$.actions[0].metadata.target.instanceScope.region','elsewhere')",
-	} {
+		"unverified dependency":      "json_set(plan,'$.actions[1].dependsOn',json_array('volume:web:filesystem'))",
+		"omitted dependencies":       "json_remove(plan,'$.actions[0].dependsOn')",
+	})
+}
+
+func (f *applyFixture) rejectSavedChanges(t *testing.T, id string, mutations map[string]string) {
+	t.Helper()
+	_, scope, _ := f.reviewed(t, id)
+	db := f.open(t)
+	for name, mutation := range mutations {
 		t.Run(name, func(t *testing.T) {
-			_, scope, _ := f.reviewed(t, f.Staged)
-			db := f.open(t)
 			var raw []byte
-			if err := db.QueryRow("SELECT "+mutation+" FROM runs WHERE id=?", f.Staged).Scan(&raw); err != nil {
+			if err := db.QueryRow("SELECT "+mutation+" FROM runs WHERE id=?", id).Scan(&raw); err != nil {
 				t.Fatal(err)
 			}
-			if err := db.Close(); err != nil {
-				t.Fatal(err)
-			}
-			scope.SavedPlanHash = sha256.Sum256(raw)
-			if review, err := planner.DecodeVolumeReview(scope, raw); err == nil || len(review.Confirmations()) != 0 {
+			changed := scope
+			changed.SavedPlanHash = sha256.Sum256(raw)
+			if review, err := planner.DecodeVolumeReview(changed, raw); err == nil || len(review.Confirmations()) != 0 {
 				t.Fatal("decoded a proposal the browser could not confirm")
 			}
 		})
