@@ -165,9 +165,9 @@ function renderPastePageView(spec: PastePageSpec | CopyPageSpec, state: { nonce:
       : `<h1>${spec.titleHtml}</h1><p class="lead">${spec.leadHtml}</p>${rows}
 <form method="post" action="/connect/${state.nonce}">
 <input type="hidden" name="csrf" value="${state.csrf}">
-<button type="submit" name="copy" value="yes">Copy key</button></form>
+<button type="submit" name="copy" value="yes" data-busy="Copying…">Copy key</button></form>
 ${state.error ? `<p class="error" role="alert">${escapeHtml(state.error)}</p>` : ''}`;
-    return renderTaskPage({ tabTitle: spec.tabTitle, body, agent: spec.agent, storedWhere: spec.storedWhere });
+    return renderTaskPage({ tabTitle: spec.tabTitle, body, agent: spec.agent, storedWhere: spec.storedWhere, scriptNonce: state.scriptNonce });
   }
   const copy = spec.link?.copy ?? spec.sourceCopy;
   const body = state.connected
