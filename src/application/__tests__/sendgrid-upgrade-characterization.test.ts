@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import { SqliteAdapter } from '../../adapters/db/sqlite.adapter.js';
 import { SendGridAdapter } from '../../adapters/providers/sendgrid/sendgrid.adapter.js';
+import { registerBuiltinSendGridBridge } from '../../adapters/providers/sendgrid/builtin-bridge.js';
 import { SendGridLogsError } from '../../adapters/providers/sendgrid/sendgrid-email-logs.js';
 import {
   SENDGRID_LOGS_SAFE_MESSAGES,
@@ -51,7 +52,7 @@ beforeEach(() => {
 
 afterEach(() => {
   resetPlugins();
-  registerBuiltinSendGridIntegration(undefined);
+  registerBuiltinSendGridBridge();
   if (savedBuiltinSendGrid && !providerRegistry.has('sendgrid')) {
     providerRegistry.register(savedBuiltinSendGrid);
   }
@@ -263,8 +264,16 @@ describe('SendGrid PR 1 plugin contract, capability detector, and Plugin API v4 
         },
       },
     });
-    const checklist = requiredConnectionChecklist(ctx, spec);
-    expect(checklist.required.find((entry) => entry.provider === 'sendgrid')).toMatchObject({
+    const checklistWithoutIntegration = requiredConnectionChecklist(ctx, spec);
+    expect(checklistWithoutIntegration.required.find((entry) => entry.provider === 'sendgrid')).toMatchObject({
+      provider: 'sendgrid',
+      status: 'plugin_missing',
+      guidance: missingSendGridPluginMessage(),
+    });
+
+    registerBuiltinSendGridBridge();
+    const checklistWithBridge = requiredConnectionChecklist(ctx, spec);
+    expect(checklistWithBridge.required.find((entry) => entry.provider === 'sendgrid')).toMatchObject({
       provider: 'sendgrid',
       status: 'missing',
     });

@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { SendGridAdapter, type SendGridCredentials } from '../adapters/providers/sendgrid/sendgrid.adapter.js';
+import { createSendGridTransportForApiKeyThroughRegistry } from '../domain/registry/sendgrid-integration.registry.js';
 import type { Project } from '../domain/entities/project.entity.js';
 import type { PlanAction } from '../domain/plan/plan.types.js';
 import type { DnsRecordType } from '../domain/ports/dns.port.js';
@@ -62,9 +62,11 @@ export async function verifyDnsIntegrationSource(ctx: CommandContext, project: P
   try {
     if (source.kind === 'sendgrid-domain') {
       if (!environmentSpec.email.enabled || !environmentSpec.domain || dnsName(environmentSpec.domain) !== source.domain || typeof source.authorizationId !== 'string') return blocked('The email DNS consumer changed after planning.');
-      const adapter = new SendGridAdapter();
-      adapter.connect(ctx.secretStore.decryptObject<SendGridCredentials>(connection.credentialsEncrypted));
-      const authentications = await adapter.listDomainAuthentications();
+      const credentials = ctx.secretStore.decryptObject<{ apiKey?: string }>(connection.credentialsEncrypted);
+      if (!credentials?.apiKey) return blocked('Saved SendGrid connection is missing an API key. Reconnect it before continuing.');
+      const resolved = createSendGridTransportForApiKeyThroughRegistry(credentials.apiKey, 'SendGrid email DNS verification');
+      if ('error' in resolved) return blocked(resolved.error);
+      const authentications = await resolved.transport.listDomainAuthentications();
       const matches = authentications.filter(auth => dnsName(auth.domain) === source.domain);
       if (matches.length !== 1 || String(matches[0]!.id) !== source.authorizationId) return blocked('The exact SendGrid domain authentication is missing or changed. Run hv_plan again.');
       const records = desiredEmailDnsRecords(environmentSpec, { domainAuthentications: { status: 'known', items: matches } });

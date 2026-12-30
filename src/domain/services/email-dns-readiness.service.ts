@@ -1,6 +1,6 @@
 import { Resolver } from 'node:dns/promises';
 import { getDomain } from 'tldts';
-import type { SendGridSenderIdentityEvidence } from '../../adapters/providers/sendgrid/sendgrid.adapter.js';
+import type { SendGridSenderIdentityEvidence } from '../plan/sendgrid-plugin.contract.js';
 
 type Publication = 'published' | 'missing' | 'mismatch' | 'unknown';
 export interface DmarcReadiness {

@@ -538,3 +538,5 @@ providerRegistry.register({
     return adapter;
   },
 });
+
+import './builtin-bridge.js';

@@ -5,7 +5,8 @@ import type {
   SendGridDomainAuthentication,
   SendGridEventWebhookSettings,
   SendGridVerifiedSender,
-} from '../../adapters/providers/sendgrid/sendgrid.adapter.js';
+} from '../plan/sendgrid-plugin.contract.js';
+import { resolveSendGridTransportThroughRegistry } from '../registry/sendgrid-integration.registry.js';
 import {
   resolveCloudflareEmailSessionThroughRegistry,
   type CloudflareDnsRecordSummary as CloudflareDnsRecord,
@@ -24,7 +25,6 @@ import {
 import { cloudflareScopeHintsForDomain, normalizeDomainName } from './domain-scope.js';
 import { getProjectScopeHints } from './project-scope.js';
 import { hasSendGridEmail } from './infrastructure-engine-selection.js';
-import { getSendGridAdapter } from './sendgrid-ops.service.js';
 import {
   forwardedTo,
   resolveCloudflareEmailContext,
@@ -253,39 +253,40 @@ export async function resolveEmailIntegrationState(params: {
     ...(environmentSpec.domain ? [environmentSpec.domain] : []),
     ...getProjectScopeHints(project),
   ];
-  const sendgrid = wantsSendGrid ? getSendGridAdapter(scopeHints) : null;
+  const sendgrid = wantsSendGrid ? await resolveSendGridTransportThroughRegistry(scopeHints, { purpose: 'SendGrid email planning' }) : null;
   if (sendgrid && 'error' in sendgrid) {
     if (wantsDomain) domainAuthentications = unknown(sendgrid.error);
     if (wantsSender) verifiedSenders = unknown(sendgrid.error);
     if (wantsInbound) inboundRoutes = unknown(sendgrid.error);
     if (wantsDeliveryEvents) deliveryEvents = unknown(sendgrid.error);
   } else if (sendgrid) {
+    const adapter = sendgrid.transport;
     if (wantsDomain) {
       try {
-        domainAuthentications = known(await sendgrid.adapter.listDomainAuthentications());
+        domainAuthentications = known(await adapter.listDomainAuthentications());
       } catch (error) {
         domainAuthentications = unknown(error instanceof Error ? error.message : String(error));
       }
     }
     if (wantsSender) {
       try {
-        verifiedSenders = known(await sendgrid.adapter.listVerifiedSenders());
+        verifiedSenders = known(await adapter.listVerifiedSenders());
       } catch (error) {
         verifiedSenders = unknown(error instanceof Error ? error.message : String(error));
       }
     }
     if (wantsInbound) {
       try {
-        inboundRoutes = known(await sendgrid.adapter.listInboundParseWebhooks());
+        inboundRoutes = known(await adapter.listInboundParseWebhooks());
         const hostname = environmentSpec.email.inbound!.hostname.toLowerCase();
         const wantsSigning = environmentSpec.email.inbound?.signatureVerification !== undefined
           || Object.keys(inboundSigningBinding(params.environment ?? null)).length > 0;
         if (wantsSigning) inboundSigning = { status: 'unknown' };
         if (inboundRoutes.items.filter(route => route.hostname.toLowerCase() === hostname).length === 1) {
-          const exact = await sendgrid.adapter.getInboundParseWebhook(hostname);
+          const exact = await adapter.getInboundParseWebhook(hostname);
           inboundRoutes.items = inboundRoutes.items.map(route => route.hostname.toLowerCase() === hostname ? exact : route);
           if (wantsSigning) {
-            inboundSigning = await observeInboundSigning(sendgrid.adapter, hostname, exact);
+            inboundSigning = await observeInboundSigning(adapter, hostname, exact);
           }
         }
       } catch (error) {
@@ -295,12 +296,12 @@ export async function resolveEmailIntegrationState(params: {
     if (wantsDeliveryEvents) {
       try {
         const recordedId = signingBinding(params.environment ?? null).endpointId ?? asRecord(emailBindings(params.environment ?? null).deliveryEvents)?.endpointId;
-        deliveryEvents = knownValue(await sendgrid.adapter.getEventWebhookSettings(typeof recordedId === 'string' ? recordedId : undefined));
+        deliveryEvents = knownValue(await adapter.getEventWebhookSettings(typeof recordedId === 'string' ? recordedId : undefined));
         if (environmentSpec.email.deliveryEvents?.signatureVerification !== undefined || Object.keys(signingBinding(params.environment ?? null)).length) {
           eventSigning = { status: 'unknown' };
           const url = eventSigningUrl(params.environment ?? null, environmentSpec);
           if (url) {
-            try { eventSigning = { status: 'known', value: await sendgrid.adapter.resolveEventWebhookSigning(url, typeof recordedId === 'string' ? recordedId : undefined) }; } catch { /* unknown remains unknown */ }
+            try { eventSigning = { status: 'known', value: await adapter.resolveEventWebhookSigning(url, typeof recordedId === 'string' ? recordedId : undefined) }; } catch { /* unknown remains unknown */ }
           }
         }
       } catch (error) {
