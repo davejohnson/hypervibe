@@ -203,6 +203,10 @@ struct CurrentCoreStatusContractTests {
         #expect(cloudflareNeed.status == .pluginMissing)
         #expect(cloudflareNeed.scope == "example.com")
         #expect(cloudflareNeed.guidance?.contains("hypervibe plugin add @hypervibe/plugin-cloudflare") == true)
+
+        let sendgridUpgradeNeeds = try HypervibeResponseMapper.decodeConnectionNeeds(refreshFixture("sendgridUpgradeNeeds"))
+        let sendgridNeed = try #require(sendgridUpgradeNeeds.first { $0.provider == "sendgrid" })
+        #expect(sendgridNeed.status == .verified)
     }
 
     @Test
