@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterAll, expect, it, vi } from 'vitest';
 import { buildCloudRunConfiguration, gcpEngineBackend, planWithCloudRunRevisionMinimums, type GcpCloudRunServiceInput } from '../../../providers/gcp/tofu/gcp-engine.backend.js';
-import { ensureEngineBinary } from '../install.js';
+import { enginePluginCacheDir, ensureEngineBinary } from '../install.js';
 import { parseEnginePlan } from '../plan-mapping.js';
 import { runTofu, transferPrivateState } from '../runner.js';
 import { encryptionEnvironment, materializeWorkingDirectory } from '../workspace.js';
@@ -30,8 +30,8 @@ const email = `runtime@${projectId}.iam.gserviceaccount.com`;
 const serviceId = (name: string) => `projects/${projectId}/locations/${region}/services/${name}`;
 const labels = (name: string) => ({ 'managed-by': 'hypervibe', 'hv-service': name });
 
-// The Go integration test owns its private parent until it has inspected
-// the accepted binary plan with this same initialized provider workspace.
+// Only the saved plan, installed tools and a fresh inspection workspace
+// survive the planning process in the Go integration test.
 const inspectionParent = process.env.HYPERVIBE_TEST_CLOUD_RUN_DIR;
 const directory = fs.mkdtempSync(path.join(inspectionParent ?? os.tmpdir(), 'hv-cloud-run-scaling-'));
 const server = http.createServer((request, response) => {
@@ -54,11 +54,11 @@ const server = http.createServer((request, response) => {
 afterAll(() => {
   server.close();
   vi.unstubAllEnvs();
-  if (!inspectionParent) fs.rmSync(directory, { recursive: true, force: true });
+  fs.rmSync(directory, { recursive: true, force: true });
 });
 
 it('converges normalized Cloud Run revision scaling and plans requested limits with the pinned provider', async () => {
-  vi.stubEnv('HYPERVIBE_DATA_DIR', directory);
+  vi.stubEnv('HYPERVIBE_DATA_DIR', inspectionParent ?? directory);
   const installed = await ensureEngineBinary();
   if (!installed.ok) throw new Error(installed.error);
 
@@ -82,9 +82,13 @@ it('converges normalized Cloud Run revision scaling and plans requested limits w
   fs.writeFileSync(path.join(prior, 'terraform.tfstate'), JSON.stringify({ version: 4, serial: 1, lineage, resources }), { mode: 0o600 });
   const initEnv: Record<string, string> = {};
   for (const key of ['TF_CLI_CONFIG_FILE', 'TF_PLUGIN_CACHE_DIR']) if (process.env[key]) initEnv[key] = process.env[key];
+  if (inspectionParent) initEnv.TF_PLUGIN_CACHE_DIR ??= enginePluginCacheDir();
   const options = { binary: installed.binary, workingDirectory: work, redact: [], timeoutMs: 300_000 };
-  const init = await runTofu({ kind: 'init' }, { ...options, env: initEnv });
-  expect(init.exitCode, init.stderr || init.stdout).toBe(0);
+  const initialize = async (workingDirectory: string) => {
+    const init = await runTofu({ kind: 'init' }, { ...options, workingDirectory, env: initEnv });
+    expect(init.exitCode, init.stderr || init.stdout).toBe(0);
+  };
+  await initialize(work);
   const encryption = inspectionParent ? encryptionEnvironment(process.env.HYPERVIBE_TEST_CLOUD_RUN_KEY ?? '') : {};
   if (inspectionParent) {
     // Use OpenTofu to write the synthetic prior state into an empty, encrypted local backend.
@@ -121,8 +125,15 @@ it('converges normalized Cloud Run revision scaling and plans requested limits w
       await expect(JSON.stringify({ parsed, resources }, null, 2) + '\n').toMatchFileSnapshot('./fixtures/cloud-run-plan.json');
       if (inspectionParent) {
         fs.chmodSync(planFile, 0o600);
+        fs.copyFileSync(planFile, path.join(inspectionParent, 'scaling.tfplan'), fs.constants.COPYFILE_EXCL);
+        fs.rmSync(work, { recursive: true });
+        const inspection = materializeWorkingDirectory({
+          parent: path.join(inspectionParent, 'work'), requirements: gcpEngineBackend.providerRequirements,
+          configuration: { files: {}, resources: {} },
+        });
+        await initialize(inspection);
         fs.writeFileSync(path.join(inspectionParent, 'workspace.json'),
-          JSON.stringify({ Binary: installed.binary, Directory: work }), { mode: 0o600, flag: 'wx' });
+          JSON.stringify({ Binary: installed.binary, Directory: inspection }), { mode: 0o600, flag: 'wx' });
       }
     }
     return candidate.resource_changes;

@@ -36,7 +36,7 @@ func TestNativeCloudRunApproval(t *testing.T) {
 	if err := json.Unmarshal(raw, &w); err != nil || !strings.HasPrefix(w.Directory, dir+string(os.PathSeparator)) {
 		t.Fatal("missing private engine workspace")
 	}
-	plan := filepath.Join(w.Directory, "scaling.tfplan")
+	plan := filepath.Join(dir, "scaling.tfplan")
 	// The shipping recorder and browser must each accept the native bytes.
 	for _, tc := range []struct{ variant, rejection string }{
 		{"original", ""},
