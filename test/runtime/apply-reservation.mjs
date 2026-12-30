@@ -169,14 +169,16 @@ function inspect(runs) {
 function exportVolume(runs) {
   const { projectId, environmentId } = runs.findById(input.id);
   const project = new ProjectRepository().findById(projectId);
-  const environment = new EnvironmentRepository().findById(environmentId);
-  const root = process.cwd() + '/source';
-  const path = writeRepoBindingsForEnvironment(project, environment, root);
-  assert.ok(path);
+  const environments = new EnvironmentRepository();
+  const environment = environments.findById(environmentId);
+  const root = input.checkout ?? process.cwd() + '/source';
+  if (input.operation === 'exportVolume') assert.ok(writeRepoBindingsForEnvironment(project, environment, root));
   const exported = readRepoBindingsFile(project.name, root).document.environments.staging.platformBindings;
   const platformBindings = mergeRepoPlatformBindings({}, exported);
-  assert.deepEqual(parseServiceVolumeBindings({ platformBindings }), parseServiceVolumeBindings(environment));
-  return { web: platformBindings.serviceVolumes.web };
+  const stored = parseServiceVolumeBindings(environment);
+  assert.ok(stored?.web);
+  assert.deepEqual(parseServiceVolumeBindings({ platformBindings }), stored);
+  return { source: environments.bindingSource(environmentId), web: stored.web };
 }
 
 function reserve(runs) {
@@ -202,7 +204,7 @@ function reserve(runs) {
 try {
   initializeDatabase();
   const runs = new RunRepository();
-  const operations = { seed, reserve, inspect, bindings, components, interruptedComponents, exportVolume };
+  const operations = { seed, reserve, inspect, bindings, components, interruptedComponents, exportVolume, inspectExport: exportVolume };
   assert.ok(Object.hasOwn(operations, input.operation));
   const result = await operations[input.operation](runs);
   if ((input.operation === 'seed' && input.review) || (input.operation === 'bindings' && input.recover)) await approve(runs, result);

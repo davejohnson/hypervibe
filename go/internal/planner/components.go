@@ -110,6 +110,13 @@ func volumeSteps(name string, target VolumeTarget, components []VolumeComponent,
 	return ordered, nil
 }
 
+// ValidateVolumeComponents checks stored recovery evidence against the
+// registered graph without observing or proposing any provider changes.
+func ValidateVolumeComponents(name string, target VolumeTarget, components []VolumeComponent, bindings map[string]VolumeBinding) error {
+	_, err := volumeSteps(name, target, components, bindings)
+	return err
+}
+
 // PlanVolumeComponents returns only decisions reachable from verified
 // prerequisites. A proposed change, including local finalization, needs a
 // fresh plan before its dependents can even be observed.

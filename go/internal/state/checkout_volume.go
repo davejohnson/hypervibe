@@ -22,7 +22,7 @@ type CheckoutVolume struct {
 // PlanCheckoutVolume is a read-only recovery preview. Neither the checkout
 // nor a local record grants permission to adopt a disk or dispatch a write.
 func (r *Reader) PlanCheckoutVolume(ctx context.Context, q CheckoutVolume, observe planner.ObserveVolume) (planner.VolumePlan, error) {
-	if !r.SafeScope(q.AccountID) || !r.label(q.Service) || !r.label(q.Environment) || q.Target.Component != "" || observe == nil {
+	if observe == nil {
 		return planner.VolumePlan{}, errors.New("missing resolved volume scope")
 	}
 	saved, err := r.checkoutMount(ctx, q)
@@ -33,18 +33,7 @@ func (r *Reader) PlanCheckoutVolume(ctx context.Context, q CheckoutVolume, obser
 	if q.Components == nil {
 		plan = planner.PlanVolume(ctx, q.Service, q.Target, saved.Identity.binding(q.Target), observe)
 	} else {
-		bindings := make(map[string]planner.VolumeBinding)
-		for key, identity := range saved.Components {
-			target := q.Target
-			target.Component = key
-			bindings[key] = identity.binding(target)
-		}
-		for _, c := range q.Components {
-			if _, ok := bindings[c.Key]; !ok {
-				bindings[c.Key] = planner.VolumeBinding{State: planner.Unbound}
-			}
-		}
-		plan, err = planner.PlanVolumeComponents(ctx, q.Service, q.Target, q.Components, bindings, observe)
+		plan, err = planner.PlanVolumeComponents(ctx, q.Service, q.Target, q.Components, q.componentBindings(saved), observe)
 		if err != nil {
 			return planner.VolumePlan{}, err
 		}
@@ -58,6 +47,19 @@ func (r *Reader) PlanCheckoutVolume(ctx context.Context, q CheckoutVolume, obser
 		return planner.VolumePlan{}, errors.New("volume evidence changed during observation")
 	}
 	return plan, nil
+}
+
+func (q CheckoutVolume) componentBindings(saved retainedMount) map[string]planner.VolumeBinding {
+	bindings := make(map[string]planner.VolumeBinding)
+	for _, c := range q.Components {
+		bindings[c.Key] = planner.VolumeBinding{State: planner.Unbound}
+	}
+	for key, identity := range saved.Components {
+		target := q.Target
+		target.Component = key
+		bindings[key] = identity.binding(target)
+	}
+	return bindings
 }
 
 func (v volumeIdentity) binding(t planner.VolumeTarget) planner.VolumeBinding {
@@ -76,23 +78,11 @@ func (r *Reader) checkoutMount(ctx context.Context, q CheckoutVolume) (retainedM
 	if err := pinnedCheckout(ctx, dir, q.Repository, q.Commit, specRaw, bindingsRaw); err != nil {
 		return retainedMount{}, err
 	}
-	spec, bindings, err := r.decodeProject(q.Project, specRaw, bindingsRaw)
+	exported, err := r.exportedPlatform(q, specRaw, bindingsRaw)
 	if err != nil {
 		return retainedMount{}, err
 	}
-	if _, err := r.summarize(spec, bindings); err != nil {
-		return retainedMount{}, err
-	}
-	if raw := spec.Other["gitRemoteUrl"]; raw != nil {
-		var url string
-		if decodeDocument(raw, &url) != nil || !matchesRepository(q.Repository, url) {
-			return retainedMount{}, errors.New("project repository mismatch")
-		}
-	}
-	if spec.OwnerState != nil || !spec.Environments[q.Environment].wantsVolume(q.Service, q.Target) {
-		return retainedMount{}, errors.New("checkout does not declare the resolved mount")
-	}
-	saved, err := q.retained(bindings.Environments[q.Environment].Platform)
+	saved, err := q.retained(exported)
 	if err != nil {
 		return retainedMount{}, err
 	}
@@ -132,6 +122,34 @@ func (r *Reader) checkoutMount(ctx context.Context, q CheckoutVolume) (retainedM
 		return retainedMount{}, errors.New("missing retained volume evidence")
 	}
 	return saved, nil
+}
+
+func (r *Reader) exportedPlatform(q CheckoutVolume, specRaw, bindingsRaw []byte) (*platform, error) {
+	if !r.SafeScope(q.AccountID) || !r.label(q.Service) || !r.label(q.Environment) || q.Target.Component != "" {
+		return nil, errors.New("missing resolved volume scope")
+	}
+	spec, bindings, err := r.decodeProject(q.Project, specRaw, bindingsRaw)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := r.summarize(spec, bindings); err != nil {
+		return nil, err
+	}
+	if !q.matchesSpec(spec) {
+		return nil, errors.New("checkout does not declare the resolved mount")
+	}
+	return bindings.Environments[q.Environment].Platform, nil
+}
+
+func (q CheckoutVolume) matchesSpec(spec projectFile) bool {
+	if raw := spec.Other["gitRemoteUrl"]; raw != nil {
+		var url string
+		if decodeDocument(raw, &url) != nil || !matchesRepository(q.Repository, url) {
+			return false
+		}
+	}
+	return (spec.Project == "" || spec.Project == q.Project) && spec.OwnerState == nil &&
+		spec.Environments[q.Environment].wantsVolume(q.Service, q.Target)
 }
 
 func (q CheckoutVolume) retained(p *platform) (retainedMount, error) {

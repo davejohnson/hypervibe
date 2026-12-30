@@ -102,9 +102,10 @@ type platform struct {
 // repo-bindings-file.ts sanitizes keys recursively. Even a service name
 // that matches a sensitive, local-only or retired key loses its saved ID.
 func (p *platform) hasServiceID(name string) bool {
-	if p == nil || p.Services[name].ID == "" {
-		return false
-	}
+	return p != nil && p.Services[name].ID != "" && publicBindingKey(name)
+}
+
+func publicBindingKey(name string) bool {
 	switch name {
 	case "trafficOnlyDomainId", "dnsEngine_google-https", "domainHandoff", "domainHandoffRoute",
 		"domainHandoffIncoming", "edgeDomain", "directDomain", "directDomainSwitch", "edgeDomainReleased",
@@ -115,7 +116,7 @@ func (p *platform) hasServiceID(name string) bool {
 		return false
 	}
 	key := strings.Map(func(r rune) rune {
-		if r == '-' || r == '_' || r == '.' {
+		if !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9') {
 			return -1
 		}
 		return r
