@@ -750,6 +750,13 @@ function formatArray(key: string, values: unknown[]): string[] {
   if (key === 'logs') return formatLogs(values);
   const lines = [`${titleForKey(key)}: ${values.length}`];
   // Text-only clients need the same usable links as structuredContent. Table cells clip URLs.
+  if (key === 'customDomains') {
+    for (const record of values.filter(isRecord).map(entry => entry.verificationRecord).filter(isRecord)) {
+      if (record.type === 'CNAME' && typeof record.name === 'string' && typeof record.value === 'string') {
+        lines.push(`  ${record.name}  CNAME  ${record.value}`);
+      }
+    }
+  }
   if (key === 'keySetup') {
     for (const entry of values.filter(isRecord)) {
       lines.push(`  - ${entry.key}${entry.recommendedSetupUrl ? `: ${entry.recommendedSetupUrl}` : ''}`);

@@ -2264,6 +2264,7 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
         }
       }
       const combinedWarnings = [...(outcome.actionScopedWarnings ?? []), ...staleOtherEnvWarnings];
+      const verificationPending = outcome.customDomains?.some(domain => !domain.verificationRecord);
 
       return commandSuccess(
         {
@@ -2272,11 +2273,16 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
           environment: envName,
           ...cloudTarget,
           receipts: result.receipts,
+          ...(outcome.customDomains && { customDomains: outcome.customDomains }),
           ...(outcome.bootstrapSummary ? { bootstrapSummary: outcome.bootstrapSummary } : {}),
           ...(result.error ? { error: result.error } : {}),
         },
         {
-          hint: skipped.length > 0
+          hint: verificationPending
+            ? 'Keep DNS unchanged. Publish the ownership record and run hv_plan to check it again. Do not repeat the apply.'
+            : outcome.customDomains?.some(domain => domain.verificationRecord)
+              ? 'Give the verified CNAME to the current DNS administrator. Keep traffic unchanged.'
+            : skipped.length > 0
             ? `Skipped confirm-gated actions: ${skipped.map((r) => r.actionId).join(', ')}. Re-run ${reviewAgain}, then hv_apply with confirmActions to execute them.`
             : blockedReceipts.length > 0
               ? `Apply is blocked by actions that need user/provider intervention: ${blockedReceipts.map((r) => r.actionId).join(', ')}. Inspect receipts, complete the required action, then re-run ${reviewAgain} and hv_apply.`
@@ -2296,7 +2302,7 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
           warnings: combinedWarnings.length > 0 ? combinedWarnings : undefined,
           // Skipped, blocked and pending actions each wait on someone; a plain failure does not.
           ...(!result.success && skipped.length + blockedReceipts.length + pending.length === 0 && { agentInstruction: replanAfterFailure(reviewAgain) }),
-          next: [appliedScope === 'repository' || hasWorkflowPublicationPr ? 'hv_plan' : result.success && secretOnly ? 'hv_ci_status' : result.success || pending.length > 0 ? 'hv_status' : 'hv_plan'],
+          next: [verificationPending || appliedScope === 'repository' || hasWorkflowPublicationPr ? 'hv_plan' : result.success && secretOnly ? 'hv_ci_status' : result.success || pending.length > 0 ? 'hv_status' : 'hv_plan'],
         }
       );
     })

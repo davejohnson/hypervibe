@@ -190,6 +190,41 @@ it.each(['changed-proof', 'certificate', 'listener', 'lost-authorization', 'reta
     expect(f.engine).not.toHaveBeenCalled();
   });
 
+it.each(['verified', 'absent', 'mismatch'] as const)('reports only verified Google DNS instructions in the apply response (%s)', async state => {
+  const f = privateFrontend();
+  f.resources.length = 0;
+  f.live.authorized = false;
+  const prepare = f.engine.getMockImplementation();
+  if (!prepare) throw new Error('missing engine fixture');
+  f.engine.mockImplementationOnce(async input => {
+    const plan = await prepare(input);
+    if (!plan.ok) return plan;
+    return { ...plan, actions: plan.actions.filter(action => action.id.startsWith('google-https:')) };
+  });
+  const plan = await f.plan();
+  if ('blocked' in plan) throw new Error(plan.blocked.join(' '));
+  const apply = vi.spyOn(OpenTofuEngine.prototype, 'apply').mockImplementation(async () => {
+    if (state !== 'absent') {
+      f.live.authorized = true;
+      f.resources.push(f.saved);
+      if (state === 'mismatch') f.proof.data = 'other.authorize.certificatemanager.goog.';
+    }
+    return { outcomes: { [frontend.authorizationAddress]: 'succeeded' }, diagnostics: [] };
+  });
+  const result = await applyInfrastructureEngine(f.ctx, { ...f, specRevision: 1, planId: plan.planRunId, confirmActions: plan.confirmActions });
+  expect(result).toMatchObject({ kind: 'executed', result: { success: true } });
+  if (state === 'verified') {
+    expect(result).toMatchObject({ customDomains: [{ name: 'app.example.com', status: 'pending',
+      verificationRecord: { name: '_acme-challenge_a123.app.example.com', type: 'CNAME', value: 'proof.authorize.certificatemanager.goog' } }] });
+  } else {
+    expect(result).toHaveProperty('customDomains', [{ name: 'app.example.com', status: 'pending' }]);
+    expect(result).not.toHaveProperty('customDomains.0.verificationRecord');
+    expect(result).toMatchObject({ warnings: expect.arrayContaining([expect.any(String)]) });
+  }
+  expect(f.prepare).not.toHaveBeenCalled();
+  expect(apply).toHaveBeenCalledTimes(1);
+});
+
 it.each([true, false])('rechecks private authorization before applying the saved plan (listener appeared: %s)', async appeared => {
   const f = privateFrontend();
   f.resources.length = 0;

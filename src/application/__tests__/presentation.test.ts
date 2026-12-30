@@ -11,6 +11,14 @@ beforeEach(async () => { await registerCloudflarePluginForTest(); });
 afterEach(() => { unregisterCloudflarePluginForTest(); });
 
 describe('command presentation', () => {
+  it.each(['hv_plan', 'hv_apply'])('preserves every DNS field for text-only %s clients', command => {
+    const verificationRecord = { type: 'CNAME', name: '_acme-challenge_ab12345.www.production.example.com',
+      value: 'long-generated-verification-label.authorize.certificatemanager.goog' };
+    const text = formatCommandResult(command, commandSuccess({ environment: 'production', applied: true, receipts: [], actions: [],
+      customDomains: [{ name: 'www.production.example.com', status: 'pending', verificationRecord }] }));
+    for (const field of Object.values(verificationRecord)) expect(text).toContain(field);
+  });
+
   it('keeps handoff links intact for people and agents reading text only', () => {
     const key = { key: 'STRIPE_SECRET_KEY', recommendedSetupUrl: 'https://dashboard.stripe.com/apikeys', setupDocsUrl: 'https://docs.stripe.com/keys' };
     const waiting = formatCommandResult('hv_secrets', commandSuccess({ status: 'needs_secrets', keySetup: [key] }));
