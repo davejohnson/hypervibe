@@ -2,6 +2,7 @@ package state
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
@@ -211,8 +212,15 @@ func (c applyAttempt) store(ctx context.Context, u applyUpdate) error {
 			}
 		}
 	}
+	if err := c.verifyStored(ctx, tx, u); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (c applyAttempt) verifyStored(ctx context.Context, tx *sql.Tx, u applyUpdate) error {
 	var stored bool
-	err = tx.QueryRowContext(ctx, `
+	err := tx.QueryRowContext(ctx, `
 		SELECT EXISTS(SELECT 1 FROM runs WHERE id = ? AND project_id = ? AND environment_id = ?
 		  AND type = 'apply' AND plan = ? AND started_at = ? AND receipts = ?
 		  AND status = ? AND completed_at IS ? AND error IS ?)`,
@@ -221,5 +229,5 @@ func (c applyAttempt) store(ctx context.Context, u applyUpdate) error {
 	if err != nil || !stored {
 		return errors.New("apply step was not stored with its original owner")
 	}
-	return tx.Commit()
+	return nil
 }

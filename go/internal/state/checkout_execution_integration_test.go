@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/davejohnson/hypervibe/go/internal/planner"
@@ -242,7 +243,7 @@ func TestCheckoutExecutionUnknown(t *testing.T) {
 }
 
 func TestCheckoutExecutionScope(t *testing.T) {
-	for _, name := range []string{"account", "pin", "local source", "claimed component", "pricing", "owner lost"} {
+	for _, name := range []string{"account", "pin", "publication missing", "publication failed", "local source", "claimed component", "pricing", "owner lost"} {
 		t.Run(name, func(t *testing.T) {
 			f, q, c := checkoutExecution(t, true)
 			driver := testDriver()
@@ -255,6 +256,10 @@ func TestCheckoutExecutionScope(t *testing.T) {
 				q.AccountID = "other"
 			case "pin":
 				q.Commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+			case "publication missing":
+				q.PublishedHead = nil
+			case "publication failed":
+				q.PublishedHead = func(context.Context, string) (string, error) { return q.Commit, context.DeadlineExceeded }
 			case "local source":
 				f.changeBindings(t, "json_set(platform_bindings,'$.otherResource','new-id')")
 			case "claimed component":
@@ -277,6 +282,30 @@ func TestCheckoutExecutionScope(t *testing.T) {
 				t.Fatal("changed unowned bindings")
 			}
 		})
+	}
+}
+
+func TestCheckoutExecutionLostDuringPublication(t *testing.T) {
+	f, q, c := checkoutExecution(t, true)
+	published := q.PublishedHead
+	q.PublishedHead = func(ctx context.Context, repository string) (string, error) {
+		if _, err := f.db.ExecContext(ctx, "UPDATE runs SET status='failed', completed_at=?, error=? WHERE id=?", applyTime(), interruptedApply, c.ID()); err != nil {
+			t.Fatal(err)
+		}
+		return published(ctx, repository)
+	}
+	d := testDriver()
+	d.Write = func(context.Context, VolumeChange) (VolumeWrite, error) {
+		t.Fatal("dispatched after losing the run during publication lookup")
+		return VolumeWrite{}, nil
+	}
+	if err := c.ExecuteCheckout(t.Context(), d, q); err == nil {
+		t.Fatal("continued without the original owner")
+	}
+	// A superseded worker cannot settle the new owner's pending receipt.
+	f.checkSteps(t, c.ID(), "failed", true, startDisk)
+	if got := f.inspectExport(t, "export:"+q.Commit); got.Components["filesystem"].State != planner.Creating {
+		t.Fatal("changed the intent after losing the claim")
 	}
 }
 
@@ -322,7 +351,7 @@ func TestCheckoutExecutionPreflightSize(t *testing.T) {
 	writeCheckoutFile(t, checkoutBindings, full)
 	checkoutGit(t, ".", "add", "--", checkoutBindings)
 	checkoutGit(t, ".", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "Full checkout")
-	q.Commit = checkoutGit(t, ".", "rev-parse", "HEAD")
+	q.Commit = fastForwardCheckout(t, filepath.Join(f.dir, "source"), ".")
 	driver := testDriver()
 	driver.Write = func(context.Context, VolumeChange) (VolumeWrite, error) {
 		t.Fatal("released oversized intent")

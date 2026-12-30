@@ -17,6 +17,9 @@ type CheckoutVolume struct {
 	Project, Environment, Service, AccountID string
 	Target                                   planner.VolumeTarget
 	Components                               []planner.VolumeComponent
+	// The trusted resolver reads the repository's published branch,
+	// independently of the local HEAD and remote-tracking refs.
+	PublishedHead func(context.Context, string) (string, error) `json:"-"`
 }
 
 // PlanCheckoutVolume is a read-only recovery preview. Neither the checkout

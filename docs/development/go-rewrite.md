@@ -34,6 +34,7 @@ Check mistakes that span different boundaries.
 | A retry overwrites an edit to the bindings file | Check the bytes displaced by the atomic exchange | Disable that check and the concurrent edit test loses the user's save |
 | The executor sends a create before its intent reaches the checkout | Verify both stores before dispatch | Skip the intent export in a disposable build and the failed-export test catches the driver call |
 | A worker verifies the network before exporting its ID | Kill the worker as verification starts and inspect both stores | Skip the ID export and the crash test finds a pending marker |
+| An old approval repeats a teammate's write | Compare the reviewed commit with the published head after saving intent | Skip the publication check and a stale clone dispatches a second create |
 
 The first two cases run against both the packaged runtime and the Go candidate.
 The remaining cases compare volume planning, approvals, reservations and recovery.
@@ -411,7 +412,6 @@ If another writer saved during replacement, Go stops and restores the edit
 when its own output is still in place. Otherwise it preserves both files.
 An unchanged repeat writes nothing. If a later reviewed commit
 already contains the same bindings, the original source stays in place.
-Only the shipping runtime verifies publication.
 
 The [sync tests](../../go/internal/state/volume_sync_integration_test.go)
 use disposable SQLite databases, local Git clones and the shipping
@@ -440,7 +440,7 @@ the transactions.
 
 | Checkpoint | Condition for advancing |
 | --- | --- |
-| Before dispatch | The intent fits the export, SQLite holds the pending receipt and intent, the file has been verified and the browser approval still matches |
+| Before dispatch | The intent is durable in both stores, the reviewed commit is still published and the run owner and browser approval still match |
 | Before verification | Both stores hold the acknowledged ID. A cancellation or checkout conflict still leaves the ID in SQLite |
 | Before another step or completion | A fresh observation confirmed the exact ID. SQLite retains the verified binding first. The success receipt commits with the verified export marker |
 | Confirmed refusal | Restore the previous bindings in both stores before recording the failure receipt. An unknown outcome keeps the intent |
@@ -473,6 +473,39 @@ If the only evidence is an intent, both planners stop, even if the process
 died just before dispatch. A completed network leaves only the attachment
 to plan. These tests exercise process death on a running machine. They
 do not cover power loss or live provider behavior.
+
+### Recovering work from another checkout
+
+The [handoff tests](../../go/internal/state/checkout_handoff_integration_test.go)
+give each operator a Git clone, SQLite profile and browser review store.
+A third local repository stands in for the published branch. One operator
+saves a network ID and stops. The other imports the ID and verifies it
+without a write. The first can then attach the verified resources, and
+both see the completed work. An unknown creation outcome blocks both.
+
+After saving intent and before calling the provider, Go asks an independent
+resolver for the published commit. A missing reader, an error or a different
+commit stops the write. Go rechecks the local files, owner, receipts and
+approval in case they changed during the lookup. A step that only verifies
+an existing ID checks publication before recording that verification.
+Only the tests supply the resolver. Reading a checkout or importing its first
+binding still works offline.
+
+To advance an older source, the [publication check](../../go/internal/state/checkout_publication.go)
+requires a clean descendant at the published head. The earlier imported
+commit must match the recorded public bindings. For a local export, the
+history must show those bindings appearing as a change after the export
+base. Go ignores local Git grafts and replacement objects. It checks at most
+128 first-parent commits touching the bindings file and stops on incomplete
+evidence. A pending export, changed native ID
+or lost component cannot be replaced this way. Go releases SQLite during
+the lookup and rechecks ownership and the exact records before importing.
+
+Directory locks protect one checkout. Two agents can still observe absence
+before either creates a resource. The race test models a provider that
+rejects the second create atomically. A confirmed refusal that restores the
+original file also restores its previous source, including an absent source.
+The test does not establish this guarantee for a live provider.
 
 ## Check both interfaces
 

@@ -9,7 +9,7 @@ import { EnvironmentRepository } from '../../.build/runtime-source/adapters/db/r
 import { ProjectSpecRepository } from '../../.build/runtime-source/adapters/db/repositories/spec.repository.js';
 import { RunRepository } from '../../.build/runtime-source/adapters/db/repositories/run.repository.js';
 import { parseServiceVolumeBindings, planServiceVolumes } from '../../.build/runtime-source/domain/services/service-volume.service.js';
-import { mergeRepoPlatformBindings, readRepoBindingsFile, writeRepoBindingsForEnvironment } from '../../.build/runtime-source/domain/spec/repo-bindings-file.js';
+import { bindingSourceAdvances, mergeRepoPlatformBindings, publicPlatformBindings, readRepoBindingsFile, writeRepoBindingsForEnvironment } from '../../.build/runtime-source/domain/spec/repo-bindings-file.js';
 import { applyVolumeComponent, observeVolumeComponents } from '../../.build/runtime-source/domain/services/service-volume-components.js';
 
 const input = JSON.parse(readFileSync(0, 'utf8'));
@@ -166,6 +166,15 @@ function inspect(runs) {
   return { status, receipts };
 }
 
+function advances(runs) {
+  const { projectId, environmentId } = runs.findById(input.id);
+  const project = new ProjectRepository().findById(projectId);
+  const environments = new EnvironmentRepository();
+  const file = readRepoBindingsFile(project.name, input.checkout);
+  return bindingSourceAdvances(file, environments.bindingSource(environmentId), input.published,
+    'staging', publicPlatformBindings(environments.findById(environmentId)));
+}
+
 function exportVolume(runs) {
   const { projectId, environmentId } = runs.findById(input.id);
   const project = new ProjectRepository().findById(projectId);
@@ -205,7 +214,7 @@ function reserve(runs) {
 try {
   initializeDatabase();
   const runs = new RunRepository();
-  const operations = { seed, reserve, inspect, bindings, components, interruptedComponents, exportVolume, inspectExport: exportVolume };
+  const operations = { seed, reserve, inspect, bindings, components, interruptedComponents, advances, exportVolume, inspectExport: exportVolume };
   assert.ok(Object.hasOwn(operations, input.operation));
   const result = await operations[input.operation](runs);
   if ((input.operation === 'seed' && input.review) || (input.operation === 'bindings' && input.recover)) await approve(runs, result);
