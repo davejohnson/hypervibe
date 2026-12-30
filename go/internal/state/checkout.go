@@ -17,23 +17,38 @@ func checkoutDirectory() (string, error) {
 	case "1", "true", "yes":
 		return "", errors.New("repository reads disabled")
 	}
+	dir, err := workingDirectory()
+	if err != nil {
+		return "", err
+	}
+	dir, err = findCheckout(dir)
+	if err == nil && dir == "" {
+		return "", errors.New("no Git checkout")
+	}
+	return dir, err
+}
+
+func workingDirectory() (string, error) {
 	dir, err := os.Getwd()
 	if err != nil {
 		return "", err
 	}
 	// Getwd can honor PWD through a symlink whose parents belong to
 	// another checkout. Walk the parents of the physical directory.
-	dir, err = filepath.EvalSymlinks(dir)
-	if err != nil {
-		return "", err
-	}
+	return filepath.EvalSymlinks(dir)
+}
+
+func findCheckout(dir string) (string, error) {
 	for {
 		info, err := os.Lstat(filepath.Join(dir, ".git"))
 		if err == nil && (info.IsDir() || info.Mode().IsRegular()) {
 			return filepath.Join(dir, ".hypervibe"), nil
 		}
-		if !errors.Is(err, fs.ErrNotExist) || dir == filepath.Dir(dir) {
+		if !errors.Is(err, fs.ErrNotExist) {
 			return "", errors.New("no supported Git checkout")
+		}
+		if dir == filepath.Dir(dir) {
+			return "", nil
 		}
 		dir = filepath.Dir(dir)
 	}
@@ -46,6 +61,10 @@ func readCheckout(ctx context.Context) (spec, bindings []byte, err error) {
 	if err != nil {
 		return nil, nil, err
 	}
+	return readCheckoutFiles(ctx, dir)
+}
+
+func readCheckoutFiles(ctx context.Context, dir string) (spec, bindings []byte, err error) {
 	before, err := os.Lstat(dir)
 	if err != nil || !before.IsDir() {
 		return nil, nil, errors.New("missing or unsafe project directory")

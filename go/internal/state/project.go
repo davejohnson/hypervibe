@@ -179,20 +179,28 @@ func (r *Reader) Project(ctx context.Context, project string) (RepositorySummary
 	if err != nil {
 		return RepositorySummary{}, err
 	}
+	spec, bindings, err := r.decodeProject(project, specRaw, bindingsRaw)
+	if err != nil {
+		return RepositorySummary{}, err
+	}
+	return r.summarize(spec, bindings)
+}
+
+func (r *Reader) decodeProject(project string, specRaw, bindingsRaw []byte) (projectFile, bindingsFile, error) {
 	var spec projectFile
 	if err := decodeDocument(specRaw, &spec); err != nil || spec.Version != 1 || spec.Project != project ||
 		!r.label(project) || spec.Environments == nil || spec.OwnerState != nil && !spec.OwnerState.Enabled ||
 		!spec.Other.only("gitRemoteUrl googleRoutingBudgetUsd databaseServers projectCare runtime devops github collaboration secrets") {
-		return RepositorySummary{}, errors.New("incompatible project spec")
+		return projectFile{}, bindingsFile{}, errors.New("incompatible project spec")
 	}
 	var bindings bindingsFile
 	if bindingsRaw != nil {
 		if err := decodeDocument(bindingsRaw, &bindings); err != nil || bindings.Version != 1 ||
 			bindings.Project != project || bindings.Environments == nil || !bindings.readable() {
-			return RepositorySummary{}, errors.New("incompatible repository bindings")
+			return projectFile{}, bindingsFile{}, errors.New("incompatible repository bindings")
 		}
 	}
-	return r.summarize(spec, bindings)
+	return spec, bindings, nil
 }
 
 func (r *Reader) label(name string) bool {

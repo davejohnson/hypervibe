@@ -30,6 +30,7 @@ Check mistakes that span different boundaries.
 | A worker stops after making part of a change | Save intent before releasing a step and commit the last result with the run status | Exit a worker at three points and retry the same plan from both runtimes |
 | An agent treats a returned disk ID as success | Save the ID and read the exact attachment before advancing | Remove the verification read and the wrong-service test catches a second write |
 | Recovery trusts a completed component that has since changed | Match the saved bindings and read each reviewed identity before continuing | Skip the fresh read and the changed-disk test catches a lookup of the next component |
+| A fresh checkout hides an interrupted create or downgrades a binding | Check the committed export and preserve newer local evidence | Replay an older export over a bound network and an attachment awaiting verification |
 
 The first two cases run against both the packaged runtime and the Go candidate.
 The remaining cases compare volume planning, approvals, reservations and recovery.
@@ -357,9 +358,37 @@ starts with the TypeScript writer. When its network verification times
 out, Go finalizes the acknowledged ID without a write callback. TypeScript
 then reads both IDs unchanged and proposes only the attachment.
 
-This covers one local mount. Tracked repository exports still block
-execution. There is no writable CLI or MCP command, live provider test
-or evidence of application-level filesystem durability.
+### Recovering a volume plan from a checkout
+
+The [checkout recovery reader](../../go/internal/state/checkout_volume.go)
+previews one mount without importing files, recording new state or writing
+to a provider. The caller supplies a trusted GitHub repository, full commit,
+account, stable environment key and resolved native target. The
+[revision check](../../go/internal/state/checkout_revision.go) uses local
+Git objects to compare the origin, HEAD and exact spec and bindings bytes.
+It does not contact GitHub or establish which commit is published.
+
+Go checks the target against both files. When local SQLite records exist
+for the same app, it also checks the recorded repository and compares
+each identity. A missing component cannot erase local recovery evidence.
+Conflicting IDs, corrupt local records and attempts to resolve a local
+write of unknown outcome using an exported ID stop the preview.
+The planner observes the exact disk or
+components, then Go checks that the evidence still agrees before returning
+the result. A missing disk with a retained ID blocks replacement.
+
+The [clone tests](../../go/internal/state/checkout_volume_integration_test.go)
+use the [TypeScript exporter](../../src/domain/spec/repo-bindings-file.ts)
+and disposable Git repositories. They cover interrupted writes, an empty
+profile, newer local bindings and a checkout change during observation.
+A fresh profile once let a local-only create bypass an export before
+SQLite had recorded its source. The local executor now refuses a project
+with a remote in its database record or saved spec. It also stops inside
+a Git checkout, even when a sparse checkout hides the export.
+
+The Go CLI and MCP server remain read-only. Repository-backed writes still
+use TypeScript so that SQLite changes and exported identities stay in sync.
+These offline checks do not prove live provider or filesystem durability.
 
 ## Check both interfaces
 

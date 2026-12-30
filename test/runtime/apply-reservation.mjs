@@ -9,6 +9,7 @@ import { EnvironmentRepository } from '../../.build/runtime-source/adapters/db/r
 import { ProjectSpecRepository } from '../../.build/runtime-source/adapters/db/repositories/spec.repository.js';
 import { RunRepository } from '../../.build/runtime-source/adapters/db/repositories/run.repository.js';
 import { parseServiceVolumeBindings, planServiceVolumes } from '../../.build/runtime-source/domain/services/service-volume.service.js';
+import { mergeRepoPlatformBindings, readRepoBindingsFile, writeRepoBindingsForEnvironment } from '../../.build/runtime-source/domain/spec/repo-bindings-file.js';
 import { applyVolumeComponent, observeVolumeComponents } from '../../.build/runtime-source/domain/services/service-volume-components.js';
 
 const input = JSON.parse(readFileSync(0, 'utf8'));
@@ -165,6 +166,19 @@ function inspect(runs) {
   return { status, receipts };
 }
 
+function exportVolume(runs) {
+  const { projectId, environmentId } = runs.findById(input.id);
+  const project = new ProjectRepository().findById(projectId);
+  const environment = new EnvironmentRepository().findById(environmentId);
+  const root = process.cwd() + '/source';
+  const path = writeRepoBindingsForEnvironment(project, environment, root);
+  assert.ok(path);
+  const exported = readRepoBindingsFile(project.name, root).document.environments.staging.platformBindings;
+  const platformBindings = mergeRepoPlatformBindings({}, exported);
+  assert.deepEqual(parseServiceVolumeBindings({ platformBindings }), parseServiceVolumeBindings(environment));
+  return { web: platformBindings.serviceVolumes.web };
+}
+
 function reserve(runs) {
   const plan = runs.findById(input.id);
   assert.equal(plan.type, 'plan');
@@ -188,7 +202,7 @@ function reserve(runs) {
 try {
   initializeDatabase();
   const runs = new RunRepository();
-  const operations = { seed, reserve, inspect, bindings, components, interruptedComponents };
+  const operations = { seed, reserve, inspect, bindings, components, interruptedComponents, exportVolume };
   assert.ok(Object.hasOwn(operations, input.operation));
   const result = await operations[input.operation](runs);
   if ((input.operation === 'seed' && input.review) || (input.operation === 'bindings' && input.recover)) await approve(runs, result);

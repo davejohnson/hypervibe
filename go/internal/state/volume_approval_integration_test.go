@@ -24,6 +24,7 @@ func newBrowserFixture(t *testing.T, kind string) *applyFixture {
 	t.Setenv("HYPERVIBE_DATA_DIR", dir)
 	f := &applyFixture{dir: dir}
 	f.typescript(t, map[string]string{"operation": "seed", "review": kind}, f)
+	t.Chdir(dir)
 	return f
 }
 
