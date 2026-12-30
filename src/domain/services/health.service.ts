@@ -96,12 +96,18 @@ export function classifyDeploymentStatus(status: string): DeploymentHealthState 
 export async function collectProjectDeploymentHealth(params: {
   project: Project;
   environments: Environment[];
+  unverified?: ReadonlyMap<string, string>;
   desiredServiceNamesByEnvironment: Record<string, readonly string[]>;
 }): Promise<ProjectDeploymentHealth> {
   let remainingReads = 100;
   const environmentResults: ProjectDeploymentHealth['environments'] = [];
+  for (const [name, provider] of params.unverified ?? []) {
+    environmentResults.push({ environment: name, provider, state: 'unknown',
+      services: [], reason: 'Repository bindings differ from the local record. No deployment was queried.' });
+  }
 
   for (const environment of [...params.environments].sort((a, b) => a.name.localeCompare(b.name))) {
+    if (params.unverified?.has(environment.name)) continue;
     const bindings = parseHostingBindings(environment);
     const provider = bindings.provider ?? params.project.defaultPlatform;
     const desiredServiceNames = [...new Set(
@@ -214,6 +220,7 @@ export async function collectProjectDeploymentHealth(params: {
     });
   }
 
+  if (params.unverified?.size) environmentResults.sort((a, b) => a.environment.localeCompare(b.environment));
   const failures = environmentResults.flatMap((environment) =>
     environment.services
       .filter((service) => service.state === 'failed')

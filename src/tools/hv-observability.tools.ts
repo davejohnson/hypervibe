@@ -45,7 +45,7 @@ import { boundHostingServices } from '../domain/services/hosting-env.service.js'
 import { CLOUD_RUN_REDIRECT, supportsPrivateCloudRunOidcProbe } from '../domain/services/release-health.js';
 
 function resolveEnvOrThrow(ctx: CommandContext, projectRef: string | undefined, envName: string | undefined) {
-  const project = ctx.resolveProjectOrThrow({ project: projectRef, readOnly: 'existing' });
+  const project = ctx.resolveProjectOrThrow({ project: projectRef, readOnly: 'existing', bindings: { env: envName } });
   const environment = ctx.resolveEnvironmentOrThrow(project, envName);
   const bindings = environment.platformBindings as { provider?: string };
   const provider = detectProviderName(project.defaultPlatform, bindings.provider);
@@ -157,7 +157,7 @@ export function registerHvObservabilityTools(commands: CommandRegistrar, ctx: Co
         if (!ref || !env || !reference || Object.values(other).some(value => value !== undefined)) {
           throw new HvError('VALIDATION', 'Request tracing requires a project, environment and support reference. The optional verifyReceipt flag checks one linked message.');
         }
-        const project = ctx.resolveProjectOrThrow({ project: ref, readOnly: true });
+        const project = ctx.resolveProjectOrThrow({ project: ref, readOnly: true, bindings: { env } });
         return commandSuccess(await traceRequest(project, ctx.resolveEnvironmentOrThrow(project, env), reference, verifyReceipt));
       }
       if (input.reference !== undefined || input.verifyReceipt !== undefined) throw new HvError('VALIDATION', 'A support reference or receipt check requires source="request".');
@@ -204,7 +204,7 @@ export function registerHvObservabilityTools(commands: CommandRegistrar, ctx: Co
       }
       if (source === 'sendgrid') {
         if (!projectRef || !env) throw new HvError('VALIDATION', 'SendGrid log inspection requires explicit project and env selectors.');
-        const project = ctx.resolveProjectOrThrow({ project: projectRef, readOnly: true });
+        const project = ctx.resolveProjectOrThrow({ project: projectRef, readOnly: true, bindings: { env } });
         const environment = ctx.resolveEnvironmentOrThrow(project, env);
         const result = await fetchSendGridEmailLogs(project, environment, { messageId, recipient, since, until, limit, errorsOnly });
         if (!result.success) {
@@ -382,6 +382,7 @@ export function registerHvObservabilityTools(commands: CommandRegistrar, ctx: Co
       let baseUrl: string | undefined;
       let healthPath = path;
       let resolvedService: string | undefined;
+      const unverified = new Set<string>();
       let resolvedProject: ReturnType<CommandContext['resolveProjectOrThrow']> | undefined;
       let resolvedEnvironment: Environment | undefined;
       let resolvedEnvironmentSpec: EnvironmentSpec | undefined;
@@ -391,7 +392,8 @@ export function registerHvObservabilityTools(commands: CommandRegistrar, ctx: Co
       if (url) {
         baseUrl = normalizeBaseUrl(url);
       } else {
-        const project = ctx.resolveProjectOrThrow({ project: projectRef, readOnly: 'existing' });
+        const project = ctx.resolveProjectOrThrow({ project: projectRef, readOnly: 'existing',
+          bindings: { env, unverified: publicEndpointOnly ? undefined : unverified } });
         resolvedProject = project;
         const environment = ctx.resolveEnvironmentOrThrow(project, env);
         resolvedEnvironment = environment;
@@ -469,15 +471,16 @@ export function registerHvObservabilityTools(commands: CommandRegistrar, ctx: Co
           (resolvedEnvironment.platformBindings as { provider?: string }).provider
         )
         : undefined;
-      const specEnvironmentNames = Object.keys(projectSpec?.environments ?? {});
+      const sites = Object.entries(projectSpec?.environments ?? {});
       const deploymentHealth = resolvedProject && !publicEndpointOnly
         ? await collectProjectDeploymentHealth({
           project: resolvedProject,
+          unverified: new Map(sites.filter(([name]) => unverified.has(name)).map(([name, site]) => [name, site.hosting.provider])),
           environments: ctx.repos.environments
             .findByProjectId(resolvedProject.id)
-            .filter((environment) => specEnvironmentNames.includes(environment.name)),
+            .filter((environment) => Object.hasOwn(projectSpec?.environments ?? {}, environment.name)),
           desiredServiceNamesByEnvironment: Object.fromEntries(
-            Object.entries(projectSpec?.environments ?? {}).map(([environmentName, environmentSpec]) => [
+            sites.map(([environmentName, environmentSpec]) => [
               environmentName,
               Object.keys(environmentSpec.services),
             ])

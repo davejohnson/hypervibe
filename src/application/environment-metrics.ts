@@ -180,7 +180,7 @@ export async function readEnvironmentMetrics(
   if (!engine?.readMetrics) {
     return unavailableMetrics('Live resource metrics are currently supported on Google Cloud, AWS, and Azure.');
   }
-  const project = ctx.resolveProjectOrThrow({ project: projectRef, readOnly: true });
+  const project = ctx.resolveProjectOrThrow({ project: projectRef, readOnly: true, bindings: { env: envName } });
   const environment = ctx.repos.environments.findByProjectAndName(project.id, envName);
   if (!environment || environment.platformBindings.provider !== engine.hostingProvider) {
     return unavailableMetrics('This environment has no applied cloud binding yet.');

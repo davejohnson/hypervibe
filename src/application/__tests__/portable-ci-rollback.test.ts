@@ -96,6 +96,22 @@ it('previews an older release after pulling its published workflow record withou
   expect(await f.command('preview')).toMatchObject({ ok: false, error: { message: expect.stringMatching(/bindings differ/) } });
 });
 
+it('checks the published production rollback without importing an unrelated checkout environment', async () => {
+  const f = await checkout();
+  f.bindings.environments.preview = { platformBindings: { provider: 'aws', environmentId: 'us-east-2' } };
+  f.writeBindings();
+  f.git('commit', '-qam', 'Publish independent preview');
+  f.serve(originalWorkflow);
+  const prepare = vi.spyOn(cloudEngineFor(f.spec, 'production')!, 'prepareRollback').mockResolvedValue({ blocked: 'Provider check reached' });
+  const preview = await f.command('preview');
+  expect.soft(preview, JSON.stringify(preview.error)).toMatchObject({ ok: true, data: { sourceRunId: f.receipt.runId } });
+  const execute = await f.command('execute');
+  expect(execute.error?.message).toContain('Provider check reached');
+  expect(prepare).toHaveBeenCalledOnce();
+  expect(f.ctx.repos.environments.findByProjectAndName(f.environment.projectId, 'preview')).toBeNull();
+  expect(f.git('status', '--porcelain')).toBe('');
+});
+
 it('can roll back with an unpublished local workflow record while refusing to use that record as approval', async () => {
   const f = await checkout();
   const record = releaseWorkflowRecord({}, olderWorkflow)!;

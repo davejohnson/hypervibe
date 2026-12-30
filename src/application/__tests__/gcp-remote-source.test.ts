@@ -100,9 +100,14 @@ describe('GCP release without a local checkout', () => {
     git('init', '--quiet');
     git('remote', 'add', 'origin', f.project.gitRemoteUrl!);
     writeFileSync(path.join(checkout, '.hypervibe', 'spec.json'), JSON.stringify(f.spec));
-    writeFileSync(path.join(checkout, '.hypervibe', 'bindings.json'), JSON.stringify({
-      version: 1, project: f.project.name, environments: { staging: { platformBindings: { ...env.platformBindings, services: { web: { serviceId: 'web-staging', resourceUid: webUid, environmentLabel: env.id.toLowerCase() } } } } }
-    }));
+    const file = path.join(checkout, '.hypervibe', 'bindings.json');
+    const staging = { platformBindings: { ...env.platformBindings, services: { web: {
+      serviceId: 'web-staging', resourceUid: webUid, environmentLabel: env.id.toLowerCase(),
+    } } } };
+    const bindings = (region: string) => ({ version: 1, project: f.project.name, environments: {
+      staging, preview: { platformBindings: { provider: 'aws', environmentId: region } },
+    } });
+    writeFileSync(file, JSON.stringify(bindings('us-east-1')));
     git('add', '.');
     git('-c', 'user.name=Teammate', '-c', 'user.email=teammate@example.invalid', 'commit', '--quiet', '-m', 'New release');
 
@@ -122,7 +127,8 @@ describe('GCP release without a local checkout', () => {
     });
     vi.spyOn(publishedSetup, 'readPublishedSetup').mockResolvedValue({ defaultBranch: 'main',
       defaultCommit: git('rev-parse', 'HEAD').toString().trim(), spec: f.spec });
-    const commands = createCommandRegistry(createCommandContext());
+    const ctx = createCommandContext();
+    const commands = createCommandRegistry(ctx);
     vi.stubEnv('HYPERVIBE_DISABLE_REPO_SPEC', '0');
     try {
       const result = await runWithWorkspaceDirectories([checkout], () => commands.execute('hv_deploy', { env: 'staging' }));
@@ -143,6 +149,8 @@ describe('GCP release without a local checkout', () => {
       expect(await deploy()).toMatchObject({ ok: false });
       expect(f.uploadBuild).not.toHaveBeenCalled();
 
+      writeFileSync(file, JSON.stringify(bindings('us-west-2')));
+      git('-c', 'user.name=Teammate', '-c', 'user.email=teammate@example.invalid', 'commit', '-qam', 'Move only preview');
       f.uploadBuild.mockResolvedValue({ success: true, imageUri: image });
       f.fetch.mockImplementation(async (target, init) => {
         if (String(target) === 'https://ready.example.test/') return new Response(null, { status: 200 });
@@ -155,6 +163,9 @@ describe('GCP release without a local checkout', () => {
       });
       expect(await deploy()).toMatchObject({ ok: true, data: { status: 'succeeded', results: [{ health: { status: 200 } }] } });
       expect(f.uploadBuild).toHaveBeenCalledOnce();
+      const project = ctx.repos.projects.findByName(f.project.name)!;
+      expect(ctx.repos.environments.findByProjectAndName(project.id, 'preview')?.platformBindings.environmentId).toBe('us-east-1');
+      expect(JSON.parse(readFileSync(file, 'utf8')).environments.preview).toEqual(bindings('us-west-2').environments.preview);
 
       writeFileSync(path.join(checkout, '.hypervibe', 'spec.json'), JSON.stringify({ ...f.spec, gitRemoteUrl: 'https://github.com/other/repository' }));
       git('add', '.');

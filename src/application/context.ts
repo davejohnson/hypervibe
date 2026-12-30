@@ -1,4 +1,5 @@
 import { SpecStore } from '../domain/spec/spec.store.js';
+import type { EnvironmentSpec } from '../domain/spec/spec.schema.js';
 import { commandEnvironment } from './command-environment.js';
 import { productionSource } from '../lib/production-source.js';
 import { ProjectRepository } from '../adapters/db/repositories/project.repository.js';
@@ -28,7 +29,9 @@ import { currentWorkspaceDirectories, selectWorkspaceDirectory } from '../lib/wo
 interface ProjectResolutionOptions {
   project?: string;
   /** True verifies recorded state. 'existing' can initialize a checkout. 'identity' only locates a project and its workspace. */
-  readOnly?: boolean | 'existing' | 'identity' | { databaseImport: string };
+  readOnly?: boolean | 'existing' | 'identity';
+  /** Only for commands with a single destination. An omitted name selects the same primary as the command. */
+  bindings?: { env: string | undefined; independent?: (spec: EnvironmentSpec) => boolean; unverified?: Set<string> };
 }
 
 export interface Repos {
@@ -123,7 +126,9 @@ export function createCommandContext(): CommandContext {
   const hydrateRepoBindings = (
     project: Project,
     bindings: NonNullable<ReturnType<typeof readRepoBindingsFile>> | null,
-    readOnly: ProjectResolutionOptions['readOnly'] = false
+    readOnly: ProjectResolutionOptions['readOnly'] = false,
+    target?: string,
+    unverified?: Set<string>
   ): void => {
     if (!bindings) return;
 
@@ -147,10 +152,15 @@ export function createCommandContext(): CommandContext {
       hint: 'For an active local run, use hv_runs action="progress" with its runId. Check that you are in the checkout that started it. Reconcile the reviewed bindings before inspection.',
     });
     for (const [envName, { platformBindings }] of Object.entries(bindings.document.environments)) {
-      // A local archive import has no source environment and can only touch its dedicated target.
-      if (typeof readOnly === 'object' && readOnly.databaseImport !== envName) continue;
+      // Health also reports other deployments, but must never query a conflicting address.
+      const other = target !== undefined && target !== envName;
+      if (other && !(readOnly && unverified)) continue;
       const existing = repos.environments.findByProjectAndName(project.id, envName);
       if (!existing) {
+        if (other) {
+          unverified?.add(envName);
+          continue;
+        }
         if (readOnly) throw readOnlyConflict();
         const commit = localCommit();
         verify.push(() => !repos.environments.findByProjectAndName(project.id, envName));
@@ -170,7 +180,10 @@ export function createCommandContext(): CommandContext {
       const differs = !isDeepStrictEqual(recorded, platformBindings);
       const sameTargets = differs && sameReleaseTargets(recorded, platformBindings);
       if (readOnly) {
-        if (differs && !sameTargets) throw readOnlyConflict();
+        if (differs && !sameTargets) {
+          if (!other) throw readOnlyConflict();
+          unverified?.add(envName);
+        }
         continue;
       }
       let source: string | null;
@@ -221,7 +234,7 @@ export function createCommandContext(): CommandContext {
     if (existing) return existing;
     if (readOnly === 'identity') return null;
     const repoBindings = readRepoBindingsOrThrow(repoSpec.spec.project, startDir);
-    if (readOnly === true || typeof readOnly === 'object') {
+    if (readOnly === true) {
       throw new HvError('NOT_FOUND', 'The repository project is not recorded in Hypervibe.', {
         details: { setupFile: repoSpec.path, ...(repoBindings && { bindingsFile: repoBindings.path }),
           environments: Object.keys(repoSpec.spec.environments) },
@@ -250,25 +263,30 @@ export function createCommandContext(): CommandContext {
     return project;
   };
 
-  const hydrateAndReturn = (project: Project | null, startDir?: string, readOnly: ProjectResolutionOptions['readOnly'] = false): Project | null => {
+  const hydrateAndReturn = (project: Project | null, startDir?: string, options: ProjectResolutionOptions = {}): Project | null => {
     if (project && startDir) {
+      const { readOnly, bindings: scope } = options;
       const spec = readRepoSpecFile(startDir)?.spec;
       const origin = detectGitRemoteUrl(startDir);
       if (spec) requireCheckoutOwner(origin, project.gitRemoteUrl, spec.gitRemoteUrl);
       selectWorkspaceDirectory(startDir);
       if (readOnly === 'identity') return project;
       const bindings = readRepoBindingsOrThrow(project.name, startDir);
+      const setup = spec?.project === project.name ? spec : undefined;
+      const name = scope && (scope.env?.trim() || (setup && commandEnvironment(setup)));
+      const selected = name && setup?.environments[name];
+      const target = !scope?.independent || (selected && scope.independent(selected)) ? name : undefined;
       if (spec?.project === project.name && !project.gitRemoteUrl && !readOnly && origin && repositoryIdentity(origin)) {
         const id = project.id;
         return getDb().transaction(() => {
           const latest = repos.projects.findById(id)!;
           requireCheckoutOwner(origin, latest.gitRemoteUrl, spec.gitRemoteUrl);
           const owner = latest.gitRemoteUrl ? latest : repos.projects.update(id, { gitRemoteUrl: origin })!;
-          hydrateRepoBindings(owner, bindings);
+          hydrateRepoBindings(owner, bindings, false, target);
           return owner;
         }).immediate();
       }
-      hydrateRepoBindings(project, bindings, readOnly);
+      hydrateRepoBindings(project, bindings, readOnly, target, scope?.unverified);
     }
     return project;
   };
@@ -323,14 +341,14 @@ export function createCommandContext(): CommandContext {
       }
       if (resolved.size === 1) {
         const selection = [...resolved.values()][0]!;
-        return hydrateAndReturn(selection.project, selection.startDir, readOnly);
+        return hydrateAndReturn(selection.project, selection.startDir, opts);
       }
       if (resolved.size > 1 || repositoryIdentityFound || currentWorkspaceDirectories() !== undefined) {
         // Client workspace roots and repository identities are stronger than
         // the legacy single-project fallback. Never select unrelated state.
         return null;
       }
-      return hydrateAndReturn(resolveProject({}), undefined, readOnly);
+      return hydrateAndReturn(resolveProject({}), undefined, opts);
     }
     // Accept either a project id or name in one field.
     const stored = repos.projects.findById(ref) ?? repos.projects.findByName(ref);
@@ -342,7 +360,7 @@ export function createCommandContext(): CommandContext {
         const origin = repositoryIdentity(detectGitRemoteUrl(startDir));
         if (named && named !== stored.name) continue;
         if (named && !stored.gitRemoteUrl || owner && origin === owner) {
-          return hydrateAndReturn(stored, startDir, readOnly);
+          return hydrateAndReturn(stored, startDir, opts);
         }
         if (named) conflictingName = true;
       }
