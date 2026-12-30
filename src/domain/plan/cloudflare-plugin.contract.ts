@@ -1,6 +1,7 @@
 import type { Environment } from '../entities/environment.entity.js';
 import type { FailureDiagnostic } from '../errors/failure-diagnostic.js';
 import type { EngineProviderRequirement } from '../ports/infrastructure-engine.port.js';
+import { cloudflareScopeHintsForDomain } from '../services/domain-scope.js';
 import type { EnvironmentSpec, ProjectSpec } from '../spec/spec.schema.js';
 
 export const CLOUDFLARE_PLUGIN_PACKAGE = '@hypervibe/plugin-cloudflare';
@@ -141,6 +142,7 @@ export type CloudflareUsageReason =
   | 'domain_registration'
   | 'turnstile'
   | 'email_forwarding'
+  | 'legacy_railway_domain'
   | 'legacy_sendgrid_dns'
   | 'domain_target_worker'
   | 'edge_domain_worker'
@@ -181,6 +183,9 @@ export function cloudflareUsageReasonsForEnvironment(
   }
   if (envSpec.turnstile) reasons.add('turnstile');
   if (envSpec.email?.enabled && envSpec.email.forwarding) reasons.add('email_forwarding');
+  if (envSpec.domain && envSpec.hosting.provider === 'railway' && (!envSpec.dns || envSpec.dns.provider === CLOUDFLARE_PROVIDER)) {
+    reasons.add('legacy_railway_domain');
+  }
   if (envSpec.email?.enabled && envSpec.domain && envSpec.hosting.provider === 'railway') {
     reasons.add('legacy_sendgrid_dns');
   }
@@ -255,4 +260,52 @@ export function specUsesCloudflare(
   return Object.entries(spec.environments).some(([name, envSpec]) =>
     environmentUsesCloudflare(envSpec, environmentsByName?.[name])
   );
+}
+
+/**
+ * Derive ordered Cloudflare connection scope hints for an environment that uses Cloudflare.
+ * Preserves exact existing zone-first ordering for primary domains while also collecting
+ * explicit connection scopes and secondary/LB Cloudflare zones.
+ */
+export function cloudflareScopeHintsForEnvironment(envSpec: EnvironmentSpec): string[] {
+  const hints: string[] = [];
+  const addDomain = (domain?: string, extra: string[] = []) => {
+    if (!domain) return;
+    hints.push(...cloudflareScopeHintsForDomain(domain, extra));
+  };
+
+  if (envSpec.dns?.provider === CLOUDFLARE_PROVIDER) {
+    if (envSpec.dns.connectionScope) hints.push(envSpec.dns.connectionScope);
+    addDomain(envSpec.domain ?? envSpec.dns.zone.name, [envSpec.dns.zone.name]);
+  } else if (
+    envSpec.domain
+    && (
+      envSpec.hosting.provider === 'railway'
+      || envSpec.domainRegistration?.register
+      || (envSpec.domainRedirects && envSpec.domainRedirects.length > 0)
+      || (envSpec.email?.enabled && envSpec.email.forwarding)
+      || envSpec.domainTarget
+      || envSpec.maintenance?.enabled === true
+    )
+  ) {
+    addDomain(envSpec.domain);
+  }
+
+  for (const entry of envSpec.domains ?? []) {
+    if (entry.dns?.provider === CLOUDFLARE_PROVIDER) {
+      if (entry.dns.connectionScope) hints.push(entry.dns.connectionScope);
+      addDomain(entry.domain, [entry.dns.zone.name]);
+    }
+  }
+  if (envSpec.googleHttpsLoadBalancer?.dns?.provider === CLOUDFLARE_PROVIDER) {
+    if (envSpec.googleHttpsLoadBalancer.dns.connectionScope) {
+      hints.push(envSpec.googleHttpsLoadBalancer.dns.connectionScope);
+    }
+    addDomain(envSpec.googleHttpsLoadBalancer.hostname, [envSpec.googleHttpsLoadBalancer.dns.zone.name]);
+  }
+  if (envSpec.edgeDomain?.hostname) {
+    addDomain(envSpec.edgeDomain.hostname);
+  }
+
+  return [...new Set(hints.filter(Boolean))];
 }

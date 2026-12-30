@@ -410,7 +410,7 @@ export interface HypervibePluginCloudflareIntegration {
       connectionScope?: string;
       zoneScope?: { zoneId: string; zoneName?: string; accountId?: string };
     }
-  ) => Promise<CloudflareWebDomainPostureResult | { error: string }>;
+  ) => Promise<CloudflareWebDomainPostureResult | { error: string; diagnostic?: import('../domain/errors/failure-diagnostic.js').FailureDiagnostic } | undefined>;
 }
 
 export interface HypervibePlugin {

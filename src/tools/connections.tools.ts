@@ -23,6 +23,11 @@ import {
 import { secretManagerRegistry } from '../domain/registry/secretmanager.registry.js';
 import { SpecStore } from '../domain/spec/spec.store.js';
 import { connectCloudflareInBrowser, connectProviderKeyInBrowser } from '../application/local-connect-page.js';
+import {
+  CLOUDFLARE_PLUGIN_PACKAGE,
+  missingCloudflarePluginMessage,
+} from '../domain/plan/cloudflare-plugin.contract.js';
+import { hasActiveCloudflareIntegration } from '../domain/registry/cloudflare-integration.registry.js';
 import { getPluginConnectHandler } from '../plugin/registry.js';
 import { createPluginConnectContext } from '../plugin/runtime-context.js';
 import { aiOidcGuidance, connectAiOidcForProject } from '../application/ai-oidc-setup.js';
@@ -589,6 +594,13 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
         });
       }
       if (requestedAction === 'connect') {
+        if (provider === 'cloudflare' && !hasActiveCloudflareIntegration()) {
+          const msg = missingCloudflarePluginMessage('Connecting Cloudflare');
+          return commandError('UNSUPPORTED', msg, {
+            details: { pluginMissing: true, package: CLOUDFLARE_PLUGIN_PACKAGE },
+            hint: msg,
+          });
+        }
         if (provider !== 'cloudflare' || !scope?.trim()) {
           return commandError('VALIDATION', `action="connect" supports provider="github" (browser sign-in, or role="packageReadToken" for the package key page), ${keyPages.map((page) => `provider="${page.provider}"`).join(' or ')} (a page that takes the key), provider="cloudflare" with scope set to the domain to manage, provider="openai" or provider="anthropic" (one-click keyless OIDC setup), and provider="aws" or provider="azure".`, { next: ['hv_connections'] });
         }
@@ -607,6 +619,13 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
       }
       // Stale connections for unregistered providers must stay removable.
       if (requestedAction !== 'remove' && !providerNames.includes(provider)) {
+        if (provider === 'cloudflare' && !hasActiveCloudflareIntegration()) {
+          const msg = missingCloudflarePluginMessage('Managing Cloudflare connections');
+          return commandError('UNSUPPORTED', msg, {
+            details: { pluginMissing: true, package: CLOUDFLARE_PLUGIN_PACKAGE },
+            hint: msg,
+          });
+        }
         return commandError('VALIDATION', `Unknown provider: ${provider}.`, {
           hint: `Available providers: ${providerNames.join(', ')}`,
         });

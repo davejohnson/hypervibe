@@ -6,10 +6,15 @@ import { resolveDevOpsSelection } from '../domain/spec/devops-selection.js';
 import { connectionSetupDetails, connectionSetupOptions, connectionVerificationMessage } from '../domain/services/connection-guidance.js';
 import { HvError } from './results.js';
 import { devOpsProviderRegistry } from '../domain/registry/devops.registry.js';
+import { hasActiveCloudflareIntegration } from '../domain/registry/cloudflare-integration.registry.js';
+import {
+  cloudflareScopeHintsForEnvironment,
+  cloudflareUsageReasonsForEnvironment,
+  missingCloudflarePluginMessage,
+} from '../domain/plan/cloudflare-plugin.contract.js';
 import { hasActiveIosIntegration } from '../domain/registry/ios-integration.registry.js';
 import { missingAppStorePluginMessage } from '../domain/plan/ios-action.contract.js';
 import { providerRegistry } from '../domain/registry/provider.registry.js';
-import { cloudflareScopeHintsForDomain } from '../domain/services/domain-scope.js';
 import { hasSendGridEmail } from '../domain/services/infrastructure-engine-selection.js';
 import { usesGcpEnvironmentConnection } from '../domain/services/adapter.factory.js';
 import { findPinnedGcpConnection, gcpConnectionScope, gcpCredentialsMatchProject } from '../domain/services/gcp-environment-target.js';
@@ -79,14 +84,22 @@ export function requiredConnectionChecklist(ctx: CommandContext, spec: ProjectSp
   };
 
   const devops = resolveDevOpsSelection(spec);
+  const trackedProject = ctx.repos.projects.findByName(spec.project);
   for (const [envName, envSpec] of Object.entries(spec.environments)) {
+    const trackedEnv = trackedProject
+      ? ctx.repos.environments.findByProjectAndName(trackedProject.id, envName)
+      : null;
     add(envSpec.hosting.provider, envName, 'hosting');
     if (envSpec.database) add(envSpec.database.provider, envName, 'database');
     if (envSpec.cache) add(envSpec.cache.provider, envName, 'cache');
-    if (envSpec.domain) {
-      add('cloudflare', envName, envSpec.domainRegistration ? 'domain registration and DNS' : 'domain DNS', [
-        ...cloudflareScopeHintsForDomain(envSpec.domain),
-      ]);
+    const cloudflareReasons = cloudflareUsageReasonsForEnvironment(envSpec, trackedEnv);
+    if (cloudflareReasons.length > 0) {
+      const reason = envSpec.domainRegistration?.register
+        ? 'domain registration and DNS'
+        : cloudflareReasons.some((entry) => ['dns', 'additional_domain_dns', 'https_lb_dns', 'legacy_railway_domain', 'persisted_dns_binding'].includes(entry))
+          ? 'domain DNS'
+          : 'Cloudflare features';
+      add('cloudflare', envName, reason, cloudflareScopeHintsForEnvironment(envSpec));
     }
     if (hasSendGridEmail(envSpec.email)) add('sendgrid', envName, 'transactional email');
     if (envSpec.deploy?.strategy === 'branch' && envSpec.deploy.trigger !== 'native' && devops?.ci) {
@@ -120,6 +133,15 @@ export function requiredConnectionChecklist(ctx: CommandContext, spec: ProjectSp
           ...(entry.scopeHints[0] ? { scope: entry.scopeHints[0] } : {}),
           ...summarizeUses(entry.uses),
           guidance: missingAppStorePluginMessage(),
+        }];
+      }
+      if (entry.provider === 'cloudflare' && !hasActiveCloudflareIntegration()) {
+        return [{
+          provider: entry.provider,
+          status: 'plugin_missing',
+          ...(entry.scopeHints[0] ? { scope: entry.scopeHints[0] } : {}),
+          ...summarizeUses(entry.uses),
+          guidance: missingCloudflarePluginMessage(),
         }];
       }
       const connectionProviders = providerRegistry.connectionProviders(entry.provider);

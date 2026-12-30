@@ -87,6 +87,12 @@ import {
 } from '../services/managed-ci.service.js';
 import { environmentUsesManagedCi, resolveDevOpsSelection } from '../spec/devops-selection.js';
 import { devOpsProviderRegistry } from '../registry/devops.registry.js';
+import { hasActiveCloudflareIntegration } from '../registry/cloudflare-integration.registry.js';
+import {
+  cloudflareScopeHintsForEnvironment,
+  environmentUsesCloudflare,
+  missingCloudflarePluginMessage,
+} from './cloudflare-plugin.contract.js';
 import { hasActiveIosIntegration, planIosThroughRegistry } from '../registry/ios-integration.registry.js';
 import { missingAppStorePluginMessage } from './ios-action.contract.js';
 import { planQueues } from '../services/queue-plan.service.js';
@@ -913,7 +919,7 @@ export class PlanService {
   }
 
   /** Connections that must exist+verify before apply can run. */
-  preflight(environmentSpec: EnvironmentSpec, environmentName?: string, projectSpec?: ProjectSpec): Array<{ category?: 'connection' | 'prerequisite'; provider: string; reason: string; scope?: string; policy?: 'hard' | 'action-scoped-if-independent-actions'; requiredCredentialKeys?: string[] }> {
+  preflight(environmentSpec: EnvironmentSpec, environmentName?: string, projectSpec?: ProjectSpec, environment?: Pick<Environment, 'platformBindings'> | null): Array<{ category?: 'connection' | 'prerequisite'; provider: string; reason: string; scope?: string; policy?: 'hard' | 'action-scoped-if-independent-actions'; requiredCredentialKeys?: string[] }> {
     const blocked: Array<{ category?: 'connection' | 'prerequisite'; provider: string; reason: string; scope?: string; policy?: 'hard' | 'action-scoped-if-independent-actions'; requiredCredentialKeys?: string[] }> = [];
     const required: Array<{ provider: string; scopeHints?: string[] }> = [
       { provider: environmentSpec.hosting.provider },
@@ -921,8 +927,18 @@ export class PlanService {
     if (environmentSpec.database) required.push({ provider: environmentSpec.database.provider });
     if (environmentSpec.cache) required.push({ provider: environmentSpec.cache.provider });
     for (const storage of Object.values(environmentSpec.storage ?? {})) required.push({ provider: storage.provider });
-    if (environmentSpec.domain) {
-      required.push({ provider: 'cloudflare', scopeHints: cloudflareScopeHintsForDomain(environmentSpec.domain) });
+    if (environmentUsesCloudflare(environmentSpec, environment)) {
+      if (!hasActiveCloudflareIntegration()) {
+        blocked.push({
+          category: 'prerequisite',
+          provider: 'cloudflare',
+          policy: 'hard',
+          reason: missingCloudflarePluginMessage(),
+        });
+      } else {
+        const hints = cloudflareScopeHintsForEnvironment(environmentSpec);
+        required.push({ provider: 'cloudflare', ...(hints.length > 0 ? { scopeHints: hints } : {}) });
+      }
     }
     if (hasSendGridEmail(environmentSpec.email)) required.push({ provider: 'sendgrid' });
     if (environmentSpec.deploy?.strategy === 'branch' && environmentSpec.deploy.trigger !== 'native') {
@@ -990,7 +1006,7 @@ export class PlanService {
         });
       }
     }
-    if (environmentSpec.domainRegistration?.register && environmentSpec.domain) {
+    if (environmentSpec.domainRegistration?.register && environmentSpec.domain && hasActiveCloudflareIntegration()) {
       const registrarRequirement = cloudflareRegistrarCredentialRequirement(environmentSpec.domain);
       if (registrarRequirement) {
         const scope = cloudflareScopeHintsForDomain(environmentSpec.domain)[0];
