@@ -143,6 +143,16 @@ export async function prepareGcpAppDatabasePermissions(client: pg.Client, databa
   });
 }
 
+/** A restore must not hand new tables to unrelated roles through pre-existing grants. */
+export async function verifyImportAccess(client: pg.Client, databaseName: string): Promise<void> {
+  await verifyGcpAppDatabasePermissions(client, databaseName);
+  const permitted = new Set<string>([...providerRoles, ...DATABASE_LOGINS, DATABASE_OWNER_ROLE]);
+  if ((await readDatabaseAcl(client)).some(entry => !entry.grantee || !permitted.has(entry.grantee))
+    || (await client.query('SELECT FROM pg_catalog.pg_default_acl LIMIT 1')).rows.length) {
+    throw new AppDatabasePermissionError('The database has additional grants or default access rules.');
+  }
+}
+
 /** Re-read effective settings after the Admin API completes, including on retries using an already-limited login. */
 export async function verifyGcpAppDatabasePermissions(client: pg.Client, databaseName: string, workerIamUser?: string): Promise<void> {
   await inTransaction(client, async () => {

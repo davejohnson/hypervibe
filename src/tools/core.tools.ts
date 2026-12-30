@@ -815,7 +815,8 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
       project: projectField,
       env: envField,
       intent: z.enum(['remove']).optional().describe('Requires scope="shared-database".'),
-      scope: z.enum(['full', 'repository', 'pause-autodeploy', 'retained-cleanup', 'secrets', 'backups', 'spend', 'recaptcha', 'recaptcha-install', 'turnstile', 'turnstile-install', 'email-routing', 'dns-zone', 'domain-redirects', 'infrastructure', 'teardown', 'shared-database', 'domain-adoption', 'domain-handoff']).optional().describe('Plan scope (default full; GCP/AWS/Azure always plan via OpenTofu, alias infrastructure, without releasing code): repository (GitHub files/settings), pause-autodeploy (disable native push deploys), secrets (update delegated secretRefs in managed CI), backups (isolated backup setup), spend (capped AWS/GCP billing report), recaptcha / recaptcha-install, turnstile / turnstile-install, email-routing (Cloudflare Email Routing), dns-zone (empty public zone only), domain-redirects (Cloudflare canonical redirects), domain-adoption (import existing DNS), domain-handoff (move adopted domain), teardown (remove whole GCP/AWS/Azure environment), shared-database (with intent="remove", two-step GCP shared DB server removal), retained-cleanup (destroy retained resources from hv_import).'),
+      scope: z.enum(['full', 'repository', 'pause-autodeploy', 'retained-cleanup', 'secrets', 'backups', 'spend', 'database-import', 'recaptcha', 'recaptcha-install', 'turnstile', 'turnstile-install', 'email-routing', 'dns-zone', 'domain-redirects', 'infrastructure', 'teardown', 'shared-database', 'domain-adoption', 'domain-handoff']).optional().describe('Plan scope (default full; GCP/AWS/Azure always plan via OpenTofu, alias infrastructure, without releasing code): repository (GitHub files/settings), pause-autodeploy (disable native push deploys), secrets (update delegated secretRefs in managed CI), backups (isolated backup setup), database-import (trusted local PostgreSQL backup to an empty dedicated Google database), spend (capped AWS/GCP billing report), recaptcha / recaptcha-install, turnstile / turnstile-install, email-routing (Cloudflare Email Routing), dns-zone (empty public zone only), domain-redirects (Cloudflare canonical redirects), domain-adoption (import existing DNS), domain-handoff (move adopted domain), teardown (remove whole GCP/AWS/Azure environment), shared-database (with intent="remove", two-step GCP shared DB server removal), retained-cleanup (destroy retained resources from hv_import).'),
+      postgresArchive: z.string().min(1).optional().describe('scope="database-import" only. Absolute path to a trusted local pg_dump -Fc file ending in .dump.'),
       services: z.array(z.string().min(1)).optional().describe('Restrict a full plan to this subset of spec services.'),
       envVars: z.record(z.string(), z.string()).optional().describe('One-off env var overrides encrypted in this plan (wins over .env/spec). Put durable values in spec.'),
       envFile: z.string().optional().describe('Local .env file to load as encrypted deploy input (reads .env.<env> plus missing keys from .env; read-only).'),
@@ -827,8 +828,14 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
       sharedRecord: z.enum(['use-shared', 'keep-local']).optional().describe('scope="domain-handoff" only: resolve a local vs shared moved-domain record conflict after asking the user.'),
       acceptLiveSecrets: z.array(z.string().min(1)).optional().describe('Delegated secret keys already set on the host to accept as-is (records fingerprint, writes nothing).'),
     },
-    wrapCommandHandler(withSharedRecordNotes(async ({ project: projectRef, env, scope, intent, services, envVars, envFile, includeEnvFile, secretRefs, acceptLiveSecrets, deleteFinalSnapshot, sharedRecord, allowPendingCertificate, retireForwarder }, sharedNotes, versions) => {
+    wrapCommandHandler(withSharedRecordNotes(async ({ project: projectRef, env, scope, postgresArchive, intent, services, envVars, envFile, includeEnvFile, secretRefs, acceptLiveSecrets, deleteFinalSnapshot, sharedRecord, allowPendingCertificate, retireForwarder }, sharedNotes, versions) => {
       const project = ctx.resolveProjectOrThrow({ project: projectRef, readOnly: true });
+      if (scope === 'database-import') {
+        if (!projectRef || !env?.trim() || !postgresArchive || [services, envVars, envFile, includeEnvFile, secretRefs, acceptLiveSecrets,
+          intent, deleteFinalSnapshot, sharedRecord, allowPendingCertificate, retireForwarder].some(value => value !== undefined)) {
+          return invalidCall('A database import takes only project, env, scope and postgresArchive.');
+        }
+      } else if (postgresArchive !== undefined) return invalidCall('A backup file requires scope="database-import".');
       if (retireForwarder && (scope !== 'domain-handoff' || allowPendingCertificate)) return commandError('VALIDATION', 'Retiring a forwarding script requires a completed direct hostname transfer.');
       if (allowPendingCertificate !== undefined && scope !== 'domain-handoff') return invalidCall('allowPendingCertificate applies to scope="domain-handoff" only.');
       if (sharedRecord !== undefined && scope !== 'domain-handoff') {
@@ -956,6 +963,14 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
         return commandSuccess({ ...planned, ...ctx.repos.runs.planReport(planned.planId), scope, environment: routingEnvironment },
           { hint: planned.confirmActions.length ? 'Review the Cloudflare hostname redirect changes before approving this exact plan.'
             : 'Cloudflare hostname redirects have converged and are verified.', next: planned.confirmActions.length ? ['hv_apply'] : [] });
+      }
+      if (scope === 'database-import') {
+        const cloud = routingSpec && cloudEngineFor(routingSpec.spec, routingEnvironment);
+        if (!routingSpec || !cloud?.planDatabaseImport || !postgresArchive) return commandError('VALIDATION', 'Select a Google environment with a dedicated PostgreSQL database.');
+        const review = await cloud.planDatabaseImport(ctx, { project, spec: routingSpec.spec, specRevision: routingSpec.revision, environmentName: routingEnvironment }, postgresArchive);
+        if ('blocked' in review) return commandError('VALIDATION', review.blocked!);
+        return commandSuccess({ planId: review.planId, ...ctx.repos.runs.planReport(review.planId), scope, environment: routingEnvironment,
+          actions: [review.action], confirmActions: review.confirmActions }, { hint: 'Approve only a backup you trust. Its SQL runs with the app’s database permissions.', next: ['hv_apply'] });
       }
       if (scope === 'spend') {
         if (!routingSpec || !selected || [services, envVars, envFile, includeEnvFile, secretRefs, intent, deleteFinalSnapshot].some(value => value !== undefined)) {
@@ -2188,6 +2203,13 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
       const skipped = result.receipts.filter((r) => r.status === 'skipped_requires_confirm');
       const pending = result.receipts.filter((r) => r.status === 'pending');
       const blockedReceipts = result.receipts.filter((r) => r.status === 'blocked');
+      if (appliedScope === 'database-import' && result.applyRunId && !skipped.length) {
+        const hint = result.success ? 'Compare restored table and row counts with the source before releasing the app.'
+          : blockedReceipts.length ? 'Resolve the reported preflight block before continuing.'
+          : 'Inspect the database before requesting a fresh database import review. Do not replay this approval.';
+        return commandSuccess({ applied: result.success, applyRunId: result.applyRunId, environment: envName, ...cloudTarget, receipts: result.receipts },
+          { hint, next: ['hv_inspect'], ...(!result.success && { agentInstruction: { action: 'stop_and_report' as const, message: hint } }) });
+      }
       if (!result.success && !result.applyRunId) {
         if (result.conflict) {
           const inProgress = result.conflict.kind !== 'already_applied';

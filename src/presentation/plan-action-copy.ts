@@ -268,6 +268,9 @@ function actionLabel(action: PlanReportAction, facts: ActionReviewFacts): string
   if (kind === 'secret' && action.provider === 'github' && (action.githubSecretTarget || id.startsWith('secret:github:'))) {
     return (type === 'create' || type === 'update' ? 'Set' : verbs[type]) + ' the GitHub Actions secret ' + name;
   }
+  if (kind === 'database' && action.provider === 'cloudsql' && type === 'update' && id.startsWith('database-import:')) {
+    return 'Import a backup into the empty database';
+  }
   if (id === 'database-host:rehearse-restore' && kind === 'database' && type === 'create' && action.provider === 'gcp') {
     return 'Test restoring the existing database into a temporary copy';
   }

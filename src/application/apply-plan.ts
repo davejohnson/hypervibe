@@ -3,6 +3,7 @@ import { infrastructurePlanCall } from './command-environment.js';
 import { continueWith, type SafeNextCall } from './results.js';
 import { repositoryOwnershipIssue, repositoryEnvironment } from '../domain/spec/repository-environment.js';
 import { billingReadAction } from '../domain/plan/billing-read.contract.js';
+import { reviewedDatabaseImport } from '../domain/plan/database-import.contract.js';
 import { browserApprovedRunActions } from './browser-approved-run.js';
 import { isDeepStrictEqual } from 'node:util';
 import { migrationVersionActionSchema } from '../domain/plan/migration-version.contract.js';
@@ -916,6 +917,19 @@ export async function executePlanApply(ctx: CommandContext, params: {
     const { applyDomainRedirects } = await import('./domain-redirects.js');
     const result = await applyDomainRedirects(ctx, { project, spec, specRevision: params.specRevision, environmentName: envName }, planId, params.confirmActions);
     return { kind: 'executed', envName, result, actionScopedWarnings: [] };
+  }
+  if (planScope === 'database-import') {
+    if (invalidSpec) return invalidSpec;
+    const cloud = cloudEngineFor(spec, envName);
+    const action = reviewedDatabaseImport.safeParse(loaded.document.actions[0]);
+    const encrypted = loaded.document.postgresArchiveEncrypted;
+    if (!cloud?.applyDatabaseImport || !action.success || params.alwaysRunBootstrap || typeof encrypted !== 'string'
+      || loaded.run.projectId !== project.id || action.data.metadata.projectId !== project.id
+      || loaded.run.environmentId !== action.data.metadata.environmentId || action.data.metadata.environmentName !== envName) {
+      return { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: 'cloudsql', reason: 'Use the exact database import review for this project and environment.' }] };
+    }
+    return cloud.applyDatabaseImport(ctx, { project, spec, specRevision: params.specRevision, environmentName: envName, planId,
+      confirmActions: params.confirmActions ?? [] }, action.data.metadata, encrypted);
   }
   if (planScope === 'spend') {
     const action = billingReadAction.safeParse(loaded.document.actions[0]);

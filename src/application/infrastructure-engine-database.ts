@@ -188,12 +188,13 @@ async function verifyLogin(serviceAccount: Record<string, unknown>, connectionNa
   }, operatorToken);
 }
 
-type SqlInstance = {
+export type SqlInstance = {
+  createTime?: string;
   state?: string; name?: string; project?: string; region?: string; instanceType?: string;
   databaseVersion?: string; connectionName?: string; settings?: { userLabels?: Record<string, string> };
 };
 
-function isReviewedInstance(instance: SqlInstance, meta: { instanceName: string; region?: string; gcpProjectId: string }, environment?: string): boolean {
+export function isReviewedInstance(instance: SqlInstance, meta: { instanceName: string; region?: string; gcpProjectId: string }, environment?: string): boolean {
   return Boolean(environment && meta.region && instance.instanceType === 'CLOUD_SQL_INSTANCE' && /^POSTGRES_\d+$/.test(instance.databaseVersion ?? '')
     && instance.project === meta.gcpProjectId && instance.region === meta.region && instance.name === meta.instanceName
     && instance.connectionName === `${meta.gcpProjectId}:${meta.region}:${meta.instanceName}`

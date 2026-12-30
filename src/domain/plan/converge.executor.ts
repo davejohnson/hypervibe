@@ -13,6 +13,7 @@ import { productionSourceSchema } from '../../lib/production-source.js';
 import { isSignInWaitingError } from '../../lib/operator-login.js';
 import { PROVIDER_NATIVE_AUTO_DEPLOY_OPERATION, isNativeAutoDeployAction, reviewedNativeAutoDeploy } from '../services/provider-native-deploy-source.service.js';
 import { billingReadAction } from './billing-read.contract.js';
+import { reviewedDatabaseImport } from './database-import.contract.js';
 import { isDeepStrictEqual } from 'node:util';
 import { API_POLICY_OPERATION } from '../services/api-policy.js';
 import { DATABASE_SCOPE_BIND_OPERATION, isDatabaseScopeBindingAction } from '../services/database-scope-binding.service.js';
@@ -273,6 +274,7 @@ export const planRunDocumentSchema = z.object({
     'database-bindings',
     'migration-source-version',
     'spend',
+    'database-import',
     'recaptcha',
     'recaptcha-install',
     'turnstile',
@@ -324,6 +326,23 @@ export const planRunDocumentSchema = z.object({
     recaptchaRuntimePairEncrypted: z.string().min(1).optional(),
   }).passthrough().optional(),
 }).passthrough().superRefine((document, ctx) => {
+  if (document.scope === 'database-import') {
+    const action = reviewedDatabaseImport.safeParse(document.actions[0]);
+    const fields = ['kind', 'scope', 'productionSource', 'environmentName', 'specRevision', 'observedFingerprint',
+      'actions', 'reviewConfirmActions', 'postgresArchiveEncrypted'];
+    if (!action.success || document.actions.length !== 1 || document.observedFingerprint !== null
+      || action.data.metadata.environmentName !== document.environmentName || Object.keys(document).some(key => !fields.includes(key))
+      || typeof document.postgresArchiveEncrypted !== 'string' || !document.postgresArchiveEncrypted
+      || !Array.isArray(document.reviewConfirmActions) || document.reviewConfirmActions.length !== 1
+      || document.reviewConfirmActions[0] !== action.data.id) {
+      ctx.addIssue({ code: 'custom', message: 'An import requires one reviewed backup and one empty target.' });
+    }
+    return;
+  }
+  if (document.postgresArchiveEncrypted !== undefined || document.actions.some(action =>
+    action.id.startsWith('database-import:') || action.metadata?.operation === 'postgresArchiveImport')) {
+    ctx.addIssue({ code: 'custom', message: 'Database imports need a separate review.' });
+  }
   const recaptchaRuntime = document.overrides?.recaptchaRuntimePairEncrypted;
   const markedPair = document.actions.filter(action => action.metadata?.privatePairSource === 'recaptcha');
   if ((recaptchaRuntime || markedPair.length) && (document.scope !== 'secrets' || !recaptchaRuntime || document.overrides?.delegatedSecretVarsEncrypted
@@ -1306,6 +1325,8 @@ export class ConvergeExecutor {
     });
     if (!reservation.reserved) {
       if (reservation.reason === 'outcome_unknown') {
+        if (document.scope === 'database-import') return { success: false,
+          error: 'This import may have written data. Inspect the target before requesting a new database import review.', receipts: [] };
         return { success: false, error: 'A previous attempt has an unknown outcome. Check the environment with hv_status, then run hv_plan again.', receipts: [] };
       }
       const error = reservation.reason === 'already_applied'

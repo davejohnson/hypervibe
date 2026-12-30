@@ -59,7 +59,9 @@ export function approvalGuidance(command: string, id: string, data: Fields, inpu
         + wait + 'When approved, ' + lower(browser) } };
   }
   const isPaidOneTimeQuery = command === 'hv_plan' && input.scope === 'spend';
-  const summaryPrompt = isPaidOneTimeQuery
+  const summaryPrompt = command === 'hv_plan' && input.scope === 'database-import'
+    ? 'Confirm the trusted backup, destination database and project. Explain that the backup can run SQL as the app owner. '
+    : isPaidOneTimeQuery
     ? 'Show the user this plan in chat. Explain what it reads, its maximum query cost, and what needs their OK. '
     : 'Show the user this plan in chat. Explain what it adds, changes and deletes, any meaningful monthly spend (compute, databases, caches, load balancers — skip asking separately about pennies or sub-dollar plumbing like secret versions, KMS keys, state storage, or build cents), and what needs their OK. ';
   return {

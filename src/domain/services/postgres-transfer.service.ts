@@ -125,7 +125,7 @@ export function postgresDumpArguments(snapshotId: string): string[] {
   ];
 }
 
-export async function databaseManifest(client: SnapshotClient): Promise<Omit<PostgresTransferManifest, 'dumpBytes'>> {
+export async function databaseManifest(client: SnapshotClient, countMode: 'logical' | 'physical' = 'logical'): Promise<Omit<PostgresTransferManifest, 'dumpBytes'>> {
   const version = await client.query('SELECT current_setting(\'server_version_num\') AS version') as QueryResultLike<{ version: string }>;
   const extensions = await client.query('SELECT extname FROM pg_extension ORDER BY extname') as QueryResultLike<{ extname: string }>;
   const tables = await client.query(
@@ -139,7 +139,7 @@ export async function databaseManifest(client: SnapshotClient): Promise<Omit<Pos
   let totalRows = 0n;
   for (const item of tables.rows) {
     const count = await client.query(
-      `SELECT COUNT(*)::text AS rows FROM ${quoteIdentifier(item.schema)}.${quoteIdentifier(item.table)}`
+      `SELECT COUNT(*)::text AS rows FROM ${countMode === 'physical' ? 'ONLY ' : ''}${quoteIdentifier(item.schema)}.${quoteIdentifier(item.table)}`
     ) as QueryResultLike<{ rows: string }>;
     const rows = count.rows[0]?.rows ?? '0';
     totalRows += BigInt(rows);

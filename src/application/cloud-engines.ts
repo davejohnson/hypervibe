@@ -102,6 +102,8 @@ export interface CloudEngine {
   connect?(params: { project: Project; spec?: ProjectSpec; input: Record<string, unknown> }): Promise<EngineConnectStep>;
   costReview(environment: EnvironmentSpec, environmentName: string, spec?: ProjectSpec): EnvironmentCostReview;
   planSpend?(ctx: CommandContext, params: EnginePlanParams): Promise<SpendPlanResult>;
+  planDatabaseImport?: typeof import('./gcp-database-import.js').planDatabaseImport;
+  applyDatabaseImport?: typeof import('./gcp-database-import.js').applyDatabaseImport;
   applySpend?(ctx: CommandContext, params: SpendApplyParams, review: SpendReview): ReturnType<typeof executeSpendPlan>;
   readSpend?(context: SpendContext): Promise<BillingReport>;
   /** Current state of the environment's cloud alarms, read on demand. */
@@ -157,6 +159,8 @@ const gcp: CloudEngine = {
   readAlarms: async context => (await import('./environment-spend.js')).gcpAlarms(context),
   readMetrics: async context => (await import('./environment-metrics.js')).gcpMetrics(context),
   planSpend: async (ctx, params) => (await import('./gcp-spend.js')).planGcpSpend(ctx, params),
+  planDatabaseImport: async (...args) => (await import('./gcp-database-import.js')).planDatabaseImport(...args),
+  applyDatabaseImport: async (...args) => (await import('./gcp-database-import.js')).applyDatabaseImport(...args),
   applySpend: async (ctx, params, review) => {
     if (review.operation !== 'gcpBillingExportRead') throw new Error('The billing review belongs to a different provider.');
     return (await import('./gcp-spend.js')).applyGcpSpend(ctx, params, review);
