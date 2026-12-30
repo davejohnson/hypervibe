@@ -1,5 +1,9 @@
 import { observeManagedEngineDatabase } from '../domain/services/engine-database-access.service.js';
 import { classifyErrorToDiagnostic } from '../domain/errors/failure-diagnostic.js';
+import {
+  CLOUDFLARE_PLUGIN_PACKAGE,
+  missingCloudflarePluginMessage,
+} from '../domain/plan/cloudflare-plugin.contract.js';
 import type { CommandContext } from './context.js';
 import { HvError } from './results.js';
 import {
@@ -470,6 +474,13 @@ export async function inspectProvider(
   const providerName = input.provider.trim().toLowerCase();
   const registered = providerRegistry.get(providerName);
   if (!registered) {
+    if (providerName === 'cloudflare') {
+      const msg = missingCloudflarePluginMessage('Inspecting Cloudflare resources');
+      throw new HvError('UNSUPPORTED', msg, {
+        details: { pluginMissing: true, package: CLOUDFLARE_PLUGIN_PACKAGE, providers: providerRegistry.names() },
+        hint: msg,
+      });
+    }
     throw new HvError('VALIDATION', `Unknown provider "${input.provider}".`, {
       details: { providers: providerRegistry.names() },
       hint: 'Call hv_inspect({}) with no parameters to list registered providers and their supported resource reads.',

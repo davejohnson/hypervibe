@@ -1631,3 +1631,5 @@ providerRegistry.register({
     inspect: (adapter, request) => inspectCloudflareResources(adapter as CloudflareAdapter, request),
   },
 });
+
+import './builtin-bridge.js';

@@ -4,8 +4,9 @@ import {
   failureDiagnostic,
   type FailureDiagnostic,
 } from '../domain/errors/failure-diagnostic.js';
+import { missingCloudflarePluginMessage } from '../domain/plan/cloudflare-plugin.contract.js';
+import { getActiveCloudflareIntegration } from '../domain/registry/cloudflare-integration.registry.js';
 import type { EnvironmentSpec } from '../domain/spec/spec.schema.js';
-import { getCloudflareAdapter } from '../domain/services/cloudflare-ops.service.js';
 
 export interface CloudflareDomainDriftCheck {
   hostname: string;
@@ -127,27 +128,41 @@ export async function observeCloudflareWebDomainDrift(params: {
   const diagnostics: FailureDiagnostic[] = [];
   const warnedSslZones = new Set<string>();
 
+  const active = getActiveCloudflareIntegration();
   const observations = await Promise.all(targets.map(async (target) => {
+    if (!active?.observeWebDomainPosture) {
+      return {
+        kind: 'plugin_missing' as const,
+        target,
+        diagnostic: failureDiagnostic({
+          category: 'unknown',
+          provider: 'cloudflare',
+          operation: 'observe_domain_drift',
+        }),
+      };
+    }
     try {
-      const cloudflare = getCloudflareAdapter(target.connectionScope ?? target.hostname);
-      if ('error' in cloudflare) {
+      const observed = await active.observeWebDomainPosture({
+        hostname: target.hostname,
+        ...(target.connectionScope ? { connectionScope: target.connectionScope } : {}),
+        ...(target.zoneScope ? { zoneScope: target.zoneScope } : {}),
+      });
+      if (!observed) return undefined;
+      if ('error' in observed) {
         return {
           kind: 'unavailable' as const,
           target,
-          diagnostic: failureDiagnostic({
+          diagnostic: observed.diagnostic ?? failureDiagnostic({
             category: 'authorization',
             provider: 'cloudflare',
             operation: 'observe_domain_drift',
           }),
         };
       }
-      if (typeof cloudflare.adapter.inspectWebDomainProxyAndSsl !== 'function') {
-        return undefined;
-      }
       return {
         kind: 'ok' as const,
         target,
-        observed: await cloudflare.adapter.inspectWebDomainProxyAndSsl(target.hostname, target.zoneScope),
+        observed,
       };
     } catch (error) {
       // Read-only drift check must not crash hv_status or hv_plan, but must honestly report
@@ -165,6 +180,13 @@ export async function observeCloudflareWebDomainDrift(params: {
 
   for (const item of observations) {
     if (!item) continue;
+    if (item.kind === 'plugin_missing') {
+      diagnostics.push(item.diagnostic);
+      warnings.push(
+        `Cloudflare proxy/SSL drift check unavailable for ${item.target.hostname}: ${missingCloudflarePluginMessage('Cloudflare proxy and SSL/TLS drift inspection')}`
+      );
+      continue;
+    }
     if (item.kind === 'unavailable') {
       diagnostics.push(item.diagnostic);
       warnings.push(

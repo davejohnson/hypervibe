@@ -1212,7 +1212,7 @@ export async function executePlanApply(ctx: CommandContext, params: {
           .map((action) => action.resource.provider)
       )
     : [
-        ...planService.preflight(envSpec, envName, spec),
+        ...planService.preflight(envSpec, envName, spec, environment),
         ...planService.projectPreflight(projectForPreflight, spec, envName),
         ...planService.providerPreflight(cleanupProviders),
       ];

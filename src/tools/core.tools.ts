@@ -1912,7 +1912,7 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
         || delegatedSecretDrift.length > 0
         || stripeDrift.length > 0
         || emailDrift.length > 0;
-      const blocked = planService.preflight(envSpec, envName, specResult.spec);
+      const blocked = planService.preflight(envSpec, envName, specResult.spec, environment);
       for (const stripeBlock of stripeSync.blocked) {
         if (!blocked.some((entry) => entry.provider === 'stripe' && entry.scope === stripeBlock.scope)) {
           blocked.push(stripeBlock);

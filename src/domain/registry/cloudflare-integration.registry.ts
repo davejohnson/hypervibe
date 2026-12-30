@@ -151,11 +151,14 @@ export interface CloudflareDomainRedirectsTransport {
  * Narrow proxy/SSL posture inspection transport (read-only).
  */
 export interface CloudflareWebDomainPostureResult {
+  hostname: string;
+  zoneId: string;
   zoneName: string;
   proxied: boolean | null;
   sslMode: 'off' | 'flexible' | 'full' | 'strict' | 'unknown';
   dnsUrl: string;
   sslUrl: string;
+  sslDiagnostic?: FailureDiagnostic;
   diagnostic?: FailureDiagnostic;
 }
 
@@ -177,7 +180,7 @@ export interface CloudflareIntegrationHandler {
     hostname: string;
     connectionScope?: string;
     zoneScope?: { zoneId: string; zoneName?: string; accountId?: string };
-  }) => Promise<CloudflareWebDomainPostureResult | { error: string; diagnostic?: FailureDiagnostic }>;
+  }) => Promise<CloudflareWebDomainPostureResult | { error: string; diagnostic?: FailureDiagnostic } | undefined>;
 }
 
 let pluginCloudflareIntegration: CloudflareIntegrationHandler | undefined;

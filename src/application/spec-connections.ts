@@ -6,10 +6,14 @@ import { resolveDevOpsSelection } from '../domain/spec/devops-selection.js';
 import { connectionSetupDetails, connectionSetupOptions, connectionVerificationMessage } from '../domain/services/connection-guidance.js';
 import { HvError } from './results.js';
 import { devOpsProviderRegistry } from '../domain/registry/devops.registry.js';
+import { hasActiveCloudflareIntegration } from '../domain/registry/cloudflare-integration.registry.js';
+import {
+  cloudflareConnectionRequirementsForEnvironment,
+  missingCloudflarePluginMessage,
+} from '../domain/plan/cloudflare-plugin.contract.js';
 import { hasActiveIosIntegration } from '../domain/registry/ios-integration.registry.js';
 import { missingAppStorePluginMessage } from '../domain/plan/ios-action.contract.js';
 import { providerRegistry } from '../domain/registry/provider.registry.js';
-import { cloudflareScopeHintsForDomain } from '../domain/services/domain-scope.js';
 import { hasSendGridEmail } from '../domain/services/infrastructure-engine-selection.js';
 import { usesGcpEnvironmentConnection } from '../domain/services/adapter.factory.js';
 import { findPinnedGcpConnection, gcpConnectionScope, gcpCredentialsMatchProject } from '../domain/services/gcp-environment-target.js';
@@ -68,25 +72,27 @@ export function requiredConnectionChecklist(ctx: CommandContext, spec: ProjectSp
   gitRemoteUrl?: string;
 } = {}) {
   const repository = parseGitHubRepoFromRemote(options.gitRemoteUrl ?? spec.gitRemoteUrl);
-  const required = new Map<string, { provider: string; gcpProjectId?: string; scopeHints: string[]; uses: ConnectionUse[] }>();
-  const add = (provider: string, environment: string | undefined, reason: string, scopeHints: string[] = [], packagePull = false) => {
+  const required = new Map<string, { provider: string; gcpProjectId?: string; scopeHints: string[]; exactScope?: string; uses: ConnectionUse[] }>();
+  const add = (provider: string, environment: string | undefined, reason: string, scopeHints: string[] = [], packagePull = false, exactScope?: string) => {
     if (options.environments && (!environment || !options.environments.includes(environment))) return;
     const gcpProjectId = environment && usesGcpEnvironmentConnection(provider) ? spec.environments[environment]?.hosting.gcpProjectId : undefined;
-    const key = `${provider}:${gcpProjectId ?? ''}:${scopeHints.join('|')}`;
-    const entry = required.get(key) ?? { provider, gcpProjectId, scopeHints, uses: [] };
+    const key = `${provider}:${gcpProjectId ?? ''}:${exactScope ? `exact:${exactScope}` : scopeHints.join('|')}`;
+    const entry = required.get(key) ?? { provider, gcpProjectId, scopeHints, ...(exactScope ? { exactScope } : {}), uses: [] };
     entry.uses.push({ environment, reason, packagePull });
     required.set(key, entry);
   };
 
   const devops = resolveDevOpsSelection(spec);
+  const trackedProject = ctx.repos.projects.findByName(spec.project);
   for (const [envName, envSpec] of Object.entries(spec.environments)) {
+    const trackedEnv = trackedProject
+      ? ctx.repos.environments.findByProjectAndName(trackedProject.id, envName)
+      : null;
     add(envSpec.hosting.provider, envName, 'hosting');
     if (envSpec.database) add(envSpec.database.provider, envName, 'database');
     if (envSpec.cache) add(envSpec.cache.provider, envName, 'cache');
-    if (envSpec.domain) {
-      add('cloudflare', envName, envSpec.domainRegistration ? 'domain registration and DNS' : 'domain DNS', [
-        ...cloudflareScopeHintsForDomain(envSpec.domain),
-      ]);
+    for (const req of cloudflareConnectionRequirementsForEnvironment(envSpec, trackedEnv)) {
+      add('cloudflare', envName, req.reason, req.scopeHints, false, req.exactScope);
     }
     if (hasSendGridEmail(envSpec.email)) add('sendgrid', envName, 'transactional email');
     if (envSpec.deploy?.strategy === 'branch' && envSpec.deploy.trigger !== 'native' && devops?.ci) {
@@ -122,6 +128,15 @@ export function requiredConnectionChecklist(ctx: CommandContext, spec: ProjectSp
           guidance: missingAppStorePluginMessage(),
         }];
       }
+      if (entry.provider === 'cloudflare' && !hasActiveCloudflareIntegration()) {
+        return [{
+          provider: entry.provider,
+          status: 'plugin_missing',
+          ...(entry.scopeHints[0] ? { scope: entry.scopeHints[0] } : {}),
+          ...summarizeUses(entry.uses),
+          guidance: missingCloudflarePluginMessage(),
+        }];
+      }
       const connectionProviders = providerRegistry.connectionProviders(entry.provider);
       const { gcpProjectId, scopeHints } = entry;
       if (gcpProjectId) {
@@ -142,26 +157,35 @@ export function requiredConnectionChecklist(ctx: CommandContext, spec: ProjectSp
       const connections = usesGcpEnvironmentConnection(entry.provider)
         ? candidates.filter(connection => !connection.scope?.includes('#gcp:'))
         : candidates;
-      const scopedConnection = scopeHints.length > 0
+      const exactLookupScope = entry.exactScope
+        ? (entry.exactScope === 'global' ? null : entry.exactScope)
+        : undefined;
+      const scopedConnection = entry.exactScope !== undefined
         ? connectionProviders
-          .map((connectionProvider) => ctx.repos.connections.findBestMatchFromHints(connectionProvider, scopeHints))
+          .map((connectionProvider) => ctx.repos.connections.findByProviderAndScope(connectionProvider, exactLookupScope ?? null))
           .find((candidate) => candidate !== null) ?? null
-        : null;
-      const verifiedScopedConnection = scopeHints.length > 0
-        ? connectionProviders
-          .map((connectionProvider) => ctx.repos.connections.findBestVerifiedMatchFromHints(connectionProvider, scopeHints))
-          .find((candidate) => candidate !== null) ?? null
-        : null;
-      const verified = scopeHints.length > 0
+        : scopeHints.length > 0
+          ? connectionProviders
+            .map((connectionProvider) => ctx.repos.connections.findBestMatchFromHints(connectionProvider, scopeHints))
+            .find((candidate) => candidate !== null) ?? null
+          : null;
+      const verifiedScopedConnection = entry.exactScope !== undefined
+        ? (scopedConnection?.status === 'verified' ? scopedConnection : null)
+        : scopeHints.length > 0
+          ? connectionProviders
+            .map((connectionProvider) => ctx.repos.connections.findBestVerifiedMatchFromHints(connectionProvider, scopeHints))
+            .find((candidate) => candidate !== null) ?? null
+          : null;
+      const verified = entry.exactScope !== undefined || scopeHints.length > 0
         ? Boolean(verifiedScopedConnection)
         : connections.some((connection) => connection.status === 'verified');
-      const scope = scopeHints[0];
+      const scope = entry.exactScope ?? scopeHints[0];
       let status = 'missing';
       if (verified) {
         status = 'verified';
-      } else if (scopeHints.length > 0 && scopedConnection) {
+      } else if ((entry.exactScope !== undefined || scopeHints.length > 0) && scopedConnection) {
         status = 'unverified';
-      } else if (scopeHints.length === 0 && connections.length > 0) {
+      } else if (entry.exactScope === undefined && scopeHints.length === 0 && connections.length > 0) {
         status = 'unverified';
       }
       const base = { provider: entry.provider, ...(scope ? { scope } : {}), ...summarizeUses(entry.uses), status };
