@@ -13,6 +13,7 @@ import type { EngineActionSegment, EngineStateIdentity } from '../domain/ports/i
 import { getActiveCloudflareIntegration } from '../domain/registry/cloudflare-integration.registry.js';
 import { isEngineManaged } from '../domain/services/infrastructure-engine-selection.js';
 import {
+  ownedTurnstileWidgetOwner,
   turnstileProvider,
   turnstileSiteKeyPattern,
   turnstileWidgetName,
@@ -82,16 +83,22 @@ async function access(ctx: CommandContext, target: Target) {
   const state: EngineStateIdentity = { provider: turnstileProvider, projectId: project.id, environmentId: environment.id, partition: 'environment' };
   const common = { state, auth: { env: { CLOUDFLARE_API_TOKEN: token }, redact: [token] }, backend: turnstileEngineBackend };
   const owner = canonicalJsonSha256([repository.toLowerCase(), environmentName]).slice(0, 48);
+  const normalizeWidgets = (widgets: unknown): CloudflareTurnstileWidget[] => {
+    if (!Array.isArray(widgets)) throw new Error('Invalid Turnstile widget list.');
+    // Always derive Hypervibe ownership in core from the widget name so a plugin
+    // cannot bypass foreign-widget adoption checks by omitting or forging `owner`.
+    return widgets.map((row) => ({
+      ...(row as CloudflareTurnstileWidget),
+      owner: ownedTurnstileWidgetOwner((row as CloudflareTurnstileWidget).name),
+    }));
+  };
   const cloudflare = {
-    list: async (): Promise<CloudflareTurnstileWidget[]> => {
-      const widgets = await turnstileTransport.listWidgets(selected.cloudflareAccountId, token);
-      if (!Array.isArray(widgets)) throw new Error('Invalid Turnstile widget list.');
-      return widgets;
-    },
+    list: async (): Promise<CloudflareTurnstileWidget[]> =>
+      normalizeWidgets(await turnstileTransport.listWidgets(selected.cloudflareAccountId, token)),
     read: async (id: string): Promise<CloudflareTurnstileWidget> => {
       if (!turnstileSiteKeyPattern.test(id)) throw new Error('Invalid Turnstile site key.');
-      const widgets = await turnstileTransport.listWidgets(selected.cloudflareAccountId, token);
-      const found = Array.isArray(widgets) ? widgets.filter((row) => row.siteKey === id) : [];
+      const found = normalizeWidgets(await turnstileTransport.listWidgets(selected.cloudflareAccountId, token))
+        .filter((row) => row.siteKey === id);
       if (found.length !== 1) throw new Error('Expected one matching Turnstile widget.');
       return found[0]!;
     },

@@ -66,3 +66,10 @@ export interface CloudflareTurnstileWidget {
 export function turnstileWidgetName(environmentName: string, owner: string): string {
   return `Hypervibe ${environmentName.slice(0, 28)} ${owner.slice(0, 24)}`.replace(/[^a-zA-Z0-9 -]/g, '-');
 }
+
+const OWNED_TURNSTILE_NAME = /^Hypervibe [A-Za-z0-9 -]{1,28} ([a-f0-9]{24})$/;
+
+/** Derive Hypervibe ownership solely from the widget's name so plugins cannot omit or spoof owner tags. */
+export function ownedTurnstileWidgetOwner(name: string): string | undefined {
+  return typeof name === 'string' ? OWNED_TURNSTILE_NAME.exec(name)?.[1] : undefined;
+}

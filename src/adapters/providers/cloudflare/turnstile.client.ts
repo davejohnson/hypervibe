@@ -3,6 +3,7 @@ import { canonicalJsonSha256 } from '../../../lib/canonical-json.js';
 import { recaptchaHostname } from '../../../domain/spec/recaptcha.js';
 import {
   cloudflareAccountIdPattern,
+  ownedTurnstileWidgetOwner,
   turnstileModes,
   turnstileSiteKeyPattern,
   turnstileWidgetName,
@@ -24,8 +25,6 @@ const pageSize = 100;
 const page = z.object({ success: z.literal(true), result: z.array(z.unknown()),
   result_info: z.object({ page: z.number().int().positive(), per_page: z.number().int().positive().optional(),
     total_count: z.number().int().nonnegative().optional() }).passthrough() }).passthrough();
-
-const ownedName = /^Hypervibe [A-Za-z0-9 -]{1,28} ([a-f0-9]{24})$/;
 
 const failed = () => new Error('Cloudflare could not verify Turnstile for the selected account. Check the account ID and that the connected token includes Account > Turnstile > Edit.');
 
@@ -51,13 +50,13 @@ export class CloudflareTurnstile {
       const other = otherWidget.safeParse(raw);
       if (!other.success) throw failed();
       return { siteKey: other.data.sitekey, name: other.data.name, domains: other.data.domains.map(domain => domain.toLowerCase()).sort(),
-        mode: 'managed', owner: ownedName.exec(other.data.name)?.[1], kept: {}, preservedFingerprint: canonicalJsonSha256(null), unsupported: true };
+        mode: 'managed', owner: ownedTurnstileWidgetOwner(other.data.name), kept: {}, preservedFingerprint: canonicalJsonSha256(null), unsupported: true };
     }
     const { sitekey, name, domains, mode, bot_fight_mode, clearance_level, ephemeral_id, offlabel, region } = parsed.data;
     // The secret and timestamps never enter a fingerprint or a review.
     const { sitekey: _id, name: _name, domains: _domains, mode: _mode, secret: _secret, created_on: _created, modified_on: _modified,
       ...preserved } = z.record(z.string(), z.unknown()).parse(raw);
-    return { siteKey: sitekey, name, domains: [...domains].sort(), mode, owner: ownedName.exec(name)?.[1],
+    return { siteKey: sitekey, name, domains: [...domains].sort(), mode, owner: ownedTurnstileWidgetOwner(name),
       kept: { bot_fight_mode, clearance_level, ephemeral_id, offlabel, region },
       preservedFingerprint: canonicalJsonSha256(preserved) };
   }

@@ -30,10 +30,14 @@ export async function resolveCloudflareEmailContext(domain: string): Promise<Clo
     };
   }
 
-  const accountId = zone.account?.id ?? session.accountId;
-  if (!accountId) {
+  if (!zone.account?.id) {
     return {
       error: `Cloudflare zone "${domain}" did not include an account ID. Use an API token with Zone:Zone:Read plus Account Email Routing permissions. ${formatConnectionGuidance('cloudflare', { scope: domain })}`,
+    };
+  }
+  if (session.accountId && session.accountId.trim() !== zone.account.id) {
+    return {
+      error: `Cloudflare zone "${domain}" belongs to account ${zone.account.id}, which differs from the saved connection account ${session.accountId.trim()}.`,
     };
   }
 
@@ -41,7 +45,7 @@ export async function resolveCloudflareEmailContext(domain: string): Promise<Clo
     transport: session.transport,
     token: session.token,
     zone,
-    accountId,
+    accountId: zone.account.id,
     provider: 'cloudflare',
   };
 }

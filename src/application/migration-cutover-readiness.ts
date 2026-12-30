@@ -169,9 +169,15 @@ export async function migrationCutoverReadiness(project: Project, environment: E
   if (!alreadyForwarding && !edgeReady && !domainReady) problems.push(domainProblem);
   if (!alreadyForwarding && !edgeReady && !routingRequested) {
     const cloudflare = await resolveCloudflareEdgeTransportThroughRegistry(domain);
-    if ('error' in cloudflare && cloudflare.pluginMissing) {
-      problems.push(cloudflare.error);
-    } else if (!('error' in cloudflare) && typeof cloudflare.transport.checkMaintenanceEdgePrerequisites === 'function') {
+    if ('error' in cloudflare) {
+      // Missing connections are enforced by plan preflight; plugin absence, unreadable
+      // credentials, or other resolver failures must block cutover directly.
+      if (cloudflare.pluginMissing || !cloudflare.connectionMissing) {
+        problems.push(cloudflare.error);
+      }
+    } else if (typeof cloudflare.transport.checkMaintenanceEdgePrerequisites !== 'function') {
+      problems.push(`The active Cloudflare integration cannot verify Worker permissions, DNS proxy posture, and SSL/TLS readiness for ${domain}.`);
+    } else {
       const edgeCheck = await cloudflare.transport.checkMaintenanceEdgePrerequisites(domain, cloudflare.scope ?? undefined);
       if (!edgeCheck.ready) problems.push(edgeCheck.reason);
     }

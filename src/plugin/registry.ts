@@ -592,33 +592,47 @@ export function registerPlugin(plugin: HypervibePlugin, options: RegisterPluginO
               resolveEmailSession: (scopeHints: string[]) => {
                 assertRegistrationActive();
                 const readCtx = createStandalonePluginReadContext(allowedProviders);
-                const orderedHints = scopeHints.length > 0 ? scopeHints : [undefined];
-                let fallback: { error: string; connectionMissing?: true; unreadable?: true } | undefined;
-                for (const hint of orderedHints) {
-                  const res = readCtx.resolveVerifiedConnection<{ apiToken?: string; accountId?: string }>('cloudflare', hint);
-                  if (res.kind === 'ok') {
-                    if (res.credentials.apiToken) {
-                      return {
-                        transport: guardedEmailRouting,
-                        token: res.credentials.apiToken,
-                        ...(res.credentials.accountId ? { accountId: res.credentials.accountId } : {}),
-                      };
-                    }
-                    if (!fallback) {
-                      fallback = {
-                        error: 'Saved cloudflare connection is missing an API token. Reconnect it before continuing.',
-                        unreadable: true as const,
-                      };
-                    }
-                    continue;
+                const all = readCtx.listConnections('cloudflare');
+                const verified = all.filter((entry) => entry.status === 'verified');
+                // Match ConnectionRepository.findBestVerifiedMatchFromHints priority:
+                // exhaust exact matches across hints, then wildcard matches, then global (scope === null).
+                const pickScoped = (pool: typeof all) => {
+                  for (const hint of scopeHints) {
+                    const exact = pool.find((entry) => entry.scope === hint);
+                    if (exact) return exact;
                   }
-                  if (!fallback) {
-                    fallback = res.kind === 'unreadable'
-                      ? { error: res.error, unreadable: true as const }
-                      : { error: res.error, connectionMissing: true as const };
+                  for (const hint of scopeHints) {
+                    const wildcard = pool.find((entry) => entry.scope?.endsWith('/*') && hint.startsWith(entry.scope.slice(0, -1)));
+                    if (wildcard) return wildcard;
                   }
+                  return pool.find((entry) => entry.scope === null);
+                };
+                const chosen = pickScoped(verified);
+                if (chosen) {
+                  const decrypted = readCtx.decryptConnection<{ apiToken?: string; accountId?: string }>(chosen);
+                  if (decrypted.kind !== 'ok') {
+                    return {
+                      error: 'Saved cloudflare connection could not be decrypted. Reconnect it before continuing.',
+                      unreadable: true as const,
+                    };
+                  }
+                  if (!decrypted.credentials.apiToken) {
+                    return {
+                      error: 'Saved cloudflare connection is missing an API token. Reconnect it before continuing.',
+                      unreadable: true as const,
+                    };
+                  }
+                  return {
+                    transport: guardedEmailRouting,
+                    token: decrypted.credentials.apiToken,
+                    ...(decrypted.credentials.accountId ? { accountId: decrypted.credentials.accountId } : {}),
+                  };
                 }
-                return fallback ?? { error: 'No verified cloudflare connection found.', connectionMissing: true as const };
+                const unverified = pickScoped(all);
+                if (unverified) {
+                  return { error: readCtx.connectionVerificationMessage(unverified), connectionMissing: true as const };
+                }
+                return { error: 'No verified cloudflare connection found.', connectionMissing: true as const };
               },
             };
           })()

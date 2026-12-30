@@ -458,10 +458,19 @@ export async function planDomainHandoff(ctx: CommandContext, params: Params, all
       if (observed.switched && !observed.dns.pending) {
         await verifyPublicDirectRoute(observed);
         if (owner?.platformBindings.directDomain) {
-          const connection = retireForwarder ? await resolveCloudflareEdgeTransportThroughRegistry(review.hostname) : undefined;
-          if (connection && 'error' in connection) return stop(connection.error);
-          const remove = connection && typeof connection.transport.inspectRetiredForwarder === 'function'
-            && await connection.transport.inspectRetiredForwarder(review.edge) === 'owned';
+          let remove = false;
+          if (retireForwarder) {
+            const connection = await resolveCloudflareEdgeTransportThroughRegistry(review.hostname);
+            if ('error' in connection) return stop(connection.error);
+            if (typeof connection.transport.inspectRetiredForwarder !== 'function') {
+              return stop('The connected Cloudflare integration cannot inspect the retired forwarding script. Confirm its removal before continuing.');
+            }
+            const inspected = await connection.transport.inspectRetiredForwarder(review.edge);
+            if (inspected !== 'owned' && inspected !== 'absent') {
+              return stop('Cloudflare did not confirm whether the retired forwarding script is still present.');
+            }
+            remove = inspected === 'owned';
+          }
           return saveStep(ctx, params, observed.target, review, actionFor(review, remove ? 'retire-forwarder' : 'verify-direct'), false);
         }
         await observeReleaseEdge(review.edge);
