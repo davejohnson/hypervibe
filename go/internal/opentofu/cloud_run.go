@@ -4,9 +4,11 @@ import (
 	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"errors"
+	"iter"
 	"maps"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/davejohnson/hypervibe/go/internal/planner/cloudrun"
@@ -37,19 +39,7 @@ type resourceChange struct {
 	} `json:"change"`
 }
 
-// Only attribute paths and closed access labels may leave the adapter.
-type observation struct {
-	Address    string            `json:"address"`
-	Type       string            `json:"type"`
-	Action     string            `json:"action"`
-	Attributes []string          `json:"changedAttributes"`
-	Paths      [][]any           `json:"changedAttributePaths"`
-	Sensitive  bool              `json:"hasSensitiveValues"`
-	Access     []cloudrun.Access `json:"access,omitempty"`
-	Confirm    bool              `json:"accessNeedsApproval,omitzero"`
-}
-
-func parseCloudRun(scope cloudrun.InspectionScope, data []byte) (jsontext.Value, error) {
+func parseCloudRun(scope cloudrun.InspectionScope, data []byte) (*cloudrun.Inspection, error) {
 	var doc struct {
 		Format  string           `json:"format_version"`
 		Version string           `json:"terraform_version"`
@@ -60,10 +50,7 @@ func parseCloudRun(scope cloudrun.InspectionScope, data []byte) (jsontext.Value,
 		doc.Errored == nil || *doc.Errored || len(doc.Changes) == 0 || len(doc.Changes) != len(scope.Services) {
 		return nil, errors.New("invalid OpenTofu plan")
 	}
-	var result struct {
-		Changes     []observation `json:"changes"`
-		Unsupported []string      `json:"unsupported"`
-	}
+	result := &cloudrun.Inspection{Unsupported: []string{}}
 	seen := make(map[string]bool)
 	for _, row := range doc.Changes {
 		c, ok := row.observe(scope)
@@ -73,30 +60,29 @@ func parseCloudRun(scope cloudrun.InspectionScope, data []byte) (jsontext.Value,
 		seen[row.Address] = true
 		result.Changes = append(result.Changes, c)
 	}
-	return json.Marshal(result)
+	return result, nil
 }
 
-func (r resourceChange) observe(scope cloudrun.InspectionScope) (observation, bool) {
+func (r resourceChange) observe(scope cloudrun.InspectionScope) (cloudrun.Change, bool) {
 	raw := r.Change
 	name := scope.Services[r.Address]
 	if name == "" || r.Address != r.Type+"."+r.Name || r.Provider != google || r.Mode != "managed" ||
 		r.Type != service && r.Type != invoker || len(r.Deposed)+len(r.Previous)+len(raw.Import) != 0 {
-		return observation{}, false
+		return cloudrun.Change{}, false
 	}
-	c := observation{Address: r.Address, Type: r.Type}
+	c := cloudrun.Change{
+		Address: r.Address, Type: r.Type, Sensitive: new(bool),
+		Attributes: []string{}, Paths: [][]cloudrun.Step{},
+	}
 	switch {
 	case slices.Equal(raw.Actions, []string{"no-op"}):
 		c.Action = "noop"
-	case slices.Equal(raw.Actions, []string{"create"}):
-		c.Action = "create"
-	case slices.Equal(raw.Actions, []string{"update"}):
-		c.Action = "update"
-	case slices.Equal(raw.Actions, []string{"delete"}):
-		c.Action = "delete"
+	case len(raw.Actions) == 1 && slices.Contains([]string{"create", "update", "delete"}, raw.Actions[0]):
+		c.Action = raw.Actions[0]
 	case slices.Equal(raw.Actions, []string{"create", "delete"}), slices.Equal(raw.Actions, []string{"delete", "create"}):
 		c.Action = "replace"
 	default:
-		return observation{}, false
+		return cloudrun.Change{}, false
 	}
 	// State moves, imports and partially known identities need independent
 	// ownership evidence. Never infer their target from an address alone.
@@ -113,36 +99,25 @@ func (r resourceChange) observe(scope cloudrun.InspectionScope) (observation, bo
 	}
 	if (raw.Before == nil) != (c.Action == "create") || (raw.After == nil) != (c.Action == "delete") ||
 		raw.Before != nil && !matches(raw.Before) || raw.After != nil && !matches(raw.After) {
-		return observation{}, false
+		return cloudrun.Change{}, false
 	}
 	for i, mask := range []any{raw.BeforeSensitive, raw.AfterSensitive, raw.Unknown} {
 		flag, ok := marked(mask, 0)
 		if !ok || hidden(mask, "project") || hidden(mask, "location") || hidden(mask, "name") {
-			return observation{}, false
+			return cloudrun.Change{}, false
 		}
 		if r.Type == invoker {
 			fields, _ := mask.(map[string]any)
 			if hidden(mask, "member") || hidden(mask, "role") || !unconditional(fields) {
-				return observation{}, false
+				return cloudrun.Change{}, false
 			}
 		}
 		if i < 2 && flag {
-			c.Sensitive = true
+			*c.Sensitive = true
 		}
 	}
-	if c.Action != "noop" {
-		if !c.diff(raw.Before, raw.After, raw.Unknown, nil) {
-			return observation{}, false
-		}
-		roots := make(map[string]bool)
-		for _, path := range c.Paths {
-			field, ok := path[0].(string)
-			if !ok {
-				return observation{}, false
-			}
-			roots[field] = true
-		}
-		c.Attributes = slices.Sorted(maps.Keys(roots))
+	if c.Action != "noop" && !diff(&c, raw.Before, raw.After, raw.Unknown, nil) {
+		return cloudrun.Change{}, false
 	}
 	r.access(&c)
 	return c, true
@@ -160,28 +135,24 @@ func marked(value any, depth int) (bool, bool) {
 	if depth > 64 {
 		return false, false
 	}
-	anySet := false
+	var children iter.Seq[any]
 	switch v := value.(type) {
 	case bool:
 		return v, true
 	case map[string]any:
-		for _, child := range v {
-			set, ok := marked(child, depth+1)
-			if !ok {
-				return false, false
-			}
-			anySet = anySet || set
-		}
+		children = maps.Values(v)
 	case []any:
-		for _, child := range v {
-			set, ok := marked(child, depth+1)
-			if !ok {
-				return false, false
-			}
-			anySet = anySet || set
-		}
+		children = slices.Values(v)
 	default:
 		return false, false
+	}
+	anySet := false
+	for child := range children {
+		set, ok := marked(child, depth+1)
+		if !ok {
+			return false, false
+		}
+		anySet = anySet || set
 	}
 	return anySet, true
 }
@@ -198,7 +169,7 @@ func hidden(mask any, key string) bool {
 // Keep list indexes numeric so map keys like "0" cannot match a cost wildcard.
 type missing struct{}
 
-func (c *observation) diff(before, after, unknown any, path []any) bool {
+func diff(c *cloudrun.Change, before, after, unknown any, path []cloudrun.Step) bool {
 	if len(path) > 64 || len(c.Paths) >= 8192 {
 		return false
 	}
@@ -226,7 +197,8 @@ func (c *observation) diff(before, after, unknown any, path []any) bool {
 				return missing{}
 			}
 			for i := range length {
-				if !c.diff(at(before, i), at(after, i), at(unknown, i), append(path, i)) {
+				index := cloudrun.Step{Name: strconv.Itoa(i), Index: true}
+				if !diff(c, at(before, i), at(after, i), at(unknown, i), append(path, index)) {
 					return false
 				}
 			}
@@ -241,8 +213,12 @@ func (c *observation) diff(before, after, unknown any, path []any) bool {
 				return missing{}
 			}
 			for _, key := range slices.Sorted(maps.Keys(keys)) {
-				if key == "" || !c.diff(at(before, key), at(after, key), at(unknown, key), append(path, key)) {
+				start := len(c.Paths)
+				if key == "" || !diff(c, at(before, key), at(after, key), at(unknown, key), append(path, cloudrun.Step{Name: key})) {
 					return false
+				}
+				if len(path) == 0 && len(c.Paths) > start {
+					c.Attributes = append(c.Attributes, key)
 				}
 			}
 			return true
@@ -251,14 +227,14 @@ func (c *observation) diff(before, after, unknown any, path []any) bool {
 			return true
 		}
 	}
-	if len(path) == 0 {
+	if len(path) == 0 || path[0].Index {
 		return false
 	}
 	c.Paths = append(c.Paths, slices.Clone(path))
 	return true
 }
 
-func (r resourceChange) access(c *observation) {
+func (r resourceChange) access(c *cloudrun.Change) {
 	raw := r.Change
 	if r.Type == service {
 		if c.Action != "update" && c.Action != "replace" {
@@ -276,7 +252,7 @@ func (r resourceChange) access(c *observation) {
 				}
 			}
 			c.Access = append(c.Access, cloudrun.Access{Field: key, From: "existing access rule", To: to})
-			c.Confirm = true
+			c.ConfirmAccess = true
 		}
 		return
 	}
@@ -288,7 +264,7 @@ func (r resourceChange) access(c *observation) {
 		fact.To = fact.From
 		if raw.Before == nil {
 			fact.From = "resource absent"
-			c.Confirm = true
+			c.ConfirmAccess = true
 		}
 		if raw.After == nil {
 			fact.To = "resource absent"

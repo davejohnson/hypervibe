@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"maps"
 	"strings"
 
 	"github.com/davejohnson/hypervibe/go/internal/planner"
@@ -46,7 +45,7 @@ func (r *Reader) PlanCheckoutVolume(ctx context.Context, q CheckoutVolume, obser
 	}
 	// A provider read can outlast a checkout switch or a local recovery.
 	current, err := r.checkoutMount(ctx, q)
-	if err != nil || current.Identity != saved.Identity || !maps.Equal(current.Components, saved.Components) {
+	if err != nil || !current.equal(saved) {
 		return planner.VolumePlan{}, errors.New("volume evidence changed during observation")
 	}
 	return plan, nil

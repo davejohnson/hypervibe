@@ -134,7 +134,7 @@ func (s *volumeSync) render(m retainedMount) ([]byte, error) {
 	if s.original.equal(m) {
 		return s.base, nil
 	}
-	if err := NewReader().checkSyncMount(s.scope, m); err != nil {
+	if err := s.scope.checkSyncMount(m); err != nil {
 		return nil, err
 	}
 	parent := jsontext.Pointer("/environments").AppendToken(s.scope.Environment).AppendToken("platformBindings")
@@ -173,7 +173,13 @@ func (s *volumeSync) prepare(ctx context.Context, db *sql.DB) error {
 		return err
 	}
 	pending, exported := "export:pending:"+q.Commit, "export:"+q.Commit
-	if err := NewReader().checkSyncMount(q, merged); err != nil {
+	var output []byte
+	if saved.equal(merged) {
+		err = q.checkSyncMount(merged)
+	} else {
+		output, err = s.render(merged)
+	}
+	if err != nil {
 		return err
 	}
 	if _, err := s.root.Lstat(stagedBindings); !errors.Is(err, os.ErrNotExist) && record.source != pending {
@@ -181,7 +187,7 @@ func (s *volumeSync) prepare(ctx context.Context, db *sql.DB) error {
 	}
 	if record.source != "" && record.source != q.Commit && record.source != pending && record.source != exported {
 		prior := strings.TrimPrefix(record.source, "export:")
-		if !bytes.Equal(before, base) || !saved.equal(merged) || !checkoutDescendsFrom(ctx, s.dir, prior, q.Commit) {
+		if !bytes.Equal(before, base) || output != nil || !checkoutDescendsFrom(ctx, s.dir, prior, q.Commit) {
 			return errors.New("recorded binding source differs from this checkout")
 		}
 		if local.equal(saved) {
@@ -207,12 +213,8 @@ func (s *volumeSync) prepare(ctx context.Context, db *sql.DB) error {
 	if record.source == pending {
 		// An interrupted apply can leave the previous checkpoint in
 		// the checkout. Only SQLite supplies the next identity.
-		if !local.equal(merged) || local.equal(saved) {
+		if !local.equal(merged) || output == nil {
 			return errors.New("pending volume export disagrees with the reviewed checkout")
-		}
-		output, err := s.render(local)
-		if err != nil {
-			return err
 		}
 		if !bytes.Equal(before, base) && !bytes.Equal(before, output) && !s.previousExport(before, local) {
 			return errors.New("unrecognized changes during a pending export")
@@ -220,7 +222,7 @@ func (s *volumeSync) prepare(ctx context.Context, db *sql.DB) error {
 		s.pending, s.output = record, output
 		return nil
 	}
-	if saved.equal(merged) && record.source == exported && !local.equal(saved) {
+	if output == nil && record.source == exported && !local.equal(saved) {
 		return errors.New("cannot replace an unresolved environment export")
 	}
 	after := record
@@ -232,11 +234,7 @@ func (s *volumeSync) prepare(ctx context.Context, db *sql.DB) error {
 		after.bindings = string(raw)
 		after.source = q.Commit
 	}
-	if !saved.equal(merged) {
-		output, err := s.render(merged)
-		if err != nil {
-			return err
-		}
+	if output != nil {
 		// A crash after rename leaves an exact, reproducible file. Never
 		// bless another dirty file or use it to populate SQLite.
 		if !bytes.Equal(before, base) && (!bytes.Equal(before, output) || record.source != exported || after != record) {
@@ -388,7 +386,14 @@ func omitPrivateBindings(value any) {
 	}
 }
 
-func (r *Reader) checkSyncMount(q CheckoutVolume, m retainedMount) error {
+func (q CheckoutVolume) checkSyncMount(m retainedMount) error {
+	if err := NewReader().checkMountIdentity(q, m); err != nil || q.Components == nil {
+		return err
+	}
+	return planner.ValidateVolumeComponents(q.Service, q.Target, q.Components, q.componentBindings(m))
+}
+
+func (r *Reader) checkMountIdentity(q CheckoutVolume, m retainedMount) error {
 	if m.Identity.State == "" || m.Identity.State == "staged" && len(m.Components) == 0 {
 		return errors.New("missing volume recovery evidence")
 	}
@@ -403,15 +408,9 @@ func (r *Reader) checkSyncMount(q CheckoutVolume, m retainedMount) error {
 	if strings.TrimSpace(q.Target.MountPath) == "" || strings.ContainsAny(q.Target.MountPath, "\r\n") || r.token.MatchString(q.Target.MountPath) {
 		return errors.New("unsupported volume mount path")
 	}
-	if q.Components != nil {
-		bindings := q.componentBindings(m)
-		if err := planner.ValidateVolumeComponents(q.Service, q.Target, q.Components, bindings); err != nil {
-			return err
-		}
-		for key, c := range m.Components {
-			if !r.label(key) || c.ID != "" && !r.SafeScope(c.ID) {
-				return errors.New("unsupported exported component identity")
-			}
+	for key, c := range m.Components {
+		if !r.label(key) || c.ID != "" && !r.SafeScope(c.ID) {
+			return errors.New("unsupported exported component identity")
 		}
 	}
 	return nil

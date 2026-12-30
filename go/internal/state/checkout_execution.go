@@ -70,7 +70,7 @@ func (c ApplyClaim) checkoutMount(ctx context.Context, action planner.VolumeActi
 		return nil, errors.New("synchronize volume bindings before applying")
 	}
 	if local.Identity.State != "" {
-		if err := NewReader().checkSyncMount(q, local); err != nil {
+		if err := NewReader().checkMountIdentity(q, local); err != nil {
 			return nil, err
 		}
 	}

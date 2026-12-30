@@ -34,7 +34,7 @@ type InspectionScope struct {
 }
 
 // Inspect returns parsed, value-free changes for the exact saved plan bytes.
-type Inspect func(context.Context, InspectionScope, []byte) (jsontext.Value, error)
+type Inspect func(context.Context, InspectionScope, []byte) (*Inspection, error)
 
 type review struct {
 	Kind            string           `json:"kind"`
@@ -117,8 +117,8 @@ func digest(data []byte) string {
 }
 
 type configuration struct {
-	Files     jsontext.Value `json:"files"`
-	Resources jsontext.Value `json:"resources"`
+	Files     jsontext.Value      `json:"files"`
+	Resources map[string]Resource `json:"resources"`
 	scope     InspectionScope
 }
 
@@ -134,8 +134,7 @@ func (c *configuration) bindServices(t Target) bool {
 			} `json:"resource"`
 		} `json:"cloudrun.tf.json"`
 	}
-	var mappings map[string]resource
-	if json.Unmarshal(c.Files, &files) != nil || json.Unmarshal(c.Resources, &mappings) != nil {
+	if json.Unmarshal(c.Files, &files) != nil {
 		return false
 	}
 	services := files.CloudRun.Resource.Services
@@ -144,14 +143,14 @@ func (c *configuration) bindServices(t Target) bool {
 	}
 	seen := make(map[string]bool)
 	for key, svc := range services {
-		name := mappings[service+"."+key].Name
+		name := c.Resources[service+"."+key].Name
 		if seen[name] || svc.Name == "" || svc.Name != t.ServiceIDs[name] || svc.Project != t.GCPProjectID || svc.Location != t.Region {
 			return false
 		}
 		seen[name] = true
 	}
 	c.scope = InspectionScope{Project: t.GCPProjectID, Region: t.Region, Services: make(map[string]string)}
-	for address, m := range mappings {
+	for address, m := range c.Resources {
 		if !seen[m.Name] {
 			return false
 		}
@@ -168,7 +167,7 @@ func checkedConfiguration(t Target, config jsontext.Value) (configuration, error
 	var saved configuration
 	order := jsontext.ReorderRawObjects(true)
 	if expected.Format(order) != nil || config.Format(order) != nil || !bytes.Equal(expected, config) ||
-		json.Unmarshal(config, &saved, json.RejectUnknownMembers(true)) != nil || !saved.bindServices(t) {
+		decode(config, &saved) != nil || !saved.bindServices(t) {
 		return configuration{}, errors.New("saved Cloud Run configuration does not match target")
 	}
 	return saved, nil
@@ -251,13 +250,7 @@ func (a reviewAction) matches(want Action) bool {
 // including changes that need no separate confirmation. It grants no authority.
 func CheckReview(ctx context.Context, t Target, raw, file, config []byte, inspect Inspect) error {
 	var r review
-	strict := json.UnmarshalFromFunc(func(d *jsontext.Decoder, _ any) error {
-		if d.PeekKind() == 'n' && d.StackPointer() != "/observedFingerprint" {
-			return errors.New("null review member")
-		}
-		return errors.ErrUnsupported
-	})
-	if json.Unmarshal(raw, &r, json.RejectUnknownMembers(true), json.WithUnmarshalers(strict)) != nil || !r.matches(t) {
+	if decode(raw, &r) != nil || !r.matches(t) {
 		return errors.New("unsupported or stale Cloud Run review")
 	}
 	saved, err := checkedConfiguration(t, config)
@@ -274,11 +267,7 @@ func CheckReview(ctx context.Context, t Target, raw, file, config []byte, inspec
 	if err != nil {
 		return errors.New("saved Cloud Run inspection failed")
 	}
-	observation, err := json.Marshal(map[string]jsontext.Value{"parsed": parsed, "resources": saved.Resources})
-	if err != nil {
-		return errors.New("invalid Cloud Run inspection")
-	}
-	p, err := Preview(observation)
+	p, err := parsed.Preview(saved.Resources)
 	if err != nil || len(p.Blockers) != 0 || len(p.UnmanagedDeletes) != 0 || len(r.Actions) != len(p.Actions) {
 		return errors.New("incomplete or blocked Cloud Run plan")
 	}

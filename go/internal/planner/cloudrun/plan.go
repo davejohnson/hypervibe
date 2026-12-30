@@ -16,17 +16,14 @@ import (
 const service = "google_cloud_run_v2_service"
 const invoker = "google_cloud_run_v2_service_iam_member"
 
-// The engine adapter owns provider values and access classification. Only
-// its parsed changes and the corresponding public resource mappings enter here.
-type observation struct {
-	Parsed struct {
-		Changes     []change `json:"changes"`
-		Unsupported []string `json:"unsupported"`
-	} `json:"parsed"`
-	Resources map[string]resource `json:"resources"`
+// Inspection carries paths and closed access labels. Provider values stay
+// inside the engine adapter.
+type Inspection struct {
+	Changes     []Change `json:"changes"`
+	Unsupported []string `json:"unsupported"`
 }
 
-type resource struct {
+type Resource struct {
 	ID             string   `json:"actionId"`
 	Kind           string   `json:"kind"`
 	Name           string   `json:"name"`
@@ -34,13 +31,13 @@ type resource struct {
 	CostAttributes []string `json:"costAttributes"`
 }
 
-type change struct {
+type Change struct {
 	Address        string   `json:"address"`
 	Type           string   `json:"type"`
 	Action         string   `json:"action"`
 	UpdateOnImport bool     `json:"updateOnImport"`
 	Attributes     []string `json:"changedAttributes"`
-	Paths          [][]step `json:"changedAttributePaths"`
+	Paths          [][]Step `json:"changedAttributePaths"`
 	Sensitive      *bool    `json:"hasSensitiveValues"`
 	Access         []Access `json:"access"`
 	ConfirmAccess  bool     `json:"accessNeedsApproval"`
@@ -81,42 +78,53 @@ func (f Access) recognized(kind string) bool {
 	return allowed(f.From) && allowed(f.To)
 }
 
-type step struct {
-	name  string
-	index bool
+type Step struct {
+	Name  string
+	Index bool
 }
 
-func (s *step) UnmarshalJSONFrom(d *jsontext.Decoder) error {
+func (s *Step) UnmarshalJSONFrom(d *jsontext.Decoder) error {
 	t, err := d.ReadToken()
 	if err != nil {
 		return err
 	}
-	s.name = t.String()
-	switch t.Kind() {
-	case '"':
-		if s.name != "" {
-			return nil
-		}
-	case '0':
-		s.index = true
-		_, err := strconv.ParseUint(s.name, 10, 32)
-		return err
+	if t.Kind() != '"' && t.Kind() != '0' {
+		return errors.New("invalid attribute path")
 	}
-	return errors.New("invalid attribute path")
+	*s = Step{Name: t.String(), Index: t.Kind() == '0'}
+	return nil
+}
+
+func (s Step) valid() bool {
+	if !s.Index {
+		return s.Name != ""
+	}
+	n, err := strconv.ParseUint(s.Name, 10, 32)
+	return err == nil && strconv.FormatUint(n, 10) == s.Name
+}
+
+func (s Step) MarshalJSONTo(e *jsontext.Encoder) error {
+	if !s.valid() {
+		return errors.New("invalid attribute path")
+	}
+	if s.Index {
+		return e.WriteValue(jsontext.Value(s.Name))
+	}
+	return e.WriteToken(jsontext.String(s.Name))
 }
 
 // An unknown parent includes every cost leaf below it. A numeric-looking
 // map key is still a key, so only list indexes match a wildcard.
-func overlaps(path []step, cost string) bool {
+func overlaps(path []Step, cost string) bool {
 	for i, key := range strings.Split(cost, ".") {
 		if i == len(path) {
 			return true
 		}
 		if key == "*" {
-			if !path[i].index {
+			if !path[i].Index {
 				return false
 			}
-		} else if path[i].index || key != path[i].name {
+		} else if path[i].Index || key != path[i].Name {
 			return false
 		}
 	}
@@ -154,7 +162,7 @@ func (p Plan) Confirmations() []string {
 
 var addressPattern = regexp.MustCompile(`^[a-z][a-z0-9_]*\.[a-z_][a-z0-9_]*$`)
 
-func (c change) valid() bool {
+func (c Change) valid() bool {
 	if !addressPattern.MatchString(c.Address) || !strings.HasPrefix(c.Address, c.Type+".") ||
 		c.Paths == nil || c.Attributes == nil || c.Sensitive == nil || c.UpdateOnImport && c.Action != "import" {
 		return false
@@ -163,9 +171,12 @@ func (c change) valid() bool {
 	// one. The engine reports the distinct top-level attributes separately.
 	var roots []string
 	for _, path := range c.Paths {
+		if path == nil || slices.ContainsFunc(path, func(s Step) bool { return !s.valid() }) {
+			return false
+		}
 		root := "*"
 		if len(path) > 0 {
-			root = path[0].name
+			root = path[0].Name
 		}
 		roots = append(roots, root)
 	}
@@ -189,7 +200,7 @@ func (c change) valid() bool {
 
 // The captured mappings cover web services and their public invokers.
 // A missing access review must not turn a grant into an ordinary update.
-func (m resource) supports(c change) bool {
+func (m Resource) supports(c Change) bool {
 	if m.Kind != "service" || m.Name == "" || m.ID != "service:"+m.Name ||
 		!m.Billable || len(m.CostAttributes) == 0 {
 		return false
@@ -219,38 +230,50 @@ func (m resource) supports(c change) bool {
 	return false
 }
 
-// Preview accepts a complete service observation, never a raw engine plan.
-// Blockers accompany the visible actions so one valid service cannot hide
-// an unsupported operation on another address.
-func Preview(raw []byte) (Plan, error) {
-	var in observation
+func decode(raw []byte, dst any) error {
 	strict := json.UnmarshalFromFunc(func(d *jsontext.Decoder, _ any) error {
-		if d.PeekKind() == 'n' {
-			return errors.New("null observation member")
+		if d.PeekKind() == 'n' && d.StackPointer() != "/observedFingerprint" {
+			return errors.New("unexpected null member")
 		}
 		return errors.ErrUnsupported
 	})
-	if json.Unmarshal(raw, &in, json.RejectUnknownMembers(true), json.WithUnmarshalers(strict)) != nil ||
-		in.Resources == nil || in.Parsed.Changes == nil || in.Parsed.Unsupported == nil ||
-		len(in.Parsed.Changes)+len(in.Parsed.Unsupported) == 0 {
+	return json.Unmarshal(raw, dst, json.RejectUnknownMembers(true), json.WithUnmarshalers(strict))
+}
+
+// Preview reads a recorded observation from the TypeScript engine.
+func Preview(raw []byte) (Plan, error) {
+	var in struct {
+		Parsed    *Inspection         `json:"parsed"`
+		Resources map[string]Resource `json:"resources"`
+	}
+	if decode(raw, &in) != nil {
+		return Plan{}, errors.New("incomplete Cloud Run observation")
+	}
+	return in.Parsed.Preview(in.Resources)
+}
+
+// Blockers accompany the visible actions so one valid service cannot hide
+// an unsupported operation on another address.
+func (in *Inspection) Preview(resources map[string]Resource) (Plan, error) {
+	if in == nil || resources == nil || in.Changes == nil || in.Unsupported == nil || len(in.Changes)+len(in.Unsupported) == 0 {
 		return Plan{}, errors.New("incomplete Cloud Run observation")
 	}
 	var plan Plan
 	seen := make(map[string]bool)
-	for _, address := range in.Parsed.Unsupported {
+	for _, address := range in.Unsupported {
 		if !addressPattern.MatchString(address) || seen[address] {
 			return Plan{}, errors.New("invalid unsupported address")
 		}
 		seen[address] = true
 		plan.Blockers = append(plan.Blockers, fmt.Sprintf("OpenTofu proposed an unsupported action for %s; Hypervibe will not apply it.", address))
 	}
-	groups := make(map[string][]change)
-	for _, c := range in.Parsed.Changes {
+	groups := make(map[string][]Change)
+	for _, c := range in.Changes {
 		if !c.valid() || seen[c.Address] {
 			return Plan{}, errors.New("invalid or duplicate engine change")
 		}
 		seen[c.Address] = true
-		m, ok := in.Resources[c.Address]
+		m, ok := resources[c.Address]
 		if !ok {
 			if c.Action == "delete" {
 				plan.UnmanagedDeletes = append(plan.UnmanagedDeletes, c.Address)
@@ -265,19 +288,19 @@ func Preview(raw []byte) (Plan, error) {
 		}
 		groups[m.ID] = append(groups[m.ID], c)
 	}
-	for address := range in.Resources {
+	for address := range resources {
 		if !seen[address] {
 			return Plan{}, errors.New("missing managed engine change")
 		}
 	}
 	for id, changes := range groups {
-		plan.Actions = append(plan.Actions, summarize(id, changes, in.Resources))
+		plan.Actions = append(plan.Actions, summarize(id, changes, resources))
 	}
 	slices.SortFunc(plan.Actions, func(a, b Action) int { return strings.Compare(a.ID, b.ID) })
 	return plan, nil
 }
 
-func summarize(id string, changes []change, mappings map[string]resource) Action {
+func summarize(id string, changes []Change, mappings map[string]Resource) Action {
 	a := Action{ID: id, Service: mappings[changes[0].Address].Name, Type: "noop"}
 	var creates, deletes, replaces bool
 	for _, c := range changes {
@@ -305,7 +328,7 @@ func summarize(id string, changes []change, mappings map[string]resource) Action
 				}
 				names := make([]string, len(path))
 				for i, step := range path {
-					names[i] = step.name
+					names[i] = step.Name
 				}
 				field := strings.Join(names, ".")
 				if field == "" {

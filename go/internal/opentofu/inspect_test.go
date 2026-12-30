@@ -62,7 +62,7 @@ echo "$4" > staged
 				t.Fatal(err)
 			}
 			parsed, err := w.CloudRunInspector(rand.Text()+rand.Text())(t.Context(), target(), []byte("verified"))
-			if tc.accept != (err == nil) || tc.accept != (len(parsed) > 0) || err != nil && strings.Contains(err.Error(), "private-") {
+			if tc.accept != (err == nil) || tc.accept != (parsed != nil && len(parsed.Changes) > 0) || err != nil && (parsed != nil || strings.Contains(err.Error(), "private-")) {
 				t.Fatalf("invalid inspection result: %v", err)
 			}
 			staged, err := os.ReadFile(filepath.Join(w.Directory, "staged"))

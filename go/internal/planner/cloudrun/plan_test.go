@@ -89,3 +89,19 @@ func TestRejectIncompleteRecordings(t *testing.T) {
 		t.Fatal("accepted a trailing document")
 	}
 }
+
+func TestRejectInvalidInspectionPaths(t *testing.T) {
+	const address = "google_cloud_run_v2_service.web"
+	resources := map[string]cloudrun.Resource{
+		address: {Kind: "service", ID: "service:web", Name: "web", Billable: true, CostAttributes: []string{"template.*.scaling"}},
+	}
+	for _, step := range []cloudrun.Step{{}, {Name: "bad", Index: true}, {Name: "4294967296", Index: true}} {
+		inspection := cloudrun.Inspection{Unsupported: []string{}, Changes: []cloudrun.Change{{
+			Address: address, Type: "google_cloud_run_v2_service", Action: "update", Sensitive: new(false),
+			Attributes: []string{"template"}, Paths: [][]cloudrun.Step{{{Name: "template"}, step}},
+		}}}
+		if p, err := inspection.Preview(resources); err == nil || len(p.Actions) != 0 {
+			t.Errorf("accepted invalid path step %+v", step)
+		}
+	}
+}
