@@ -32,11 +32,11 @@ func target() cloudrun.InspectionScope {
 
 func TestCloudRunUnknownScaling(t *testing.T) {
 	for _, tc := range []struct {
-		name, template string
-		billable       bool
+		name, template, path string
+		billable             bool
 	}{
-		{"list index", `[{"scaling":true}]`, true},
-		{"numeric map key", `{"0":{"scaling":true}}`, false},
+		{"list index", `[{"scaling":true}]`, `["template",0,"scaling"]`, true},
+		{"numeric map key", `{"0":{"scaling":true}}`, `["template","0","scaling"]`, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			parsed, err := parseCloudRun(target(), []byte(strings.Replace(example, `[{"scaling":true}]`, tc.template, 1)))
@@ -46,6 +46,9 @@ func TestCloudRunUnknownScaling(t *testing.T) {
 			raw, err := json.Marshal(parsed)
 			if err != nil || bytes.Contains(raw, []byte("private-")) || bytes.Contains(raw, []byte("Google sign-in required")) {
 				t.Fatal("sensitive value disclosed")
+			}
+			if !bytes.Contains(raw, []byte(tc.path)) {
+				t.Fatal("recording changed the type of a path step")
 			}
 			if len(parsed.Changes) != 1 || parsed.Changes[0].Sensitive == nil || !*parsed.Changes[0].Sensitive {
 				t.Fatal("missing sensitivity mark")

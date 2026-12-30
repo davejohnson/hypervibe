@@ -88,18 +88,29 @@ func (s *Step) UnmarshalJSONFrom(d *jsontext.Decoder) error {
 	if err != nil {
 		return err
 	}
-	s.Name = t.String()
-	switch t.Kind() {
-	case '"':
-		if s.Name != "" {
-			return nil
-		}
-	case '0':
-		s.Index = true
-		_, err := strconv.ParseUint(s.Name, 10, 32)
-		return err
+	if t.Kind() != '"' && t.Kind() != '0' {
+		return errors.New("invalid attribute path")
 	}
-	return errors.New("invalid attribute path")
+	*s = Step{Name: t.String(), Index: t.Kind() == '0'}
+	return nil
+}
+
+func (s Step) valid() bool {
+	if !s.Index {
+		return s.Name != ""
+	}
+	n, err := strconv.ParseUint(s.Name, 10, 32)
+	return err == nil && strconv.FormatUint(n, 10) == s.Name
+}
+
+func (s Step) MarshalJSONTo(e *jsontext.Encoder) error {
+	if !s.valid() {
+		return errors.New("invalid attribute path")
+	}
+	if s.Index {
+		return e.WriteValue(jsontext.Value(s.Name))
+	}
+	return e.WriteToken(jsontext.String(s.Name))
 }
 
 // An unknown parent includes every cost leaf below it. A numeric-looking
@@ -160,6 +171,9 @@ func (c Change) valid() bool {
 	// one. The engine reports the distinct top-level attributes separately.
 	var roots []string
 	for _, path := range c.Paths {
+		if path == nil || slices.ContainsFunc(path, func(s Step) bool { return !s.valid() }) {
+			return false
+		}
 		root := "*"
 		if len(path) > 0 {
 			root = path[0].Name
