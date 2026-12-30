@@ -249,6 +249,12 @@ interface CloudSchedulerJob {
   };
 }
 
+function verifiedSchedulerTarget(scheduler: CloudSchedulerJob | null, parent: string, schedulerName: string, jobName: string) {
+  const uri = `https://run.googleapis.com/v2/${parent}/jobs/${jobName}:run`;
+  return scheduler?.name === `${parent}/jobs/${schedulerName}`
+    && scheduler.httpTarget?.uri === uri && scheduler.httpTarget.httpMethod === 'POST' ? uri : undefined;
+}
+
 interface CloudRunCondition {
   type?: string;
   state?: string;
@@ -1579,9 +1585,11 @@ export class CloudRunAdapter implements
         serviceObservationKnown = false;
         warnings.push(`Scheduled workload ${externalId} has a different provider lifetime identity.`);
       }
+      const parent = `projects/${this.credentials.projectId}/locations/${this.credentials.region}`;
+      const exactJob = liveJob.name === `${parent}/jobs/${externalId}`;
       const pendingIdentityMatches = pendingActivation?.jobName === externalId
         && pendingActivation?.jobUid === liveJob.uid
-        && liveJob.name === `projects/${this.credentials.projectId}/locations/${this.credentials.region}/jobs/${externalId}`;
+        && exactJob;
       if (pendingActivation && !pendingIdentityMatches) {
         serviceObservationKnown = false;
         warnings.push(`Scheduled workload ${externalId} no longer matches its pending activation identity or trigger state.`);
@@ -1607,7 +1615,11 @@ export class CloudRunAdapter implements
           state: schedulerJob?.state === 'PAUSED'
             ? 'suspended'
             : schedulerJob?.state === 'ENABLED' ? 'running' : 'unknown',
-          providerState: { schedulerState: schedulerJob?.state ?? 'unknown' },
+          providerState: {
+            schedulerState: schedulerJob?.state ?? 'unknown',
+            schedulerTargetVerified: identityKnown && exactJob && (!pendingActivation || pendingIdentityMatches)
+              && Boolean(verifiedSchedulerTarget(schedulerJob, parent, schedulerJobName, externalId)),
+          },
         },
       });
     }
@@ -2358,12 +2370,11 @@ export class CloudRunAdapter implements
           throw new Error('The scheduled workload identities are missing.');
         }
         const parent = `projects/${this.credentials.projectId}/locations/${this.credentials.region}`;
-        const schedulerTarget = `https://run.googleapis.com/v2/${parent}/jobs/${jobName}:run`;
         const scheduler = await this.getCloudSchedulerJob(schedulerJobName, token);
-        if (!scheduler || scheduler.name !== `${parent}/jobs/${schedulerJobName}`
+        const schedulerTarget = verifiedSchedulerTarget(scheduler, parent, schedulerJobName, jobName);
+        if (!scheduler || !schedulerTarget
           || typeof scheduler.schedule !== 'string' || !scheduler.schedule.trim()
           || (scheduler.timeZone !== undefined && typeof scheduler.timeZone !== 'string')
-          || scheduler.httpTarget?.uri !== schedulerTarget || scheduler.httpTarget.httpMethod !== 'POST'
           || !['PAUSED', 'ENABLED'].includes(scheduler.state ?? '')) {
           throw new Error('The scheduled workload configuration could not be verified.');
         }

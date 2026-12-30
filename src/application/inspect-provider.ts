@@ -414,9 +414,9 @@ function componentForProvider(
 
 function inspectedSchedule(observed: ObservedState, service: ObservedState['services'][number]) {
   if (observed.provider !== 'cloudrun' || service.workloadKind !== 'cron') return {};
-  // A ready job can have a paused trigger. Only report its state for a confirmed workload identity.
+  // Domain inventory and job readiness cannot establish which job this trigger invokes.
   const state = service.maintenance?.providerState?.schedulerState;
-  const confirmed = !observed.partial && observed.completeness?.services === 'complete';
+  const confirmed = service.maintenance?.providerState?.schedulerTargetVerified === true;
   return { schedulerState: confirmed && (state === 'PAUSED' || state === 'ENABLED') ? state : 'unknown' };
 }
 
