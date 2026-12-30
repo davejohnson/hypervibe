@@ -20,6 +20,7 @@ import { escapeHtml } from '../application/local-paste-page.js';
 import { connectionSetupUrl } from '../domain/services/connection-guidance.js';
 import { dnsZoneScopeForDomain } from '../domain/services/domain-scope.js';
 import { contextRows } from '../presentation/local-page-shell.js';
+import { redactExactValues } from '../utils/redact-exact-values.js';
 import { redactSensitiveString } from '../utils/redact-sensitive-string.js';
 import {
   getRegisteredPlugin,
@@ -40,6 +41,8 @@ export const PLUGIN_SDK: HypervibePluginSdk = {
   contextRows,
   dnsZoneScopeForDomain,
   connectionSetupUrl,
+  redactSensitiveString,
+  redactExactValues,
 };
 
 const pluginConfigEntrySchema = z.object({

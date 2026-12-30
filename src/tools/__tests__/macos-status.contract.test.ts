@@ -178,6 +178,34 @@ it('captures the other answers the companion refresh decodes', async () => {
     captures.sendgridUpgradeNeeds = await commands.execute('hv_connections', { project: sgProject.name, view: 'requirements' });
     ctx.repos.connections.delete(sgConn.id);
     ctx.repos.projects.delete(sgProject.id);
+    // Capture a pre-extraction Stripe project baseline (verified while built-in, flips to plugin_missing in Stripe PR 3).
+    const stripeProject = ctx.repos.projects.create({ name: 'companion-stripe-upgrade', defaultPlatform: 'cloudrun' });
+    new ProjectSpecRepository().insert(stripeProject.id, 1, projectSpecSchema.parse({
+      version: 1,
+      project: stripeProject.name,
+      environments: {
+        production: {
+          hosting: { provider: 'cloudrun' },
+          services: { web: {} },
+          payments: {
+            stripe: {
+              mode: 'live',
+              environment: 'production',
+              credentials: { secretKeyEnvVar: 'STRIPE_SECRET_KEY' },
+            },
+          },
+        },
+      },
+    }));
+    const stripeConn = ctx.repos.connections.create({
+      provider: 'stripe',
+      scope: 'production',
+      credentialsEncrypted: getSecretStore().encryptObject({ secretKey: 'rk_live_upgrade_fixture' }),
+    });
+    ctx.repos.connections.updateStatus(stripeConn.id, 'verified');
+    captures.stripeUpgradeNeeds = await commands.execute('hv_connections', { project: stripeProject.name, view: 'requirements' });
+    ctx.repos.connections.delete(stripeConn.id);
+    ctx.repos.projects.delete(stripeProject.id);
     vi.spyOn(cloudLogin, 'readLocalCloudAccounts').mockResolvedValue({
       aws: { status: 'signed_in', user: 'pat (session for Deploy)', accountId: '123456789012' },
       azure: { status: 'not_signed_in' }, gcp: { status: 'unknown' },

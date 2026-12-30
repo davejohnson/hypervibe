@@ -20,6 +20,8 @@ import { hasActiveIosIntegration } from '../domain/registry/ios-integration.regi
 import { missingAppStorePluginMessage } from '../domain/plan/ios-action.contract.js';
 import { providerRegistry } from '../domain/registry/provider.registry.js';
 import { hasSendGridEmail } from '../domain/services/infrastructure-engine-selection.js';
+import { stripeApiKeyMode, type StripeMode } from '../domain/plan/stripe-plugin.contract.js';
+import { parseStripeBindings, retainedStripeSettings, stripeEnvironmentName } from '../domain/services/stripe-env.service.js';
 import { usesGcpEnvironmentConnection } from '../domain/services/adapter.factory.js';
 import { findPinnedGcpConnection, gcpConnectionScope, gcpCredentialsMatchProject } from '../domain/services/gcp-environment-target.js';
 import { parseGitHubRepoFromRemote } from '../lib/git-remote.js';
@@ -77,12 +79,12 @@ export function requiredConnectionChecklist(ctx: CommandContext, spec: ProjectSp
   gitRemoteUrl?: string;
 } = {}) {
   const repository = parseGitHubRepoFromRemote(options.gitRemoteUrl ?? spec.gitRemoteUrl);
-  const required = new Map<string, { provider: string; gcpProjectId?: string; scopeHints: string[]; exactScope?: string; uses: ConnectionUse[] }>();
-  const add = (provider: string, environment: string | undefined, reason: string, scopeHints: string[] = [], packagePull = false, exactScope?: string) => {
+  const required = new Map<string, { provider: string; gcpProjectId?: string; stripeMode?: StripeMode; scopeHints: string[]; exactScope?: string; uses: ConnectionUse[] }>();
+  const add = (provider: string, environment: string | undefined, reason: string, scopeHints: string[] = [], packagePull = false, exactScope?: string, stripeMode?: StripeMode) => {
     if (options.environments && (!environment || !options.environments.includes(environment))) return;
     const gcpProjectId = environment && usesGcpEnvironmentConnection(provider) ? spec.environments[environment]?.hosting.gcpProjectId : undefined;
-    const key = `${provider}:${gcpProjectId ?? ''}:${exactScope ? `exact:${exactScope}` : scopeHints.join('|')}`;
-    const entry = required.get(key) ?? { provider, gcpProjectId, scopeHints, ...(exactScope ? { exactScope } : {}), uses: [] };
+    const key = `${provider}:${gcpProjectId ?? ''}:${stripeMode ?? ''}:${exactScope ? `exact:${exactScope}` : scopeHints.join('|')}`;
+    const entry = required.get(key) ?? { provider, gcpProjectId, ...(stripeMode ? { stripeMode } : {}), scopeHints, ...(exactScope ? { exactScope } : {}), uses: [] };
     entry.uses.push({ environment, reason, packagePull });
     required.set(key, entry);
   };
@@ -105,6 +107,16 @@ export function requiredConnectionChecklist(ctx: CommandContext, spec: ProjectSp
       || (sendgridReasons.includes('persisted_email_binding') && !hasActiveSendGridIntegration())
     ) {
       add('sendgrid', envName, 'transactional email');
+    }
+    const stripeBindings = parseStripeBindings(trackedEnv);
+    const retainedStripe = retainedStripeSettings(stripeBindings);
+    if (envSpec.payments?.stripe) {
+      const targetScope = retainedStripe.boundScope ?? stripeEnvironmentName(envName, envSpec.payments.stripe);
+      const targetMode = envSpec.payments.stripe.mode ?? retainedStripe.boundMode;
+      add('stripe', envName, 'payments', [targetScope], false, undefined, targetMode);
+    } else if (retainedStripe.boundScope || retainedStripe.boundMode || Object.keys(stripeBindings.catalog.products).length > 0 || Object.keys(stripeBindings.webhooks).length > 0) {
+      const targetScope = retainedStripe.boundScope ?? envName;
+      add('stripe', envName, 'payments', [targetScope], false, undefined, retainedStripe.boundMode);
     }
     if (envSpec.deploy?.strategy === 'branch' && envSpec.deploy.trigger !== 'native' && devops?.ci) {
       const registration = devOpsProviderRegistry.ciProvider(devops.ci.provider);
@@ -201,14 +213,30 @@ export function requiredConnectionChecklist(ctx: CommandContext, spec: ProjectSp
         : connections.some((connection) => connection.status === 'verified');
       const scope = entry.exactScope ?? scopeHints[0];
       let status = 'missing';
+      let modeMismatchGuidance: string | undefined;
       if (verified) {
         status = 'verified';
+        if (entry.provider === 'stripe' && entry.stripeMode && verifiedScopedConnection) {
+          try {
+            const creds = ctx.secretStore.decryptObject<{ secretKey?: string; sandboxSecretKey?: string; liveSecretKey?: string }>(verifiedScopedConnection.credentialsEncrypted);
+            const supportsMode = creds.secretKey
+              ? stripeApiKeyMode(creds.secretKey) === entry.stripeMode
+              : entry.stripeMode === 'sandbox' ? Boolean(creds.sandboxSecretKey) : Boolean(creds.liveSecretKey);
+            if (!supportsMode) {
+              status = 'unverified';
+              modeMismatchGuidance = `The saved Stripe connection for "${scope ?? 'global'}" does not provide a ${entry.stripeMode} API key.`;
+            }
+          } catch {
+            status = 'unverified';
+            modeMismatchGuidance = 'Hypervibe could not read the saved Stripe credential. Reconnect it before continuing.';
+          }
+        }
       } else if ((entry.exactScope !== undefined || scopeHints.length > 0) && scopedConnection) {
         status = 'unverified';
       } else if (entry.exactScope === undefined && scopeHints.length === 0 && connections.length > 0) {
         status = 'unverified';
       }
-      const base = { provider: entry.provider, ...(scope ? { scope } : {}), ...summarizeUses(entry.uses), status };
+      const base = { provider: entry.provider, ...(scope ? { scope } : {}), ...summarizeUses(entry.uses), status, ...(modeMismatchGuidance ? { guidance: modeMismatchGuidance } : {}) };
       const pulls = entry.uses.filter(use => use.packagePull);
       if (!pulls.length || !scope) return [base];
 

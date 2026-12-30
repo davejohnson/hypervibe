@@ -16,8 +16,10 @@ import type {
   CloudflareWebDomainPostureResult,
 } from '../domain/registry/cloudflare-integration.registry.js';
 import type { SendGridClientResolution, SendGridTransport } from '../domain/registry/sendgrid-integration.registry.js';
+import type { StripeClientOptions, StripeClientResolution } from '../domain/registry/stripe-integration.registry.js';
 import type { AppStoreSubmissionClient } from '../domain/registry/ios-integration.registry.js';
 import type { EngineProviderRequirement } from '../domain/ports/infrastructure-engine.port.js';
+import type { ISecretManagerAdapter } from '../domain/ports/secretmanager.port.js';
 import type {
   ProviderCapabilityMaturity,
   ProviderCategory,
@@ -47,6 +49,10 @@ export interface HypervibePluginSdk {
     template: string,
     options?: { project?: string; scope?: string; accountId?: string; zoneId?: string }
   ) => string;
+  /** Shared host-owned secret pattern redactor so plugins never duplicate secret regexes. */
+  redactSensitiveString?: (value: string) => string;
+  /** Shared host-owned exact-value redactor for scrubbing live credentials from messages/payloads. */
+  redactExactValues?: <T>(value: T, secrets: Iterable<string>) => T;
 }
 
 export type HypervibePluginExport = HypervibePlugin | ((sdk: HypervibePluginSdk) => HypervibePlugin);
@@ -66,6 +72,12 @@ export type PluginDecryptedCredentials<T = Record<string, unknown>> =
 
 export type PluginVerifiedConnectionResolution<T = Record<string, unknown>> =
   | { kind: 'ok'; credentials: T; connection: PluginConnectionSummary }
+  | { kind: 'missing'; error: string }
+  | { kind: 'unverified'; error: string; connection: PluginConnectionSummary }
+  | { kind: 'unreadable'; error: string; connection: PluginConnectionSummary };
+
+export type PluginConnectionResolution<T = Record<string, unknown>> =
+  | { kind: 'ok'; credentials: T; connection: PluginConnectionSummary; onCredentialRejected: () => boolean }
   | { kind: 'missing'; error: string }
   | { kind: 'unverified'; error: string; connection: PluginConnectionSummary }
   | { kind: 'unreadable'; error: string; connection: PluginConnectionSummary };
@@ -98,6 +110,15 @@ export interface PluginReadContext {
     provider: string,
     scopeHint?: string
   ): PluginVerifiedConnectionResolution<T>;
+  /**
+   * Host-owned connection resolver with exact case-preserving scope matching, optional
+   * multi-hint fallback, optional verifiedOnly filtering, decryption, and credential-rejection
+   * callback so plugins never re-implement connection lookup or scope ranking.
+   */
+  resolveConnection<T = Record<string, unknown>>(
+    provider: string,
+    options?: { scope?: string; scopeHints?: string[]; verifiedOnly?: boolean; exactScope?: boolean }
+  ): PluginConnectionResolution<T>;
   /** Read-only project resolution. */
   resolveProject(projectRef?: string): PluginProjectSummary | null;
   /** Read-only environment lookup from the project's spec (for non-production guardrails, etc.). */
@@ -452,12 +473,43 @@ export interface HypervibePluginSendGridIntegration {
   clientForApiKey: (apiKey: string) => SendGridTransport;
 }
 
+/**
+ * Generic secret manager contributed by an opt-in plugin (Plugin API v4+).
+ * Registers in `secretManagerRegistry`, enables `<name>://...` references in
+ * `parseSecretRef`, and revokes automatically when the plugin is removed.
+ */
+export interface HypervibePluginSecretManager {
+  name: string;
+  displayName: string;
+  credentialsSchema: z.ZodTypeAny;
+  defaultScalarKey?: string;
+  supportsNativeCliAuth?: boolean;
+  factory: (credentials: unknown) => ISecretManagerAdapter;
+  guidance: PluginConnectionGuidance;
+}
+
+/**
+ * Narrow Stripe API/catalog/webhook transport integration (Plugin API v4).
+ * Core retains all catalog/webhook planning, fingerprinting, idempotency keys,
+ * and reconciliation policy while delegating Stripe API calls to the plugin.
+ */
+export interface HypervibePluginStripeIntegration {
+  provider: 'stripe';
+  client: (
+    ctx: PluginReadContext,
+    environment?: string,
+    options?: Omit<StripeClientOptions, 'purpose'>
+  ) => StripeClientResolution | Promise<StripeClientResolution>;
+}
+
 export interface HypervibePlugin {
   apiVersion: HypervibePluginApiVersion;
   name: string;
   version: string;
   description: string;
   providers?: HypervibePluginProvider[];
+  /** Generic secret managers contributed by this plugin (requires apiVersion 4+). */
+  secretManagers?: HypervibePluginSecretManager[];
   logSources?: HypervibePluginLogSource[];
   /** Declarative service extensions (requires apiVersion 2+). */
   serviceExtensions?: HypervibePluginServiceExtension[];
@@ -469,6 +521,8 @@ export interface HypervibePlugin {
   cloudflareIntegration?: HypervibePluginCloudflareIntegration;
   /** Narrow SendGrid API and Email Logs transport (requires apiVersion 4+). */
   sendgridIntegration?: HypervibePluginSendGridIntegration;
+  /** Narrow Stripe API/catalog/webhook transport (requires apiVersion 4+). */
+  stripeIntegration?: HypervibePluginStripeIntegration;
   /** Short operating guidance appended to hypervibe://guidance only when this plugin is loaded. */
   skill?: string;
 }

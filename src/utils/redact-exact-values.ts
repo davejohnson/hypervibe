@@ -1,5 +1,19 @@
 const REDACTED = '[redacted]';
 
+/** Recursively extract every non-empty string value from a credential payload for exact redaction. */
+export function collectSecretStrings(value: unknown, out: string[] = [], seen = new WeakSet<object>()): string[] {
+  if (typeof value === 'string') {
+    if (value.length > 0) out.push(value);
+    return out;
+  }
+  if (!value || typeof value !== 'object' || seen.has(value)) return out;
+  seen.add(value);
+  for (const entry of Array.isArray(value) ? value : Object.values(value as Record<string, unknown>)) {
+    collectSecretStrings(entry, out, seen);
+  }
+  return out;
+}
+
 function redactString(value: string, exactValues: string[]): string {
   return exactValues.reduce(
     (redacted, exactValue) => redacted.replaceAll(exactValue, REDACTED),

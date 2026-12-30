@@ -208,6 +208,10 @@ struct CurrentCoreStatusContractTests {
         let sendgridNeed = try #require(sendgridUpgradeNeeds.first { $0.provider == "sendgrid" })
         #expect(sendgridNeed.status == .pluginMissing)
         #expect(sendgridNeed.guidance?.contains("hypervibe plugin add @hypervibe/plugin-sendgrid") == true)
+
+        let stripeUpgradeNeeds = try HypervibeResponseMapper.decodeConnectionNeeds(refreshFixture("stripeUpgradeNeeds"))
+        let stripeNeed = try #require(stripeUpgradeNeeds.first { $0.provider == "stripe" })
+        #expect(stripeNeed.status == .verified)
     }
 
     @Test
