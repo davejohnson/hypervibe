@@ -367,14 +367,49 @@ jobs:
       - name: Publish public package with provenance
         run: npm publish --access public --provenance
 
+  publish-plugins:
+    name: Publish first-party plugins
+    needs: [publish-package]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+
+    steps:
+      - name: Checkout repository with history
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version-file: ".node-version"
+          check-latest: true
+          registry-url: https://registry.npmjs.org
+          scope: "@hypervibe"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Install npm with trusted publishing support
+        run: npm install --global npm@11.19.0
+
+      - name: Build core plugin type definitions
+        run: npm run build
+
+      - name: Publish first-party plugins with provenance
+        run: node scripts/plugins-release.mjs --publish
+
   release:
     name: Publish GitHub Release
-    needs: [release-mode, publish-package, build-macos, build-windows, sign-windows]
+    needs: [release-mode, publish-package, publish-plugins, build-macos, build-windows, sign-windows]
     if: >-
       ${{
         always() &&
         needs['release-mode'].outputs.npm_only != 'true' &&
         needs['publish-package'].result == 'success' &&
+        needs['publish-plugins'].result == 'success' &&
         needs['build-macos'].result == 'success' &&
         needs['build-windows'].result == 'success'
       }}
