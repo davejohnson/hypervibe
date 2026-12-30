@@ -19,43 +19,16 @@ import (
 // ReadVolumeApproval is a planner.ReadVolumeApproval. Read both files from
 // one private profile snapshot. An approval ID alone carries no authority.
 func (r *Reader) ReadVolumeApproval(ctx context.Context, scope planner.ReviewScope) (planner.VolumeReview, []string, error) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	id, err := uuid.Parse(scope.PlanID)
-	if err != nil || id.String() != scope.PlanID {
-		return planner.VolumeReview{}, nil, errors.New("invalid review ID")
-	}
-	if err := ctx.Err(); err != nil {
-		return planner.VolumeReview{}, nil, err
-	}
-	image, err := capture(ctx, stateAndReviews)
-	if err != nil || image[reviews].info == nil || image[database].info == nil {
-		return planner.VolumeReview{}, nil, errors.New("cannot read volume approval profile")
-	}
-	var plan storedVolumePlan
-	err = withImage(ctx, image, database, func(db *sql.DB) error {
-		tx, err := db.BeginTx(ctx, nil)
-		if err != nil {
-			return err
-		}
-		defer tx.Rollback()
-		plan, err = readVolumePlan(ctx, tx, scope.ProjectID, scope.EnvironmentID, scope.PlanID)
-		if err != nil {
-			return err
-		}
-		if plan.latest != plan.SpecRevision {
-			return errors.New("stale plan revision")
-		}
-		return checkUnusedConsent(ctx, tx, scope.PlanID)
-	})
+	dir, err := dataDirectory()
 	if err != nil {
-		return planner.VolumeReview{}, nil, errors.New("cannot verify saved volume plan")
+		return planner.VolumeReview{}, nil, errors.New("cannot locate approval profile")
+	}
+	plan, err := r.readApprovedPlan(ctx, dir, scope, "service-volumes")
+	if err != nil {
+		return planner.VolumeReview{}, nil, err
 	}
 	review, err := planner.DecodeVolumeReview(scope, plan.raw)
 	if err != nil {
-		return planner.VolumeReview{}, nil, err
-	}
-	if err := verifyConsent(ctx, image, scope, plan); err != nil {
 		return planner.VolumeReview{}, nil, err
 	}
 	// Browser confirmations use display IDs. A redacted name cannot
@@ -71,6 +44,45 @@ func (r *Reader) ReadVolumeApproval(ctx context.Context, scope planner.ReviewSco
 	return review, confirmed, nil
 }
 
+func (r *Reader) readApprovedPlan(ctx context.Context, dir string, scope planner.ReviewScope, kind string) (storedPlan, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	id, err := uuid.Parse(scope.PlanID)
+	if err != nil || id.String() != scope.PlanID {
+		return storedPlan{}, errors.New("invalid review ID")
+	}
+	if err := ctx.Err(); err != nil {
+		return storedPlan{}, err
+	}
+	image, err := captureProfile(ctx, dir, stateAndReviews)
+	if err != nil || image[reviews].info == nil || image[database].info == nil {
+		return storedPlan{}, errors.New("cannot read approval profile")
+	}
+	var plan storedPlan
+	err = withImage(ctx, image, database, func(db *sql.DB) error {
+		tx, err := db.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		plan, err = readScopedPlan(ctx, tx, scope.ProjectID, scope.EnvironmentID, scope.PlanID, kind)
+		if err != nil {
+			return err
+		}
+		if plan.latest != plan.SpecRevision {
+			return errors.New("stale plan revision")
+		}
+		return checkUnusedConsent(ctx, tx, scope.PlanID)
+	})
+	if err != nil {
+		return storedPlan{}, errors.New("cannot verify saved plan")
+	}
+	if err := verifyConsent(ctx, image, scope, plan); err != nil {
+		return storedPlan{}, err
+	}
+	return plan, nil
+}
+
 func checkUnusedConsent(ctx context.Context, tx *sql.Tx, planID string) error {
 	var used bool
 	err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM runs WHERE type='apply'
@@ -83,7 +95,7 @@ func checkUnusedConsent(ctx context.Context, tx *sql.Tx, planID string) error {
 
 // The writer owns a live SQLite connection. Read the plan through its
 // transaction and copy only the separate journal from the same profile.
-func recheckConsent(ctx context.Context, tx *sql.Tx, scope planner.ReviewScope, plan storedVolumePlan) error {
+func recheckConsent(ctx context.Context, tx *sql.Tx, scope planner.ReviewScope, plan storedPlan) error {
 	dir, err := writerProfile(ctx, tx)
 	if err != nil {
 		return err
@@ -111,8 +123,8 @@ func writerProfile(ctx context.Context, tx *sql.Tx) (string, error) {
 	return dir, nil
 }
 
-func verifyConsent(ctx context.Context, image snapshot, scope planner.ReviewScope, plan storedVolumePlan) error {
-	digest, err := volumeReviewDigest(scope, plan.raw)
+func verifyConsent(ctx context.Context, image snapshot, scope planner.ReviewScope, plan storedPlan) error {
+	digest, err := nativeReviewDigest(scope, plan.raw)
 	if err != nil {
 		return err
 	}
@@ -125,17 +137,16 @@ func verifyConsent(ctx context.Context, image snapshot, scope planner.ReviewScop
 	return nil
 }
 
-// The accepted document has only fixed ASCII member names with identical
-// JS locale and canonical ordering, and one safe integer. Hash the native
-// record, including warnings, rather than re-encoding a reduced Go model.
-func volumeReviewDigest(scope planner.ReviewScope, raw jsontext.Value) (string, error) {
+// Include the original native record, even fields omitted from the display.
+// A difference from the browser's locale ordering must fail closed.
+func nativeReviewDigest(scope planner.ReviewScope, raw jsontext.Value) (string, error) {
 	data, err := json.Marshal([]any{"hypervibe-review-v1", "run", scope.ProjectID, scope.EnvironmentID, scope.PlanID, raw})
 	if err != nil {
-		return "", errors.New("invalid native volume plan")
+		return "", errors.New("invalid native plan")
 	}
 	canonical := jsontext.Value(data)
 	if err := canonical.Canonicalize(); err != nil {
-		return "", errors.New("cannot canonicalize volume approval")
+		return "", errors.New("cannot canonicalize approval")
 	}
 	sum := sha256.Sum256(canonical)
 	return hex.EncodeToString(sum[:]), nil

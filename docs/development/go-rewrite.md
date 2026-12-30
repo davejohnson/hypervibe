@@ -37,6 +37,7 @@ Check mistakes that span different boundaries.
 | An old approval repeats a teammate's write | Compare the reviewed commit with the published head after saving intent | Skip the publication check and a stale clone dispatches a second create |
 | Two agents claim the same disk | Match the provider receipt to the account, native target and apply run | Disable that comparison and a replay gives both checkouts a success receipt |
 | An unknown scaling block hides a potential charge | Treat an unknown parent as a change to its cost settings | Ignore the parent in a disposable build and the Cloud Run comparison catches a missing charge flag and approval |
+| A saved plan keeps a reviewed address but changes the operation | Compare each operation with the inspected plan, including changes without a separate confirmation | Remove the operation comparison in a disposable build and a browser-approved delete passes for a recorded port update |
 
 The first two cases run against both the packaged runtime and the Go candidate.
 The remaining cases compare Cloud Run planning, volume planning, approvals,
@@ -221,6 +222,32 @@ also check the decisions independently and reject incomplete evidence or
 unrecognized access labels.
 This checks translation after the TypeScript engine parser has removed
 values. It does not verify live GCP access, apply behavior or pricing.
+
+### Checking a saved Cloud Run approval
+
+The [read-only check](../../go/internal/state/cloud_run_approval.go) covers
+one local OpenTofu environment with bound Cloud Run services and public
+invokers. It reads the successful plan run and its unused browser approval
+from one profile. The run ID identifies the review. A separate engine plan ID
+identifies the private files. The project, environment, current spec revision,
+native service IDs and observed generations must still agree.
+
+The [comparison](../../go/internal/planner/cloudrun/review.go) needs an
+independently rebuilt configuration. The native digest covers generated files
+but omits the resource mappings that assign costs to services. Go compares
+both, checks the saved plan bytes and version pins, then asks a trusted
+inspector to read those bytes. Every action must agree with the preview,
+including unchanged services, ordered operations, access changes, cost flags
+and the exact confirmations. The reader checks again for file, binding, run
+or approval changes during inspection.
+
+The [offline fixture](../../test/runtime/cloud-run-approval.mjs) uses the
+shipping configuration builder, recorder and browser approval code. The
+[integration tests](../../go/internal/state/cloud_run_approval_integration_test.go)
+use synthetic service generations and store the value-free recording in
+place of a binary plan. Go has no production inspector, apply permission or
+CLI or MCP entry point for this check. Mixed plans, project-backed state and
+reviews whose native digest cannot be reproduced are refused.
 
 ### Planning a retained service volume
 
