@@ -5,7 +5,31 @@ export const SECRET_MANAGER_PROVIDERS = [
   'stripe-projects',
 ] as const;
 
-export type SecretManagerProvider = (typeof SECRET_MANAGER_PROVIDERS)[number];
+export type BuiltinSecretManagerProvider = (typeof SECRET_MANAGER_PROVIDERS)[number];
+export type SecretManagerProvider = BuiltinSecretManagerProvider | (string & {});
+
+const dynamicSecretManagerSchemes = new Map<string, (() => boolean) | undefined>();
+
+/** Register a plugin secret-manager URI scheme (maintained by secretManagerRegistry). */
+export function registerDynamicSecretManagerScheme(name: string, isActive?: () => boolean): void {
+  dynamicSecretManagerSchemes.set(name, isActive);
+}
+
+/** Unregister a plugin secret-manager URI scheme (maintained by secretManagerRegistry). */
+export function unregisterDynamicSecretManagerScheme(name: string): void {
+  dynamicSecretManagerSchemes.delete(name);
+}
+
+export function isKnownSecretManagerScheme(provider: string): boolean {
+  if ((SECRET_MANAGER_PROVIDERS as readonly string[]).includes(provider)) return true;
+  if (!dynamicSecretManagerSchemes.has(provider)) return false;
+  const isActive = dynamicSecretManagerSchemes.get(provider);
+  if (isActive && !isActive()) {
+    dynamicSecretManagerSchemes.delete(provider);
+    return false;
+  }
+  return true;
+}
 
 // Secret reference format: provider://path/to/secret[#key][@version]
 export interface SecretReference {
@@ -25,7 +49,7 @@ export function parseSecretRef(ref: string): SecretReference | null {
   }
 
   const [, provider, pathPart, key, version] = match;
-  if (!SECRET_MANAGER_PROVIDERS.includes(provider as SecretManagerProvider)) {
+  if (!isKnownSecretManagerScheme(provider)) {
     return null;
   }
   return {

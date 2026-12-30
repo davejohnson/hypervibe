@@ -1,58 +1,25 @@
 import { redactExactValues } from '../../../utils/redact-exact-values.js';
 import { z } from 'zod';
+import {
+  stripeApiKeyMode,
+  type StripeMode,
+  type StripePrice,
+  type StripeProduct,
+  type StripeWebhookEndpoint,
+} from '../../../domain/plan/stripe-plugin.contract.js';
 import { providerRegistry } from '../../../domain/registry/provider.registry.js';
+import type { StripeTransport } from '../../../domain/registry/stripe-integration.registry.js';
 
 const STRIPE_API_URL = 'https://api.stripe.com/v1';
 const STRIPE_REQUEST_TIMEOUT_MS = 20_000;
 
-export type StripeMode = 'sandbox' | 'live';
-
-/** Stripe secret and restricted server keys encode their target mode. */
-export function stripeApiKeyMode(key: string): StripeMode | null {
-  if (key.startsWith('sk_test_') || key.startsWith('rk_test_')) return 'sandbox';
-  if (key.startsWith('sk_live_') || key.startsWith('rk_live_')) return 'live';
-  return null;
-}
-
-export interface StripeProduct {
-  id: string;
-  name: string;
-  description: string | null;
-  tax_code?: string | null;
-  active: boolean;
-  metadata: Record<string, string>;
-  default_price?: string | null;
-  created: number;
-  updated: number;
-}
-
-export interface StripePrice {
-  id: string;
-  product: string;
-  active: boolean;
-  currency: string;
-  unit_amount: number | null;
-  recurring: {
-    interval: 'day' | 'week' | 'month' | 'year';
-    interval_count: number;
-  } | null;
-  type: 'one_time' | 'recurring';
-  metadata: Record<string, string>;
-  nickname: string | null;
-  lookup_key?: string | null;
-  created: number;
-}
-
-export interface StripeWebhookEndpoint {
-  id: string;
-  url: string;
-  status: 'enabled' | 'disabled';
-  enabled_events: string[];
-  secret?: string; // Only returned on creation
-  created: number;
-  description?: string;
-  metadata: Record<string, string>;
-}
+export {
+  stripeApiKeyMode,
+  type StripeMode,
+  type StripePrice,
+  type StripeProduct,
+  type StripeWebhookEndpoint,
+};
 
 const stripeProductResponseSchema = z.object({
   id: z.string().min(1),
@@ -179,7 +146,7 @@ export const StripeCredentialsSchema = z.object({
 
 export type StripeCredentials = z.infer<typeof StripeCredentialsSchema>;
 
-export class StripeAdapter {
+export class StripeAdapter implements StripeTransport {
   readonly name = 'stripe';
   private credentials: StripeCredentials | null = null;
 

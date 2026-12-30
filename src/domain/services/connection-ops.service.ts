@@ -13,7 +13,7 @@ import { providerRegistry } from '../registry/provider.registry.js';
 import { secretManagerRegistry } from '../registry/secretmanager.registry.js';
 import { githubCiDeployPermissionProblem } from './ci-deploy.service.js';
 import { normalizeConnectionScope, type Connection } from '../entities/connection.entity.js';
-import { redactExactValues } from '../../utils/redact-exact-values.js';
+import { collectSecretStrings, redactExactValues } from '../../utils/redact-exact-values.js';
 import { redactSensitiveString } from '../../utils/redact-sensitive-string.js';
 
 const connectionRepo = new ConnectionRepository();
@@ -111,7 +111,8 @@ export async function saveConnection(
     ? secretManagerRegistry.validateCredentials(provider, credentials)
     : providerRegistry.validateCredentials(provider, credentials);
   if (!validation.success) {
-    return { success: false, error: validation.error! };
+    const privateValues = collectSecretStrings(credentials);
+    return { success: false, error: redactSensitiveString(redactExactValues(validation.error!, privateValues)) };
   }
 
   // Encrypt credentials
@@ -208,8 +209,17 @@ export async function verifyConnection(provider: string, scope?: string): Promis
   };
   const scrubDiagnostic = (diagnostic: FailureDiagnostic): FailureDiagnostic =>
     redactDiagnostic(diagnostic, (text) => redactSensitiveString(redactExactValues(text, suppliedValues)));
+  const registeredSecretManager = !registeredProvider ? secretManagerRegistry.get(provider) : undefined;
   const finish = (outcome: Extract<VerifyConnectionOutcome, { kind: 'verified' | 'failed' | 'threw' }>,
     auditDetails?: Record<string, unknown>, enriched?: Record<string, unknown>): VerifyConnectionOutcome => {
+    // Recheck exact registration identity before persisting so a plugin removed or replaced
+    // while verification was in flight cannot mutate connection status (OWASP A01).
+    if (registeredProvider && providerRegistry.get(provider) !== registeredProvider) {
+      return { kind: 'changed', error: `Provider "${provider}" is no longer active. Verify again once the provider is restored.` };
+    }
+    if (registeredSecretManager && secretManagerRegistry.get(provider) !== registeredSecretManager) {
+      return { kind: 'changed', error: `Secret manager "${provider}" is no longer active. Verify again once it is restored.` };
+    }
     const status = outcome.kind === 'verified' ? 'verified' : 'failed';
     const safeOutcome: Extract<VerifyConnectionOutcome, { kind: 'verified' | 'failed' | 'threw' }> =
       outcome.kind !== 'verified' && outcome.diagnostic
@@ -238,10 +248,10 @@ export async function verifyConnection(provider: string, scope?: string): Promis
   };
 
   // Secret managers verify through their own registry/adapter interface.
-  if (!registeredProvider && secretManagerRegistry.has(provider)) {
+  if (!registeredProvider && registeredSecretManager) {
     try {
       const decryptedCreds = readCredentials();
-      const adapter = secretManagerRegistry.createAdapter(provider, decryptedCreds);
+      const adapter = registeredSecretManager.factory(decryptedCreds);
       await adapter.connect(decryptedCreds);
       const result = await adapter.verify();
       if (result.success) {

@@ -11,6 +11,7 @@ import {
 import { SpecStore } from '../domain/spec/spec.store.js';
 import { redactExactValues } from '../utils/redact-exact-values.js';
 import type {
+  PluginConnectionResolution,
   PluginConnectionSummary,
   PluginDecryptedCredentials,
   PluginEnvironmentInspection,
@@ -21,6 +22,93 @@ import type {
 } from './types.js';
 
 /**
+ * Shared host-owned connection resolver used by both standalone and command-scoped
+ * plugin contexts. Preserves exact scope casing, uses ConnectionRepository matching,
+ * decrypts credentials safely, and attaches an onCredentialRejected callback.
+ */
+export function resolvePluginConnection<T = Record<string, unknown>>(
+  connectionRepo: ConnectionRepository,
+  secretStore: ReturnType<typeof getSecretStore>,
+  assertAllowedProvider: (provider: string) => void,
+  provider: string,
+  options: { scope?: string; scopeHints?: string[]; verifiedOnly?: boolean; exactScope?: boolean } = {},
+  isActive?: () => boolean
+): PluginConnectionResolution<T> {
+  assertAllowedProvider(provider);
+  const verifiedOnly = options.verifiedOnly === true;
+  const explicitScope = options.scope?.trim() || undefined;
+  const rawHints = (options.scopeHints ?? []).map((hint) => hint.trim()).filter((hint) => hint.length > 0);
+  // Explicit scope always takes precedence over fallback scopeHints.
+  const combinedHints = explicitScope
+    ? [explicitScope, ...rawHints.filter((hint) => hint !== explicitScope)]
+    : rawHints;
+  const hasHints = combinedHints.length > 0;
+  const guidanceScope = explicitScope ?? combinedHints[0];
+
+  const record = options.exactScope
+    ? connectionRepo.findByProviderAndScope(provider, explicitScope && explicitScope.toLowerCase() !== 'global' ? explicitScope : null)
+    : hasHints && rawHints.length > 0
+      ? (verifiedOnly
+        ? connectionRepo.findBestVerifiedMatchFromHints(provider, combinedHints)
+        : connectionRepo.findBestMatchFromHints(provider, combinedHints))
+      : (verifiedOnly
+        ? connectionRepo.findPreferredMatch(provider, explicitScope)
+        : connectionRepo.findBestMatch(provider, explicitScope));
+
+  if (!record) {
+    if (verifiedOnly && hasHints && rawHints.length > 0 && !options.exactScope) {
+      const unverified = connectionRepo.findBestMatchFromHints(provider, combinedHints);
+      if (unverified) {
+        return {
+          kind: 'unverified',
+          error: connectionVerificationMessage(unverified),
+          connection: {
+            id: unverified.id,
+            provider: unverified.provider,
+            scope: unverified.scope,
+            status: unverified.status,
+          },
+        };
+      }
+    }
+    return {
+      kind: 'missing',
+      error: `No ${verifiedOnly ? 'verified ' : ''}${provider} connection found${guidanceScope ? ` for scope "${guidanceScope}"` : ''}. ${formatConnectionGuidance(provider, { scope: guidanceScope })}`,
+    };
+  }
+
+  const summary: PluginConnectionSummary = {
+    id: record.id,
+    provider: record.provider,
+    scope: record.scope,
+    status: record.status,
+  };
+  if (verifiedOnly && record.status !== 'verified') {
+    return {
+      kind: 'unverified',
+      error: connectionVerificationMessage(record),
+      connection: summary,
+    };
+  }
+  try {
+    const rawOnRejected = connectionRepo.onCredentialRejected(record);
+    return {
+      kind: 'ok',
+      credentials: secretStore.decryptObject<T>(record.credentialsEncrypted),
+      connection: summary,
+      // Revoked plugins must never mutate connection status after removal (OWASP A01).
+      onCredentialRejected: () => (isActive && !isActive() ? false : rawOnRejected()),
+    };
+  } catch {
+    return {
+      kind: 'unreadable',
+      error: `Saved ${provider} connection could not be decrypted. Reconnect it before continuing.`,
+      connection: summary,
+    };
+  }
+}
+
+/**
  * Create a standalone read-only, provider-scoped context for plugin lifecycle
  * hooks that run outside a CommandContext (such as iOS plan/apply/CI/submission).
  *
@@ -28,7 +116,8 @@ import type {
  * transitively pull provider adapters or connection-ops at module load time.
  */
 export function createStandalonePluginReadContext(
-  allowedProviders: ReadonlySet<string>
+  allowedProviders: ReadonlySet<string>,
+  isActive?: () => boolean
 ): PluginReadContext {
   const connectionRepo = new ConnectionRepository();
   const projectRepo = new ProjectRepository();
@@ -69,40 +158,21 @@ export function createStandalonePluginReadContext(
       provider: string,
       scopeHint?: string
     ): PluginVerifiedConnectionResolution<T> {
-      assertAllowedProvider(provider);
-      const record = connectionRepo.findPreferredMatch(provider, scopeHint);
-      if (!record) {
-        return {
-          kind: 'missing',
-          error: `No verified ${provider} connection found. ${formatConnectionGuidance(provider, { scope: scopeHint })}`,
-        };
+      const resolved = resolvePluginConnection<T>(connectionRepo, secretStore, assertAllowedProvider, provider, {
+        ...(scopeHint !== undefined ? { scope: scopeHint } : {}),
+        verifiedOnly: true,
+      });
+      if (resolved.kind === 'ok') {
+        return { kind: 'ok', credentials: resolved.credentials, connection: resolved.connection };
       }
-      const summary: PluginConnectionSummary = {
-        id: record.id,
-        provider: record.provider,
-        scope: record.scope,
-        status: record.status,
-      };
-      if (record.status !== 'verified') {
-        return {
-          kind: 'unverified',
-          error: connectionVerificationMessage(record),
-          connection: summary,
-        };
-      }
-      try {
-        return {
-          kind: 'ok',
-          credentials: secretStore.decryptObject<T>(record.credentialsEncrypted),
-          connection: summary,
-        };
-      } catch {
-        return {
-          kind: 'unreadable',
-          error: `Saved ${provider} connection could not be decrypted. Reconnect it before continuing.`,
-          connection: summary,
-        };
-      }
+      return resolved;
+    },
+
+    resolveConnection<T = Record<string, unknown>>(
+      provider: string,
+      options?: { scope?: string; scopeHints?: string[]; verifiedOnly?: boolean; exactScope?: boolean }
+    ): PluginConnectionResolution<T> {
+      return resolvePluginConnection<T>(connectionRepo, secretStore, assertAllowedProvider, provider, options, isActive);
     },
 
     resolveProject(projectRef?: string) {

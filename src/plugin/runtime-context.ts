@@ -5,19 +5,21 @@ import { requestingAgent } from '../application/requesting-agent.js';
 import { commandError, commandSuccess, describeError, HvError } from '../application/results.js';
 import { normalizeConnectionScope } from '../domain/entities/connection.entity.js';
 import { providerRegistry } from '../domain/registry/provider.registry.js';
-import { connectionSetupDetails, connectionSetupOptions, connectionVerificationMessage, formatConnectionGuidance } from '../domain/services/connection-guidance.js';
+import { connectionSetupDetails, connectionSetupOptions, connectionVerificationMessage } from '../domain/services/connection-guidance.js';
 import { SpecStore } from '../domain/spec/spec.store.js';
 import { redactExactValues } from '../utils/redact-exact-values.js';
 import { redactSensitiveString } from '../utils/redact-sensitive-string.js';
 import type {
   PluginCommandContext,
   PluginConnectContext,
+  PluginConnectionResolution,
   PluginConnectionSummary,
   PluginDecryptedCredentials,
   PluginEnvironmentInspection,
   PluginReadContext,
   PluginVerifiedConnectionResolution,
 } from './types.js';
+import { resolvePluginConnection } from './standalone-context.js';
 export {
   createPluginIosApplyContext,
   createPluginIosPlanContext,
@@ -70,40 +72,21 @@ export function createPluginReadContext(
       provider: string,
       scopeHint?: string
     ): PluginVerifiedConnectionResolution<T> {
-      assertAllowedProvider(provider);
-      const record = ctx.repos.connections.findPreferredMatch(provider, scopeHint);
-      if (!record) {
-        return {
-          kind: 'missing',
-          error: `No verified ${provider} connection found. ${formatConnectionGuidance(provider, { scope: scopeHint })}`,
-        };
+      const resolved = resolvePluginConnection<T>(ctx.repos.connections, ctx.secretStore, assertAllowedProvider, provider, {
+        ...(scopeHint !== undefined ? { scope: scopeHint } : {}),
+        verifiedOnly: true,
+      });
+      if (resolved.kind === 'ok') {
+        return { kind: 'ok', credentials: resolved.credentials, connection: resolved.connection };
       }
-      const summary: PluginConnectionSummary = {
-        id: record.id,
-        provider: record.provider,
-        scope: record.scope,
-        status: record.status,
-      };
-      if (record.status !== 'verified') {
-        return {
-          kind: 'unverified',
-          error: connectionVerificationMessage(record),
-          connection: summary,
-        };
-      }
-      try {
-        return {
-          kind: 'ok',
-          credentials: ctx.secretStore.decryptObject<T>(record.credentialsEncrypted),
-          connection: summary,
-        };
-      } catch {
-        return {
-          kind: 'unreadable',
-          error: `Saved ${provider} connection could not be decrypted. Reconnect it before continuing.`,
-          connection: summary,
-        };
-      }
+      return resolved;
+    },
+
+    resolveConnection<T = Record<string, unknown>>(
+      provider: string,
+      options?: { scope?: string; scopeHints?: string[]; verifiedOnly?: boolean; exactScope?: boolean }
+    ): PluginConnectionResolution<T> {
+      return resolvePluginConnection<T>(ctx.repos.connections, ctx.secretStore, assertAllowedProvider, provider, options);
     },
 
     resolveProject(projectRef?: string) {

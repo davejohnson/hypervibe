@@ -11,12 +11,15 @@ export {
   type HypervibePluginLogSource,
   type HypervibePluginProvider,
   type HypervibePluginSdk,
+  type HypervibePluginSecretManager,
   type HypervibePluginSendGridIntegration,
   type HypervibePluginServiceExtension,
+  type HypervibePluginStripeIntegration,
   type PluginCommandContext,
   type PluginConnectContext,
   type PluginConnectResult,
   type PluginConnectionGuidance,
+  type PluginConnectionResolution,
   type PluginConnectionStatus,
   type PluginConnectionSummary,
   type PluginDecryptedCredentials,
@@ -154,4 +157,23 @@ export type {
   SendGridValidationResult,
   SendGridVerifiedSender,
 } from '../domain/plan/sendgrid-plugin.contract.js';
+export type {
+  ISecretManagerAdapter,
+  ResolvedSecret,
+  SecretListItem,
+  SecretManagerVerifyResult,
+} from '../domain/ports/secretmanager.port.js';
+export type {
+  StripeClientOptions,
+  StripeClientResolution,
+  StripeTransport,
+} from '../domain/registry/stripe-integration.registry.js';
+export type {
+  StripeMode,
+  StripePrice,
+  StripeProduct,
+  StripeRuntimeCredentials,
+  StripeWebhookCredentialEvidence,
+  StripeWebhookEndpoint,
+} from '../domain/plan/stripe-plugin.contract.js';
 export type { CloudflareTurnstileWidget } from '../domain/spec/turnstile.js';

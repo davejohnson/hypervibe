@@ -9,10 +9,9 @@ import { CREDENTIAL_HANDOFF, commandError, commandErrorFromUnknown, commandSucce
 import type { Environment } from '../domain/entities/environment.entity.js';
 import type { Project } from '../domain/entities/project.entity.js';
 import type { Service } from '../domain/entities/service.entity.js';
-import {
-  SECRET_MANAGER_PROVIDERS,
-} from '../domain/ports/secretmanager.port.js';
 import { secretManagerRegistry } from '../domain/registry/secretmanager.registry.js';
+import { collectSecretStrings, redactExactValues } from '../utils/redact-exact-values.js';
+import { redactSensitiveString } from '../utils/redact-sensitive-string.js';
 import { connectionFailureOptions } from '../domain/services/connection-guidance.js';
 import { requireVerifiedConnection } from '../application/spec-connections.js';
 import { getGitHubAdapter } from '../domain/services/github-ops.service.js';
@@ -29,14 +28,26 @@ const REDACTED = '[redacted]';
 
 async function managerAdapter(
   ctx: CommandContext,
-  provider: (typeof SECRET_MANAGER_PROVIDERS)[number],
+  provider: string,
   project?: string
 ) {
+  if (!secretManagerRegistry.has(provider)) {
+    const available = secretManagerRegistry.names();
+    throw new HvError('VALIDATION', `Unknown secret manager provider "${provider}".`, {
+      hint: available.length > 0 ? `Available secret managers: ${available.join(', ')}.` : 'No secret managers are currently registered.',
+    });
+  }
   const connection = requireVerifiedConnection(ctx, provider, project);
   const credentials = ctx.secretStore.decryptObject(connection.credentialsEncrypted);
-  const adapter = secretManagerRegistry.createAdapter(provider, credentials);
-  await adapter.connect(credentials);
-  return adapter;
+  const secrets = collectSecretStrings(credentials);
+  try {
+    const adapter = secretManagerRegistry.createAdapter(provider, credentials);
+    await adapter.connect(credentials);
+    return { adapter, secrets };
+  } catch (error) {
+    const msg = error instanceof Error ? error.message : String(error);
+    throw new HvError('PROVIDER_ERROR', redactSensitiveString(redactExactValues(msg, secrets)));
+  }
 }
 
 function githubRepoForProject(project: Project | null, repoArg?: string): { owner: string; repo: string } {
@@ -120,7 +131,7 @@ export function registerHvSecretsTools(commands: CommandRegistrar, ctx: CommandC
       purpose: z.string().max(160).optional().describe('action="collect": why the value is needed, as a phrase after "to", shown on the page.'),
       env: envField.describe('Exact environment for hosting-variable inspection. Required for hosting reads; never inferred from project alone.'),
       key: z.string().min(1).optional().describe('Hosting variable name or key within a manager secret. For collect, name a runtime key to review its value even when it already has one.'),
-      provider: z.enum(SECRET_MANAGER_PROVIDERS).optional(),
+      provider: z.string().trim().min(1).optional().describe('Registered secret manager provider (e.g. aws-secrets, stripe-projects, or an installed secret-manager plugin)'),
       path: z.string().min(1).optional().describe('Secret-manager path'),
       version: z.string().min(1).optional().describe('Secret-manager version'),
       service: z.string().trim().min(1).optional().describe('Hosting service name. Omit to select the sole deployed service or unique web service. Otherwise ask the user. Name any automatic selection in your reply.'),
@@ -189,7 +200,14 @@ export function registerHvSecretsTools(commands: CommandRegistrar, ctx: CommandC
           throw new HvError('VALIDATION', `Manager value lookup received options for another secret mode: ${incompatible.join(', ')}.`, { agentInstruction: CORRECT_CALL });
         }
         if (!provider || !path) throw new HvError('VALIDATION', 'provider and path must be passed together.', { agentInstruction: CORRECT_CALL });
-        const secret = await (await managerAdapter(ctx, provider, selectedProject?.name)).getSecret(path, key, version);
+        const { adapter, secrets } = await managerAdapter(ctx, provider, selectedProject?.name);
+        let secret;
+        try {
+          secret = await adapter.getSecret(path, key, version);
+        } catch (error) {
+          const msg = error instanceof Error ? error.message : String(error);
+          throw new HvError('PROVIDER_ERROR', redactSensitiveString(redactExactValues(msg, secrets)));
+        }
         return commandSuccess({
           secretRef: `${provider}://${path}${key ? `#${key}` : ''}${version ? `@${version}` : ''}`,
           value: REDACTED,
@@ -210,7 +228,7 @@ export function registerHvSecretsTools(commands: CommandRegistrar, ctx: CommandC
 
       const hostingLookup = env !== undefined || key !== undefined || service !== undefined;
       if (!hostingLookup) {
-        const sources = [...SECRET_MANAGER_PROVIDERS, 'github'].map((source) => {
+        const sources = [...new Set([...secretManagerRegistry.names(), 'github'])].map((source) => {
           const connections = ctx.repos.connections.findAllByProvider(source);
           return {
             source,
@@ -279,7 +297,7 @@ export function registerHvSecretsTools(commands: CommandRegistrar, ctx: CommandC
     repo,
   }: {
     selectedProject: Project | null;
-    provider?: (typeof SECRET_MANAGER_PROVIDERS)[number];
+    provider?: string;
     pathPrefix?: string;
     include?: 'github'[];
     repo?: string;
@@ -289,11 +307,18 @@ export function registerHvSecretsTools(commands: CommandRegistrar, ctx: CommandC
       }
       const sections: Record<string, unknown> = {};
       if (provider) {
-        const secrets = await (await managerAdapter(ctx, provider, selectedProject?.name)).listSecrets(pathPrefix);
+        const { adapter, secrets } = await managerAdapter(ctx, provider, selectedProject?.name);
+        let secretsList;
+        try {
+          secretsList = await adapter.listSecrets(pathPrefix);
+        } catch (error) {
+          const msg = error instanceof Error ? error.message : String(error);
+          throw new HvError('PROVIDER_ERROR', redactSensitiveString(redactExactValues(msg, secrets)));
+        }
         sections.manager = {
           provider,
-          count: secrets.length,
-          secrets: secrets.map(({ path, keys }) => ({ path, keys })),
+          count: secretsList.length,
+          secrets: secretsList.map(({ path, keys }) => ({ path, keys })),
         };
       }
       if (include?.includes('github')) {

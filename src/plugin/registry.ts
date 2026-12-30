@@ -15,6 +15,10 @@ import {
   registerPluginSendGridIntegration,
   unregisterPluginSendGridIntegration,
 } from '../domain/registry/sendgrid-integration.registry.js';
+import {
+  registerPluginStripeIntegration,
+  unregisterPluginStripeIntegration,
+} from '../domain/registry/stripe-integration.registry.js';
 import { providerRegistry } from '../domain/registry/provider.registry.js';
 import { secretManagerRegistry } from '../domain/registry/secretmanager.registry.js';
 import {
@@ -28,6 +32,8 @@ import {
   unregisterPluginCredentialRoles,
 } from '../domain/services/connection-roles.js';
 import { isProviderOnlyDeployEnvKey } from '../domain/services/deploy-env-file.js';
+import { collectSecretStrings, redactExactValues } from '../utils/redact-exact-values.js';
+import { redactSensitiveString } from '../utils/redact-sensitive-string.js';
 import {
   createPluginIosApplyContext,
   createPluginIosPlanContext,
@@ -283,6 +289,12 @@ function validatePluginShape(plugin: unknown): asserts plugin is HypervibePlugin
   if (candidate.sendgridIntegration !== undefined && apiVersion < 4) {
     throw new Error(`Plugin "${candidate.name}" declares sendgridIntegration which requires apiVersion 4.`);
   }
+  if (candidate.stripeIntegration !== undefined && apiVersion < 4) {
+    throw new Error(`Plugin "${candidate.name}" declares stripeIntegration which requires apiVersion 4.`);
+  }
+  if (Array.isArray(candidate.secretManagers) && candidate.secretManagers.length > 0 && apiVersion < 4) {
+    throw new Error(`Plugin "${candidate.name}" declares secretManagers which requires apiVersion 4.`);
+  }
 }
 
 export function registerPlugin(plugin: HypervibePlugin, options: RegisterPluginOptions = {}): void {
@@ -293,12 +305,14 @@ export function registerPlugin(plugin: HypervibePlugin, options: RegisterPluginO
   }
 
   const providers = plugin.providers ?? [];
+  const secretManagers = plugin.secretManagers ?? [];
   const logSources = plugin.logSources ?? [];
   const serviceExtensions = plugin.serviceExtensions ?? [];
   const commands = plugin.commands ?? [];
   const iosIntegration = plugin.iosIntegration;
   const cloudflareIntegration = plugin.cloudflareIntegration;
   const sendgridIntegration = plugin.sendgridIntegration;
+  const stripeIntegration = plugin.stripeIntegration;
   const providerNames = new Set<string>();
   for (const provider of providers) {
     if (!/^[a-z][a-z0-9-]{0,31}$/.test(provider.name)) {
@@ -436,6 +450,48 @@ export function registerPlugin(plugin: HypervibePlugin, options: RegisterPluginO
     }
   }
 
+  const secretManagerNames = new Set<string>();
+  const RESERVED_CREDENTIAL_REF_SCHEMES = new Set(['env', 'dotenv', 'file', 'http', 'https']);
+  for (const sm of secretManagers) {
+    if (!/^[a-z][a-z0-9-]{0,31}$/.test(sm.name) || RESERVED_CREDENTIAL_REF_SCHEMES.has(sm.name)) {
+      throw new Error(`Plugin "${name}" declared invalid secret manager name "${sm.name}".`);
+    }
+    if (
+      secretManagerNames.has(sm.name)
+      || providerNames.has(sm.name)
+      || providerRegistry.has(sm.name)
+      || secretManagerRegistry.has(sm.name)
+      || BUILTIN_RESERVED_CONNECTION_PROVIDERS.has(sm.name)
+    ) {
+      throw new Error(`Plugin "${name}" secret manager "${sm.name}" conflicts with an existing or reserved provider.`);
+    }
+    if (!(sm.credentialsSchema instanceof z.ZodType)) {
+      throw new Error(`Plugin "${name}" secret manager "${sm.name}" must provide a Zod credentialsSchema.`);
+    }
+    if (typeof sm.factory !== 'function') {
+      throw new Error(`Plugin "${name}" secret manager "${sm.name}" must provide a factory function.`);
+    }
+    if (!sm.guidance || typeof sm.guidance.displayName !== 'string' || !Array.isArray(sm.guidance.permissions)) {
+      throw new Error(`Plugin "${name}" secret manager "${sm.name}" must provide connection guidance.`);
+    }
+    secretManagerNames.add(sm.name);
+  }
+
+  if (stripeIntegration !== undefined) {
+    if (!stripeIntegration || typeof stripeIntegration !== 'object' || Array.isArray(stripeIntegration)) {
+      throw new Error(`Plugin "${name}" stripeIntegration must be an object.`);
+    }
+    if (stripeIntegration.provider !== 'stripe') {
+      throw new Error(`Plugin "${name}" stripeIntegration must target provider "stripe".`);
+    }
+    if (!providerNames.has('stripe')) {
+      throw new Error(`Plugin "${name}" declares stripeIntegration without declaring the "stripe" provider.`);
+    }
+    if (typeof stripeIntegration.client !== 'function') {
+      throw new Error(`Plugin "${name}" stripeIntegration must implement client.`);
+    }
+  }
+
   const commandNames = new Set<string>();
   const existingCliPaths = new Set(
     [...pluginCommands.keys()].map((id) => id.replace(/^hv_/, '').split('_').join(' '))
@@ -481,7 +537,7 @@ export function registerPlugin(plugin: HypervibePlugin, options: RegisterPluginO
     existingCliPaths.add(segments.join(' '));
   }
 
-  const allowedProviders: ReadonlySet<string> = providerNames;
+  const allowedProviders: ReadonlySet<string> = new Set([...providerNames, ...secretManagerNames]);
   const registrationToken = Symbol(name);
   const isRegistrationActive = (): boolean =>
     ensurePluginActive(name) && registeredPlugins.get(name)?.token === registrationToken;
@@ -500,7 +556,38 @@ export function registerPlugin(plugin: HypervibePlugin, options: RegisterPluginO
       };
     },
   });
+  const scrubPluginError = (error: unknown, secrets: string[]): Error => {
+    const raw = error instanceof Error ? error.message : String(error);
+    return new Error(redactSensitiveString(redactExactValues(raw, secrets)));
+  };
+  const guardSecretManagerAdapter = <T extends object>(adapter: T, initialCredentials: unknown): T => {
+    const secrets = collectSecretStrings(initialCredentials);
+    return new Proxy(adapter, {
+      get(target, prop, receiver) {
+        const value = Reflect.get(target, prop, receiver);
+        if (typeof value !== 'function') return value;
+        return (...args: unknown[]) => {
+          assertRegistrationActive();
+          if (prop === 'connect' && args.length > 0) {
+            collectSecretStrings(args[0], secrets);
+          }
+          try {
+            const result = (value as (...fnArgs: unknown[]) => unknown).apply(target, args);
+            if (result && typeof (result as Promise<unknown>).then === 'function') {
+              return (result as Promise<unknown>).catch((err: unknown) => {
+                throw scrubPluginError(err, secrets);
+              });
+            }
+            return result;
+          } catch (err) {
+            throw scrubPluginError(err, secrets);
+          }
+        };
+      },
+    });
+  };
   const registeredProviderNames: string[] = [];
+  const registeredSecretManagerNames: string[] = [];
   try {
     for (const provider of providers) {
       if (provider.roles?.length) {
@@ -696,21 +783,76 @@ export function registerPlugin(plugin: HypervibePlugin, options: RegisterPluginO
         },
       });
     }
+    for (const sm of secretManagers) {
+      registerPluginConnectionGuidance(sm.name, {
+        ...sm.guidance,
+        provider: sm.name,
+      } as ConnectionGuidance);
+      secretManagerRegistry.register({
+        metadata: {
+          name: sm.name,
+          displayName: sm.displayName,
+          credentialsSchema: sm.credentialsSchema,
+          ...((sm.defaultScalarKey || sm.supportsNativeCliAuth)
+            ? {
+              credentials: {
+                ...(sm.defaultScalarKey ? { defaultScalarKey: sm.defaultScalarKey } : {}),
+                ...(sm.supportsNativeCliAuth ? { supportsNativeCliAuth: sm.supportsNativeCliAuth } : {}),
+              },
+            }
+            : {}),
+        },
+        isActive: isRegistrationActive,
+        factory: (credentials) => {
+          assertRegistrationActive();
+          return guardSecretManagerAdapter(sm.factory(credentials), credentials);
+        },
+      });
+      registeredSecretManagerNames.push(sm.name);
+    }
+    if (stripeIntegration) {
+      registerPluginStripeIntegration({
+        owner: name,
+        isActive: isRegistrationActive,
+        client: async (environment, options) => {
+          assertRegistrationActive();
+          const resolved = await stripeIntegration.client(
+            createStandalonePluginReadContext(allowedProviders, isRegistrationActive),
+            environment,
+            options
+          );
+          assertRegistrationActive();
+          return 'transport' in resolved
+            ? { ...resolved, transport: guardTransport(resolved.transport) }
+            : resolved;
+        },
+      });
+    }
   } catch (error) {
     unregisterPluginIosIntegration(name);
     unregisterPluginCloudflareIntegration(name);
     unregisterPluginSendGridIntegration(name);
+    unregisterPluginStripeIntegration(name);
     for (const providerName of registeredProviderNames) {
       providerRegistry.unregister(providerName);
       unregisterPluginConnectionGuidance(providerName);
       unregisterPluginCredentialRoles(providerName);
       pluginConnectHandlers.delete(providerName);
     }
+    for (const smName of registeredSecretManagerNames) {
+      secretManagerRegistry.unregister(smName);
+      unregisterPluginConnectionGuidance(smName);
+    }
     for (const provider of providers) {
       if (!providerRegistry.has(provider.name)) {
         unregisterPluginConnectionGuidance(provider.name);
         unregisterPluginCredentialRoles(provider.name);
         pluginConnectHandlers.delete(provider.name);
+      }
+    }
+    for (const sm of secretManagers) {
+      if (!secretManagerRegistry.has(sm.name)) {
+        unregisterPluginConnectionGuidance(sm.name);
       }
     }
     throw error;
@@ -760,11 +902,16 @@ export function unregisterPlugin(name: string): boolean {
   unregisterPluginIosIntegration(name);
   unregisterPluginCloudflareIntegration(name);
   unregisterPluginSendGridIntegration(name);
+  unregisterPluginStripeIntegration(name);
   for (const provider of existing.plugin.providers ?? []) {
     providerRegistry.unregister(provider.name);
     unregisterPluginConnectionGuidance(provider.name);
     unregisterPluginCredentialRoles(provider.name);
     pluginConnectHandlers.delete(provider.name);
+  }
+  for (const sm of existing.plugin.secretManagers ?? []) {
+    secretManagerRegistry.unregister(sm.name);
+    unregisterPluginConnectionGuidance(sm.name);
   }
   for (const logSource of existing.plugin.logSources ?? []) {
     pluginLogSources.delete(logSource.name);

@@ -1709,6 +1709,39 @@
     },
     "hint": "Follow each returned connectionAction with hv_connections. For other missing connections use action=\"describe\" with the provider, project and scope."
   },
+  "stripeUpgradeNeeds": {
+    "ok": true,
+    "data": {
+      "project": {
+        "id": "00000000-0000-4000-8000-000000000006",
+        "name": "companion-stripe-upgrade"
+      },
+      "connections": [
+        {
+          "provider": "cloudrun",
+          "environments": [
+            "production"
+          ],
+          "reasons": [
+            "hosting"
+          ],
+          "status": "missing"
+        },
+        {
+          "provider": "stripe",
+          "scope": "production",
+          "environments": [
+            "production"
+          ],
+          "reasons": [
+            "payments"
+          ],
+          "status": "verified"
+        }
+      ]
+    },
+    "hint": "Follow each returned connectionAction with hv_connections. For other missing connections use action=\"describe\" with the provider, project and scope."
+  },
   "cloudAccounts": {
     "ok": true,
     "data": {

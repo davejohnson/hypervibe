@@ -5,6 +5,8 @@ import { parseSecretRef, type ISecretManagerAdapter } from '../ports/secretmanag
 import { secretManagerRegistry } from '../registry/secretmanager.registry.js';
 import { formatConnectionGuidance } from './connection-guidance.js';
 import { getProjectScopeHints } from './project-scope.js';
+import { collectSecretStrings, redactExactValues } from '../../utils/redact-exact-values.js';
+import { redactSensitiveString } from '../../utils/redact-sensitive-string.js';
 
 /** Resolve one registered secret-manager reference on demand. */
 export class SecretResolver {
@@ -19,20 +21,23 @@ export class SecretResolver {
     const ref = parseSecretRef(secretRef);
     if (!ref) return { error: 'Invalid or unsupported secret reference' };
 
+    const secrets: string[] = [];
     try {
       const project = context?.projectId ? this.projectRepo.findById(context.projectId) : null;
       const adapter = await this.getAdapter(
         ref.provider,
-        project ? getProjectScopeHints(project) : undefined
+        project ? getProjectScopeHints(project) : undefined,
+        secrets
       );
       const secret = await adapter.getSecret(ref.path, ref.key, ref.version);
       return { value: secret.value, version: secret.version };
     } catch (error) {
-      return { error: error instanceof Error ? error.message : String(error) };
+      const raw = error instanceof Error ? error.message : String(error);
+      return { error: redactSensitiveString(redactExactValues(raw, secrets)) };
     }
   }
 
-  private async getAdapter(provider: string, scopeHints?: string[]): Promise<ISecretManagerAdapter> {
+  private async getAdapter(provider: string, scopeHints?: string[], secrets?: string[]): Promise<ISecretManagerAdapter> {
     const connection = this.connectionRepo.findBestMatchFromHints(provider, scopeHints);
     if (!connection) {
       const metadata = secretManagerRegistry.getMetadata(provider);
@@ -49,6 +54,7 @@ export class SecretResolver {
     }
 
     const credentials = this.secretStore.decryptObject(connection.credentialsEncrypted);
+    if (secrets) collectSecretStrings(credentials, secrets);
     const adapter = secretManagerRegistry.createAdapter(provider, credentials);
     await adapter.connect(credentials);
     return adapter;
