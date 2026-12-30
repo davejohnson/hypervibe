@@ -9,6 +9,8 @@ on:
       - "src/adapters/engine/opentofu/plan-mapping.ts"
       - "src/adapters/engine/opentofu/access-review.ts"
       - "src/adapters/engine/opentofu/engine.ts"
+      - "src/adapters/engine/opentofu/install.ts"
+      - "src/adapters/engine/opentofu/runner.ts"
       - "src/adapters/engine/opentofu/versions.ts"
       - "src/adapters/engine/opentofu/workspace.ts"
       - "src/adapters/engine/opentofu/__tests__/cloud-run-scaling-plan.test.ts"
@@ -41,6 +43,8 @@ on:
       - "src/domain/spec/**"
       - "src/application/__tests__/fixtures/legacy-railway-app-*/**"
       - "tsconfig*.json"
+      - "src/test/opentofu-cache-setup.ts"
+      - "vitest.config.ts"
       - ".github/workflows/go-contract.yml"
       - ".node-version"
       - "package*.json"
@@ -67,14 +71,14 @@ jobs:
           node-version-file: ".node-version"
           cache: npm
       - run: npm ci --ignore-scripts --no-audit --no-fund
-      - run: go -C go vet -tags=integration ./...
+      - run: go -C go vet -tags=integration,opentofu ./...
       - name: Build the TypeScript runtime for compatibility checks
         run: |
           node node_modules/typescript/bin/tsc -p tsconfig.build.json --noCheck --declaration false --declarationMap false --sourceMap false --outDir .build/runtime-source
           cp package.json .build/package.json
           cp -R templates .build/
-      - name: Run Go tests including credential round trips and volume plans
-        run: go -C go test -race -count=1 -tags=integration ./...
+      - name: Run Go tests including native OpenTofu inspection and volume plans
+        run: go -C go test -race -count=1 -tags=integration,opentofu ./...
       - name: Exercise the native executable through both interfaces
         run: |
           go -C go build -o "$RUNNER_TEMP/hypervibe" ./cmd/hypervibe

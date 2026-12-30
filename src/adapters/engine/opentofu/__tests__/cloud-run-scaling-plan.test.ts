@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -7,8 +8,8 @@ import { afterAll, expect, it, vi } from 'vitest';
 import { buildCloudRunConfiguration, gcpEngineBackend, planWithCloudRunRevisionMinimums, type GcpCloudRunServiceInput } from '../../../providers/gcp/tofu/gcp-engine.backend.js';
 import { ensureEngineBinary } from '../install.js';
 import { parseEnginePlan } from '../plan-mapping.js';
-import { runTofu } from '../runner.js';
-import { materializeWorkingDirectory } from '../workspace.js';
+import { runTofu, transferPrivateState } from '../runner.js';
+import { encryptionEnvironment, materializeWorkingDirectory } from '../workspace.js';
 
 type Service = { template: [{ scaling: { min_instance_count?: number; max_instance_count?: number }[] }] };
 type Change = { name: string; change: { actions: string[]; before: Service; after: Service } };
@@ -29,7 +30,10 @@ const email = `runtime@${projectId}.iam.gserviceaccount.com`;
 const serviceId = (name: string) => `projects/${projectId}/locations/${region}/services/${name}`;
 const labels = (name: string) => ({ 'managed-by': 'hypervibe', 'hv-service': name });
 
-const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'hv-cloud-run-scaling-'));
+// The Go integration test owns its private parent until it has inspected
+// the accepted binary plan with this same initialized provider workspace.
+const inspectionParent = process.env.HYPERVIBE_TEST_CLOUD_RUN_DIR;
+const directory = fs.mkdtempSync(path.join(inspectionParent ?? os.tmpdir(), 'hv-cloud-run-scaling-'));
 const server = http.createServer((request, response) => {
   const pathname = new URL(request.url!, 'http://localhost').pathname;
   const service = cases.find(({ name }) => pathname === `/${serviceId(name)}`);
@@ -47,7 +51,11 @@ const server = http.createServer((request, response) => {
     }] },
   }));
 });
-afterAll(() => { server.close(); vi.unstubAllEnvs(); fs.rmSync(directory, { recursive: true, force: true }); });
+afterAll(() => {
+  server.close();
+  vi.unstubAllEnvs();
+  if (!inspectionParent) fs.rmSync(directory, { recursive: true, force: true });
+});
 
 it('converges normalized Cloud Run revision scaling and plans requested limits with the pinned provider', async () => {
   vi.stubEnv('HYPERVIBE_DATA_DIR', directory);
@@ -69,13 +77,21 @@ it('converges normalized Cloud Run revision scaling and plans requested limits w
     provider: 'provider["registry.opentofu.org/hashicorp/google"]', instances: [{ schema_version: 0, attributes: {
       id: serviceId(name), project: projectId, location: region, name, deletion_protection: false, labels: labels(name), terraform_labels: labels(name),
     } }] }));
-  fs.writeFileSync(path.join(work, 'terraform.tfstate'), JSON.stringify({ version: 4, serial: 1, resources }));
+  const prior = inspectionParent ? fs.mkdtempSync(path.join(directory, 'prior-')) : work;
+  const lineage = randomUUID();
+  fs.writeFileSync(path.join(prior, 'terraform.tfstate'), JSON.stringify({ version: 4, serial: 1, lineage, resources }), { mode: 0o600 });
   const initEnv: Record<string, string> = {};
   for (const key of ['TF_CLI_CONFIG_FILE', 'TF_PLUGIN_CACHE_DIR']) if (process.env[key]) initEnv[key] = process.env[key];
   const options = { binary: installed.binary, workingDirectory: work, redact: [], timeoutMs: 300_000 };
   const init = await runTofu({ kind: 'init' }, { ...options, env: initEnv });
   expect(init.exitCode, init.stderr || init.stdout).toBe(0);
-  const env = { GOOGLE_OAUTH_ACCESS_TOKEN: 'synthetic',
+  const encryption = inspectionParent ? encryptionEnvironment(process.env.HYPERVIBE_TEST_CLOUD_RUN_KEY ?? '') : {};
+  if (inspectionParent) {
+    // Use OpenTofu to write the synthetic prior state into an empty, encrypted local backend.
+    expect(await transferPrivateState(installed.binary, { directory: prior, env: {} },
+      { directory: work, env: encryption }, () => true)).toBe(lineage);
+  }
+  const env = { ...encryption, GOOGLE_OAUTH_ACCESS_TOKEN: 'synthetic',
     GCE_METADATA_HOST: '127.0.0.1:1', HTTPS_PROXY: 'http://127.0.0.1:1', HTTP_PROXY: 'http://127.0.0.1:1', NO_PROXY: '127.0.0.1' };
   const planFile = path.join(work, 'scaling.tfplan');
   const decisions: boolean[] = [];
@@ -84,7 +100,7 @@ it('converges normalized Cloud Run revision scaling and plans requested limits w
       configuration = buildCloudRunConfiguration(input);
       fs.writeFileSync(path.join(work, 'cloudrun.tf.json'), JSON.stringify(configuration.files['cloudrun.tf.json']));
     }
-    const plan = await runTofu({ kind: 'plan', out: planFile }, { ...options, env });
+    const plan = await runTofu({ kind: 'plan', out: planFile }, { ...options, env, redact: Object.values(encryption) });
     expect(plan.exitCode, plan.stderr || plan.stdout).toBe(2);
     const shown = await runTofu({ kind: 'show-plan', planFile }, { ...options, env });
     expect(shown.exitCode, shown.stderr).toBe(0);
@@ -103,6 +119,11 @@ it('converges normalized Cloud Run revision scaling and plans requested limits w
       const resources = configuration.resources;
       expect(parsed.changes.map(c => c.address).sort()).toEqual(Object.keys(resources).sort());
       await expect(JSON.stringify({ parsed, resources }, null, 2) + '\n').toMatchFileSnapshot('./fixtures/cloud-run-plan.json');
+      if (inspectionParent) {
+        fs.chmodSync(planFile, 0o600);
+        fs.writeFileSync(path.join(inspectionParent, 'workspace.json'),
+          JSON.stringify({ Binary: installed.binary, Directory: work }), { mode: 0o600, flag: 'wx' });
+      }
     }
     return candidate.resource_changes;
   });

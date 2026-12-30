@@ -20,15 +20,15 @@ import { recordEnginePlan } from '../../.build/runtime-source/application/engine
 
 const input = JSON.parse(readFileSync(0, 'utf8'));
 const { parsed, resources } = JSON.parse(readFileSync(new URL('../../src/adapters/engine/opentofu/__tests__/fixtures/cloud-run-plan.json', import.meta.url), 'utf8'));
-const gcpProjectId = 'synthetic-project';
+const gcpProjectId = input.variant === 'different-project' ? 'other-project' : 'synthetic-project';
 const region = 'us-central1';
 const services = Object.entries({
   default: {}, minimum: { minInstances: 2 }, maximum: { maxInstances: 5 }, capped: { maxInstances: 5 },
   reset: { observedMinInstances: 2 }, port: { port: 9090 }, invoker: { public: true },
 }).map(([name, settings]) => ({
   logicalName: name, resourceName: name, workload: 'web', public: false, ...settings,
-  initialImage: 'us-docker.pkg.dev/synthetic-project/app/web@sha256:' + 'a'.repeat(64),
-  runtimeServiceAccountEmail: 'runtime@synthetic-project.iam.gserviceaccount.com',
+  initialImage: `us-docker.pkg.dev/${gcpProjectId}/app/web@sha256:` + 'a'.repeat(64),
+  runtimeServiceAccountEmail: `runtime@${gcpProjectId}.iam.gserviceaccount.com`,
 }));
 const configuration = gcpEngineBackend.buildConfiguration({ projectId: gcpProjectId, region, services });
 assert.deepEqual(configuration.resources, resources);
@@ -52,8 +52,9 @@ try {
   const planId = randomUUID();
   const file = join(paths.plans, planId + '.tfplan');
   const config = join(paths.plans, planId + '.config.json');
-  // The test inspector reads a synthetic saved file containing value-free observations.
-  writeFileSync(file, JSON.stringify(parsed), { mode: 0o600 });
+  // The native test supplies the matching binary from the pinned provider run.
+  const bytes = input.binaryPlan ? readFileSync(input.binaryPlan) : JSON.stringify(parsed);
+  writeFileSync(file, bytes, { mode: 0o600 });
   writeFileSync(config, JSON.stringify(configuration), { mode: 0o600 });
   const google = gcpEngineBackend.providerRequirements.google;
   const segment = {

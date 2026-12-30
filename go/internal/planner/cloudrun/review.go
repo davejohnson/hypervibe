@@ -24,8 +24,17 @@ type Target struct {
 	Configuration                                  jsontext.Value
 }
 
+const EngineVersion = "1.13.9"
+const GoogleVersion = "8.9.0"
+
+// InspectionScope binds each engine address to its native service name.
+type InspectionScope struct {
+	Project, Region string
+	Services        map[string]string
+}
+
 // Inspect returns parsed, value-free changes for the exact saved plan bytes.
-type Inspect func(context.Context, []byte) (jsontext.Value, error)
+type Inspect func(context.Context, InspectionScope, []byte) (jsontext.Value, error)
 
 type review struct {
 	Kind            string           `json:"kind"`
@@ -110,9 +119,10 @@ func digest(data []byte) string {
 type configuration struct {
 	Files     jsontext.Value `json:"files"`
 	Resources jsontext.Value `json:"resources"`
+	scope     InspectionScope
 }
 
-func (c configuration) matchesServices(t Target) bool {
+func (c *configuration) bindServices(t Target) bool {
 	var files struct {
 		CloudRun struct {
 			Resource struct {
@@ -140,6 +150,13 @@ func (c configuration) matchesServices(t Target) bool {
 		}
 		seen[name] = true
 	}
+	c.scope = InspectionScope{Project: t.GCPProjectID, Region: t.Region, Services: make(map[string]string)}
+	for address, m := range mappings {
+		if !seen[m.Name] {
+			return false
+		}
+		c.scope.Services[address] = t.ServiceIDs[m.Name]
+	}
 	return true
 }
 
@@ -151,7 +168,7 @@ func checkedConfiguration(t Target, config jsontext.Value) (configuration, error
 	var saved configuration
 	order := jsontext.ReorderRawObjects(true)
 	if expected.Format(order) != nil || config.Format(order) != nil || !bytes.Equal(expected, config) ||
-		json.Unmarshal(config, &saved, json.RejectUnknownMembers(true)) != nil || !saved.matchesServices(t) {
+		json.Unmarshal(config, &saved, json.RejectUnknownMembers(true)) != nil || !saved.bindServices(t) {
 		return configuration{}, errors.New("saved Cloud Run configuration does not match target")
 	}
 	return saved, nil
@@ -169,8 +186,8 @@ func (r review) matchesFiles(t Target, file []byte, saved configuration) bool {
 			continue
 		}
 		if s == nil || s.ID != "opentofu:"+t.EnginePlanID || s.Engine != "opentofu" ||
-			s.PlanDigest != planHash || s.ConfigDigest != configHash || s.Version != "1.13.9" ||
-			len(s.Providers) != 1 || s.Providers["hashicorp/google"] != "8.9.0" {
+			s.PlanDigest != planHash || s.ConfigDigest != configHash || s.Version != EngineVersion ||
+			len(s.Providers) != 1 || s.Providers["hashicorp/google"] != GoogleVersion {
 			return false
 		}
 		mutating = true
@@ -253,7 +270,7 @@ func CheckReview(ctx context.Context, t Target, raw, file, config []byte, inspec
 	if inspect == nil || ctx.Err() != nil {
 		return errors.New("cannot inspect saved Cloud Run plan")
 	}
-	parsed, err := inspect(ctx, file)
+	parsed, err := inspect(ctx, saved.scope, file)
 	if err != nil {
 		return errors.New("saved Cloud Run inspection failed")
 	}
