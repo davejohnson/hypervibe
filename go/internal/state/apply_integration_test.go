@@ -81,7 +81,7 @@ func (f *applyFixture) open(t *testing.T) *sql.DB {
 	return db
 }
 
-func (f *applyFixture) approved(t *testing.T, planID string) planner.ApprovedVolumePlan {
+func (f *applyFixture) reviewPlan(t *testing.T, planID string) (planner.VolumePlan, planner.ReviewScope, []string) {
 	t.Helper()
 	var raw []byte
 	var environmentID, name string
@@ -113,6 +113,12 @@ func (f *applyFixture) approved(t *testing.T, planID string) planner.ApprovedVol
 	} else {
 		plan = planner.PlanVolume(t.Context(), "web", target, planner.VolumeBinding{State: planner.Unbound}, absent)
 	}
+	return plan, scope, confirmed
+}
+
+func (f *applyFixture) approved(t *testing.T, planID string) planner.ApprovedVolumePlan {
+	t.Helper()
+	plan, scope, confirmed := f.reviewPlan(t, planID)
 	review, err := plan.Review(scope)
 	if err != nil {
 		t.Fatal(err)

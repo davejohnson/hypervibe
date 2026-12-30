@@ -22,29 +22,54 @@ function seed(runs) {
   const environmentId = environments.importRecorded({ projectId, name: 'staging' }).id;
   const other = environments.importRecorded({ projectId, name: 'other' }).id;
   const provider = 'fixture';
-  const environmentSpec = { hosting: { provider }, services: { web: { workloadKind: 'web', volume: { mountPath: '/data' } } } };
+  const service = input.review === 'redacted' ? 'github_pat_example' : 'web';
+  const environmentSpec = { hosting: { provider }, services: { [service]: { workloadKind: 'web', volume: { mountPath: '/data' } } } };
   new ProjectSpecRepository().insert(projectId, 1, { environments: { staging: environmentSpec, other: environmentSpec } });
   function plan(environmentId, name, staged = false) {
     const target = { projectId: 'native-project', environmentId: name, serviceId: 'service-1', mountPath: '/data' };
+    if (input.review && input.review !== 'unscoped') target.instanceScope = { accountId: 'account' };
     const web = { provider, target, observation: { state: 'absent' } };
+    const finalize = !staged && input.review === 'finalize';
+    const binding = { provider, target, state: 'identified', externalId: 'disk-1' };
+    if (finalize) web.observation = { state: 'present', externalId: binding.externalId, pendingDeletion: false };
     if (staged) {
       web.components = ['filesystem', 'network'].map(key => ({
         component: { key, description: key, dependsOn: [], operation: 'create', billable: true },
         observation: { state: 'absent' },
       }));
     }
-    const observed = { serviceVolumes: { web } };
-    const { actions } = planServiceVolumes({ environment: null, environmentSpec, observed });
-    assert.equal(actions[0].type, 'create');
+    const observed = { serviceVolumes: { [service]: web } };
+    const environment = finalize ? { platformBindings: { serviceVolumes: { web: binding } } } : null;
+    const { actions } = planServiceVolumes({ environment, environmentSpec, observed });
+    assert.equal(actions[0].type, finalize ? 'update' : 'create');
     const run = runs.create({ projectId, environmentId, type: 'plan', plan: {
       kind: 'hv_plan', scope: 'service-volumes', environmentName: name,
       specRevision: 1, observedFingerprint: 'state-1', actions,
+      ...(input.review ? { unmanaged: [{ kind: 'service', name: 'legacy' }], warnings: ['Storage for café <web> & "worker"'] } : {}),
     } });
     runs.updateStatus(run.id, 'succeeded');
     return run.id;
   }
   return { projectId, environmentId, first: plan(environmentId, 'staging'), second: plan(environmentId, 'staging'),
     other, independent: plan(other, 'other'), staged: plan(environmentId, 'staging', true) };
+}
+
+async function approve(runs, fixture) {
+  const { LocalReviewCatalog } = await import('../../.build/runtime-source/adapters/storage/local-review-catalog.js');
+  const { browserApprovedRunActions } = await import('../../.build/runtime-source/application/browser-approved-run.js');
+  const catalog = new LocalReviewCatalog();
+  for (const id of [fixture.first, fixture.staged]) {
+    const item = catalog.get(id);
+    assert.equal(item.status, 'Awaiting approval');
+    catalog.approve(id, item.approval.digest);
+    const run = runs.findById(id);
+    const confirmed = browserApprovedRunActions(run, fixture.projectId);
+    if (input.review === 'redacted') {
+      assert.deepEqual(confirmed, ['volume:[redacted]']);
+      break;
+    }
+    assert.deepEqual(confirmed, run.plan.actions.map(action => action.id));
+  }
 }
 
 function inspect(runs) {
@@ -77,7 +102,9 @@ try {
   const runs = new RunRepository();
   const operations = { seed, reserve, inspect };
   assert.ok(Object.hasOwn(operations, input.operation));
-  process.stdout.write(JSON.stringify(operations[input.operation](runs)));
+  const result = operations[input.operation](runs);
+  if (input.operation === 'seed' && input.review) await approve(runs, result);
+  process.stdout.write(JSON.stringify(result));
 } finally {
   SqliteAdapter.resetInstance();
 }

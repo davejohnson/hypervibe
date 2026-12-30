@@ -25,6 +25,7 @@ Check mistakes that span different boundaries.
 | An unknown observation becomes permission to create | Require positive evidence of absence before admitting a create action | Replay a timeout beside a confirmed absence and count planned actions and writes |
 | A proposed disk unlocks its attachment | Only a verified prerequisite can satisfy a dependency | Compare the exact lookups and actions before and after the disk is bound |
 | An unchanged action ID carries approval to a different change | Compare the complete plan and the exact confirmations | Change the billing flag or a prerequisite while keeping the attachment ID |
+| An agent reuses a browser approval after the plan changed | Check the native plan digest, owner, age and attempt history | Edit a warning outside the action list, swap profiles and try the same approval after a stop |
 | Two clients start the same approved work | Reserve one attempt in the shared runs table and check ownership at completion | Race separate connections and replay late results |
 | A worker stops after making part of a change | Save intent before releasing a step and commit the last result with the run status | Exit a worker at three points and retry the same plan from both runtimes |
 
@@ -227,12 +228,36 @@ It accepts the exact set of confirmed changes in any order. Extra, duplicate
 or missing confirmations return no work. A no-op needs no approval lookup.
 Only the original approved changes can be returned.
 
-The [approval cases](../../go/internal/planner/approval_test.go) use an
+The [planner cases](../../go/internal/planner/approval_test.go) use an
 in-memory reader. The [comparison](../../test/runtime/volume-plan.mjs)
-records synthetic approvals in a temporary SQLite database with the
+checks synthetic approvals with the
 [TypeScript review store](../../src/adapters/storage/review-authorization.ts).
-The comparison covers decisions only. Go has no live approval reader or
-provider executor.
+
+### Reading browser approvals
+
+The [Go reader](../../go/internal/state/volume_approval.go) takes one
+private snapshot of the saved plan and the local review journal. It checks
+the project and environment, the current revision, the 24-hour review
+period and the browser's digest of the complete native plan. The journal
+must identify the owning project. A display report alone cannot grant
+approval. Any previous attempt retires browser consent, including a stop
+before the first step.
+
+The [decoder](../../go/internal/planner/saved_review.go) supports one
+mount with an explicit account ID, either a create, local finalization
+of an acknowledged disk or a set of independent component changes.
+Redacted confirmation IDs, missing account evidence, unrepresented
+prerequisites and unknown fields stop the read. The accepted JSON has
+fixed keys that sort identically in both runtimes. Extend the digest
+comparison tests before accepting more fields.
+
+The [integration cases](../../go/internal/state/volume_approval_integration_test.go)
+use the [browser catalog](../../src/adapters/storage/local-review-catalog.ts)
+to approve disposable plans. Go checks consent again at reservation and
+before releasing each action. The writer reads the plan through its SQLite
+transaction and copies only the separate journal. The test provider supplies
+an account ID. Current Railway volume targets omit it and remain outside
+this Go path. TypeScript still handles installed clients and provider writes.
 
 ### Reserving an apply attempt
 
@@ -317,6 +342,7 @@ With repository dependencies and the candidate built, run
 ```sh
 node node_modules/typescript/bin/tsc -p tsconfig.build.json --noCheck --declaration false --declarationMap false --sourceMap false --outDir .build/runtime-source
 cp package.json .build/package.json
+cp -R templates .build/
 go -C go test -race -count=1 -tags=integration ./...
 node test/runtime/sqlite.mjs .build/hypervibe
 node test/runtime/project.mjs .build/hypervibe

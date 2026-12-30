@@ -41,6 +41,7 @@ type applyDocument struct {
 type applyAttempt struct {
 	db       *sql.DB
 	scope    planner.ReviewScope
+	browser  bool
 	id       string
 	document string
 	started  string
@@ -75,19 +76,28 @@ func ReserveVolumeApply(ctx context.Context, db *sql.DB, approved planner.Approv
 	if err := checkHistory(ctx, tx); err != nil {
 		return ApplyClaim{}, fmt.Errorf("check apply schema: %w", err)
 	}
-	name, err := savedVolumePlan(ctx, tx, scope)
+	plan, err := savedVolumePlan(ctx, tx, scope)
 	if err != nil {
 		return ApplyClaim{}, err
 	}
-	if err := checkApplyConflicts(ctx, tx, db, scope, name); err != nil {
+	if err := checkApplyConflicts(ctx, tx, db, scope, plan.EnvironmentName); err != nil {
 		return ApplyClaim{}, err
+	}
+	browser := approved.RequiresBrowserApproval()
+	if browser {
+		if err := checkUnusedConsent(ctx, tx, scope.PlanID); err != nil {
+			return ApplyClaim{}, err
+		}
+		if err := recheckConsent(ctx, tx, scope, plan); err != nil {
+			return ApplyClaim{}, err
+		}
 	}
 
 	id, err := uuid.NewRandom()
 	if err != nil {
 		return ApplyClaim{}, fmt.Errorf("allocate apply ID: %w", err)
 	}
-	doc := applyDocument{PlanID: scope.PlanID, EnvironmentName: name, SpecRevision: scope.SpecRevision,
+	doc := applyDocument{PlanID: scope.PlanID, EnvironmentName: plan.EnvironmentName, SpecRevision: scope.SpecRevision,
 		LockEnvironmentIDs: []string{scope.EnvironmentID}}
 	doc.Owner.PID = os.Getpid()
 	doc.Owner.Host, err = os.Hostname()
@@ -121,7 +131,7 @@ func ReserveVolumeApply(ctx context.Context, db *sql.DB, approved planner.Approv
 		return ApplyClaim{}, fmt.Errorf("commit apply reservation: %w", err)
 	}
 	return ApplyClaim{
-		applyAttempt: applyAttempt{db: db, scope: scope, id: id.String(), document: string(raw), started: now},
+		applyAttempt: applyAttempt{db: db, scope: scope, browser: browser, id: id.String(), document: string(raw), started: now},
 		spent:        new(atomic.Bool), remaining: changes,
 	}, nil
 }
@@ -134,43 +144,43 @@ type storedVolumePlan struct {
 	SpecRevision        int64          `json:"specRevision"`
 	LockEnvironmentIDs  jsontext.Value `json:"lockEnvironmentIds"`
 	LockResourceKeys    jsontext.Value `json:"lockResourceKeys"`
-	hash                [sha256.Size]byte
+	raw                 []byte
+	created             string
 	latest              int64
 }
 
 func readVolumePlan(ctx context.Context, tx *sql.Tx, projectID, environmentID, planID string) (storedVolumePlan, error) {
 	var name string
-	var raw []byte
 	var doc storedVolumePlan
 	err := tx.QueryRowContext(ctx, `
-		SELECT e.name, r.plan, (SELECT max(revision) FROM project_specs WHERE project_id = r.project_id)
-		FROM runs r JOIN environments e ON e.id = r.environment_id AND e.project_id = r.project_id
+		SELECT e.name, r.plan, r.created_at, (SELECT max(revision) FROM project_specs WHERE project_id = r.project_id)
+		FROM runs r JOIN projects p ON p.id = r.project_id
+		JOIN environments e ON e.id = r.environment_id AND e.project_id = p.id
 		WHERE r.id = ? AND r.project_id = ? AND r.environment_id = ?
 		  AND r.type = 'plan' AND r.status = 'succeeded' AND typeof(r.plan) = 'text'
 		  AND EXISTS (SELECT 1 FROM schema_migrations WHERE version = 13)`,
-		planID, projectID, environmentID).Scan(&name, &raw, &doc.latest)
+		planID, projectID, environmentID).Scan(&name, &doc.raw, &doc.created, &doc.latest)
 	if err != nil {
 		return storedVolumePlan{}, fmt.Errorf("check saved volume plan: %w", err)
 	}
-	if json.Unmarshal(raw, &doc) != nil || doc.Kind != "hv_plan" || doc.Scope != "service-volumes" ||
+	if json.Unmarshal(doc.raw, &doc) != nil || doc.Kind != "hv_plan" || doc.Scope != "service-volumes" ||
 		doc.EnvironmentName != name || doc.SpecRevision < 1 || doc.SpecRevision > doc.latest ||
 		len(doc.LockEnvironmentIDs) != 0 || len(doc.LockResourceKeys) != 0 {
 		return storedVolumePlan{}, errors.New("invalid saved volume plan or unsupported locks")
 	}
-	doc.hash = sha256.Sum256(raw)
 	return doc, nil
 }
 
-func savedVolumePlan(ctx context.Context, tx *sql.Tx, scope planner.ReviewScope) (string, error) {
+func savedVolumePlan(ctx context.Context, tx *sql.Tx, scope planner.ReviewScope) (storedVolumePlan, error) {
 	doc, err := readVolumePlan(ctx, tx, scope.ProjectID, scope.EnvironmentID, scope.PlanID)
 	if err != nil {
-		return "", err
+		return storedVolumePlan{}, err
 	}
-	if doc.hash != scope.SavedPlanHash || doc.SpecRevision != scope.SpecRevision ||
+	if sha256.Sum256(doc.raw) != scope.SavedPlanHash || doc.SpecRevision != scope.SpecRevision ||
 		doc.latest != scope.SpecRevision || doc.ObservedFingerprint != scope.StateRevision {
-		return "", errors.New("saved volume plan changed")
+		return storedVolumePlan{}, errors.New("saved volume plan changed")
 	}
-	return doc.EnvironmentName, nil
+	return doc, nil
 }
 
 func checkApplyConflicts(ctx context.Context, tx *sql.Tx, db *sql.DB, scope planner.ReviewScope, name string) error {
