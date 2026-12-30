@@ -21,9 +21,9 @@ import (
 )
 
 type applyFixture struct {
-	ProjectID, EnvironmentID, First, Second, Other, Independent string
-	dir                                                         string
-	db                                                          *sql.DB
+	ProjectID, EnvironmentID, First, Second, Other, Independent, Staged string
+	dir                                                                 string
+	db                                                                  *sql.DB
 }
 
 func (f *applyFixture) typescript(t *testing.T, request, reply any) {
@@ -85,22 +85,40 @@ func (f *applyFixture) approved(t *testing.T, planID string) planner.ApprovedVol
 	t.Helper()
 	var raw []byte
 	var environmentID, name string
-	if err := f.db.QueryRow("SELECT plan, environment_id, json_extract(plan, '$.environmentName') FROM runs WHERE id = ?", planID).Scan(&raw, &environmentID, &name); err != nil {
+	var revision int64
+	if err := f.db.QueryRow("SELECT plan, environment_id, json_extract(plan, '$.environmentName'), json_extract(plan, '$.specRevision') FROM runs WHERE id = ?", planID).Scan(&raw, &environmentID, &name, &revision); err != nil {
 		t.Fatal(err)
 	}
 	scope := planner.ReviewScope{PlanID: planID, ProjectID: f.ProjectID, EnvironmentID: environmentID,
-		AccountID: "account", SpecRevision: 1, StateRevision: "state-1", SavedPlanHash: sha256.Sum256(raw)}
+		AccountID: "account", SpecRevision: revision, StateRevision: "state-1", SavedPlanHash: sha256.Sum256(raw)}
 	target := planner.VolumeTarget{Provider: "fixture", ProjectID: "native-project", EnvironmentID: name, ServiceID: "service-1", MountPath: "/data"}
-	plan := planner.PlanVolume(t.Context(), "web", target, planner.VolumeBinding{State: planner.Unbound},
-		func(_ context.Context, target planner.VolumeTarget, _ string) (planner.VolumeObservation, error) {
-			return target.Absent(), nil
-		})
+	absent := func(_ context.Context, target planner.VolumeTarget, _ string) (planner.VolumeObservation, error) {
+		return target.Absent(), nil
+	}
+	var plan planner.VolumePlan
+	confirmed := []string{"volume:web"}
+	if planID == f.Staged {
+		var components []planner.VolumeComponent
+		bindings := map[string]planner.VolumeBinding{}
+		for _, key := range []string{"filesystem", "network"} {
+			components = append(components, planner.VolumeComponent{Key: key, Description: key, DependsOn: []string{}, Operation: planner.CreateVolume, Billable: new(true)})
+			bindings[key] = planner.VolumeBinding{State: planner.Unbound}
+		}
+		var err error
+		plan, err = planner.PlanVolumeComponents(t.Context(), "web", target, components, bindings, absent)
+		if err != nil {
+			t.Fatal(err)
+		}
+		confirmed = []string{"volume:web:filesystem", "volume:web:network"}
+	} else {
+		plan = planner.PlanVolume(t.Context(), "web", target, planner.VolumeBinding{State: planner.Unbound}, absent)
+	}
 	review, err := plan.Review(scope)
 	if err != nil {
 		t.Fatal(err)
 	}
 	approved, err := plan.CheckApproval(t.Context(), scope, func(context.Context, planner.ReviewScope) (planner.VolumeReview, []string, error) {
-		return review, []string{"volume:web"}, nil
+		return review, confirmed, nil
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -108,13 +126,14 @@ func (f *applyFixture) approved(t *testing.T, planID string) planner.ApprovedVol
 	return approved
 }
 
-func requireConflict(t *testing.T, db *sql.DB, approved planner.ApprovedVolumePlan, reason, id string) {
+func requireConflict(t *testing.T, db *sql.DB, approved planner.ApprovedVolumePlan, reason, id string) *state.ApplyConflict {
 	t.Helper()
 	claim, err := state.ReserveVolumeApply(t.Context(), db, approved)
 	var conflict *state.ApplyConflict
 	if !errors.As(err, &conflict) || conflict.Reason != reason || conflict.RunID != id || claim.ID() != "" {
 		t.Fatalf("got claim %q, error %+v, want %s for %s", claim.ID(), err, reason, id)
 	}
+	return conflict
 }
 
 func claimApply(t *testing.T, db *sql.DB, approved planner.ApprovedVolumePlan) state.ApplyClaim {
@@ -124,6 +143,22 @@ func claimApply(t *testing.T, db *sql.DB, approved planner.ApprovedVolumePlan) s
 		t.Fatalf("expected one apply claim: %v", err)
 	}
 	return claim
+}
+
+func beginStep(t *testing.T, claim state.ApplyClaim) state.ApplyStep {
+	t.Helper()
+	step, err := claim.Begin(t.Context())
+	if err != nil || step.Action().ID == "" {
+		t.Fatalf("expected approved step: %v", err)
+	}
+	return step
+}
+
+func finishLast(t *testing.T, step state.ApplyStep, outcome state.ApplyOutcome) {
+	t.Helper()
+	if next, err := step.Finish(t.Context(), outcome); err != nil || next != nil {
+		t.Fatalf("expected terminal result, more work = %v, error = %v", next != nil, err)
+	}
 }
 
 func TestApplyReservationAcrossRuntimes(t *testing.T) {
@@ -139,10 +174,13 @@ func TestApplyReservationAcrossRuntimes(t *testing.T) {
 		}
 	}
 	verify("plan_in_progress")
-	requireConflict(t, f.db, second, "environment_in_progress", claim.ID())
-	if err := claim.Finish(t.Context(), state.ApplySucceeded); err != nil {
-		t.Fatal(err)
+	live := requireConflict(t, f.db, first, "plan_in_progress", claim.ID())
+	if live.MarkInterrupted(t.Context()) == nil {
+		t.Fatal("closed a live owner's attempt")
 	}
+	requireConflict(t, f.db, second, "environment_in_progress", claim.ID())
+	finishLast(t, beginStep(t, claim), state.ApplySucceeded)
+	f.checkSteps(t, claim.ID(), "succeeded", false, "volume:web pending", "volume:web success")
 	verify("already_applied")
 	requireConflict(t, f.open(t), first, "already_applied", claim.ID())
 
@@ -196,9 +234,36 @@ func TestApplyRaceHasOneOwnerAndOneCompletion(t *testing.T) {
 		}
 	}
 
+	starts := make(chan state.ApplyStep, workers)
+	for range workers {
+		go func() {
+			step, err := winner.Begin(t.Context())
+			if (err == nil) != (step.Action().ID == "volume:web") {
+				t.Errorf("inconsistent step after competing starts: %v", err)
+			}
+			starts <- step
+		}()
+	}
+	var step state.ApplyStep
+	started := 0
+	for range workers {
+		if s := <-starts; s.Action().ID != "" {
+			started++
+			step = s
+		}
+	}
+	if started != 1 {
+		t.Fatalf("%d starts accepted", started)
+	}
 	completions := make(chan error, workers)
 	for range workers {
-		go func() { completions <- winner.Finish(t.Context(), state.ApplySucceeded) }()
+		go func() {
+			next, err := step.Finish(t.Context(), state.ApplySucceeded)
+			if next != nil {
+				t.Error("last step released extra work")
+			}
+			completions <- err
+		}()
 	}
 	accepted := 0
 	for range workers {
@@ -209,7 +274,7 @@ func TestApplyRaceHasOneOwnerAndOneCompletion(t *testing.T) {
 	if accepted != 1 {
 		t.Fatalf("%d completions accepted", accepted)
 	}
-	if err := winner.Finish(t.Context(), state.ApplyFailed); err == nil {
+	if _, err := step.Finish(t.Context(), state.ApplyNoEffect); err == nil {
 		t.Fatal("late failure overwrote success")
 	}
 	var count int
@@ -230,8 +295,11 @@ func TestApplyRespectsAdditionalEnvironmentLocks(t *testing.T) {
 	if held.Reason != "reserved" {
 		t.Fatal(held)
 	}
-	requireConflict(t, f.db, f.approved(t, f.Independent), "plan_in_progress", held.ID)
-	requireConflict(t, f.db, f.approved(t, f.First), "environment_in_progress", held.ID)
+	extra := requireConflict(t, f.db, f.approved(t, f.Independent), "plan_in_progress", held.ID)
+	other := requireConflict(t, f.db, f.approved(t, f.First), "environment_in_progress", held.ID)
+	if extra.MarkInterrupted(t.Context()) == nil || other.MarkInterrupted(t.Context()) == nil {
+		t.Fatal("recovery released another environment's lock")
+	}
 }
 
 func TestApplyRetryPreservesEarlierAttempts(t *testing.T) {
@@ -239,20 +307,15 @@ func TestApplyRetryPreservesEarlierAttempts(t *testing.T) {
 	approved := f.approved(t, f.First)
 	first := claimApply(t, f.db, approved)
 	independent := claimApply(t, f.db, f.approved(t, f.Independent))
-	if err := independent.Finish(t.Context(), state.ApplySucceeded); err != nil {
-		t.Fatal(err)
-	}
-	if err := first.Finish(t.Context(), state.ApplyFailed); err != nil {
-		t.Fatal(err)
-	}
+	finishLast(t, beginStep(t, independent), state.ApplySucceeded)
+	step := beginStep(t, first)
+	finishLast(t, step, state.ApplyNoEffect)
 	second := claimApply(t, f.db, approved)
-	if first.ID() == second.ID() || first.Finish(t.Context(), state.ApplySucceeded) == nil {
+	if _, err := step.Finish(t.Context(), state.ApplySucceeded); first.ID() == second.ID() || err == nil {
 		t.Fatal("late success accepted after a retry")
 	}
 	requireConflict(t, f.db, approved, "plan_in_progress", second.ID())
-	if err := second.Finish(t.Context(), state.ApplyInterrupted); err != nil {
-		t.Fatal(err)
-	}
+	finishLast(t, beginStep(t, second), state.ApplyInterrupted)
 	requireConflict(t, f.db, approved, "outcome_unknown", second.ID())
 	var retry struct{ Reason, ID string }
 	f.typescript(t, map[string]any{"operation": "reserve", "id": f.First}, &retry)
@@ -272,10 +335,11 @@ func TestApplyLostClaimCannotComplete(t *testing.T) {
 	f := newApplyFixture(t)
 	approved := f.approved(t, f.First)
 	claim := claimApply(t, f.db, approved)
+	step := beginStep(t, claim)
 	if _, err := f.db.Exec("UPDATE runs SET plan = json_set(plan, '$.owner.host', 'other-host') WHERE id = ?", claim.ID()); err != nil {
 		t.Fatal(err)
 	}
-	if claim.Finish(t.Context(), state.ApplySucceeded) == nil {
+	if _, err := step.Finish(t.Context(), state.ApplySucceeded); err == nil {
 		t.Fatal("a stale owner completed another worker's attempt")
 	}
 	requireConflict(t, f.db, approved, "plan_in_progress", claim.ID())
@@ -324,9 +388,7 @@ func TestApplySuccessWithConflictingScopeStillPreventsReplay(t *testing.T) {
 	f := newApplyFixture(t)
 	approved := f.approved(t, f.First)
 	claim := claimApply(t, f.db, approved)
-	if err := claim.Finish(t.Context(), state.ApplySucceeded); err != nil {
-		t.Fatal(err)
-	}
+	finishLast(t, beginStep(t, claim), state.ApplySucceeded)
 	if _, err := f.db.Exec("UPDATE runs SET environment_id = ? WHERE id = ?", f.Other, claim.ID()); err != nil {
 		t.Fatal(err)
 	}
@@ -377,7 +439,11 @@ func TestApplyCancellationCannotClaimOrFinish(t *testing.T) {
 		t.Fatal("cancelled attempt acquired work")
 	}
 	claim := claimApply(t, f.db, approved)
-	if err := claim.Finish(ctx, state.ApplySucceeded); !errors.Is(err, context.Canceled) {
+	if step, err := claim.Begin(ctx); !errors.Is(err, context.Canceled) || step.Action().ID != "" {
+		t.Fatalf("cancelled attempt started work: %v", err)
+	}
+	step := beginStep(t, claim)
+	if _, err := step.Finish(ctx, state.ApplySucceeded); !errors.Is(err, context.Canceled) {
 		t.Fatalf("expected cancellation, got %v", err)
 	}
 	requireConflict(t, f.db, approved, "plan_in_progress", claim.ID())

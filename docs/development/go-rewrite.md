@@ -26,9 +26,10 @@ Check mistakes that span different boundaries.
 | A proposed disk unlocks its attachment | Only a verified prerequisite can satisfy a dependency | Compare the exact lookups and actions before and after the disk is bound |
 | An unchanged action ID carries approval to a different change | Compare the complete plan and the exact confirmations | Change the billing flag or a prerequisite while keeping the attachment ID |
 | Two clients start the same approved work | Reserve one attempt in the shared runs table and check ownership at completion | Race separate connections and replay late results |
+| A worker stops after making part of a change | Save intent before releasing a step and commit the last result with the run status | Exit a worker at three points and retry the same plan from both runtimes |
 
 The first two cases run against both the packaged runtime and the Go candidate.
-The remaining cases compare the volume planners, approval checks and apply reservations.
+The remaining cases compare volume planning, approvals, reservations and recovery.
 Reassess the design if the same mistakes still pass, or preventing one
 requires editing both interfaces.
 
@@ -239,20 +240,44 @@ The [Go reservation](../../go/internal/state/apply.go) takes an approved
 volume plan and a SQLite writer supplied only by tests. Inside one immediate
 transaction it checks the exact saved plan bytes, scope, current spec revision
 and existing attempts, then verifies the stored owner before returning a claim.
-The CLI and MCP server still open no writable database.
-
-Only the current owner can finish a running attempt. A successful plan cannot
-run again. A known failure permits a new attempt under the existing review
-rules. An interruption or pending volume outcome requires a fresh plan.
-An old worker cannot finish a later attempt. Go leaves a running record
-alone even when its owner appears to be gone.
+The CLI and MCP server still open no writable database. Keep raw snapshot
+reads in a separate process from an open SQLite writer. Closing a raw file
+can release the writer's POSIX locks. A future combined runtime must read
+through its SQLite connection while it owns a writer.
 
 The [race tests](../../go/internal/state/apply_integration_test.go) use
 [temporary databases created by TypeScript](../../test/runtime/apply-reservation.mjs).
-They cover simultaneous requests, cancellation, lost ownership, extra
-environment locks and retries from either runtime. They test local
-reservations only. Provider effects and recovery after a live write
-still need separate verification.
+They cover competing requests, cancellation, lost ownership, extra environment
+locks and retries from either runtime.
+
+### Recording steps and recovering interrupted applies
+
+The [Go step writer](../../go/internal/state/apply_receipts.go) checks the
+saved plan again and commits a pending receipt before returning each approved
+change in order. Only that step can record its result. Each write checks the
+original owner and the exact receipt history. A success releases the next
+change or completes the attempt in the same transaction.
+
+A stop before starting work or a confirmed failure with no effects allows
+another attempt. If an earlier change succeeded, stopping or failing leaves
+the Go run pending. TypeScript can record that same history as failed or
+blocked. Both runtimes inspect the receipts before retrying. A successful
+step or an unresolved write prevents reuse of the volume plan. Check the
+environment and plan again.
+
+Reservation alone never closes another worker's run in Go. The
+[recovery operation](../../go/internal/state/apply_recovery.go) accepts only
+a volume conflict in the same project and environment. A newer plan can
+identify a stopped worker after a spec edit. Go checks the original plan's
+scope and revision, confirms that the recorded local process has exited
+and verifies that ownership and receipts are unchanged. It keeps the
+receipts and uses the existing TypeScript interruption marker.
+
+The [crash tests](../../go/internal/state/apply_receipts_integration_test.go)
+exit a worker after a first success, after starting another step and after
+the last success. Go and TypeScript read the resulting SQLite history.
+All outcomes are synthetic. A receipt records the worker's report. It cannot
+establish what a provider actually did. No live writes have been tested.
 
 ## Check both interfaces
 
