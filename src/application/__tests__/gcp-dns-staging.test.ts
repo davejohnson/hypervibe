@@ -17,6 +17,7 @@ import * as preparation from '../../domain/services/cloud-prepare.js';
 import * as dnsConnections from '../../adapters/dns-observation/connections.js';
 import type { EngineContext } from '../infrastructure-engine.js';
 import { domainEngineKey } from '../../adapters/providers/gcp/tofu/gcp-engine.backend.js';
+import { googleFrontendName } from '../../adapters/providers/gcp/tofu/gcp-https-load-balancer.js';
 import { projectSpecSchema } from '../../domain/spec/spec.schema.js';
 import { CloudRunAdapter } from '../../adapters/providers/gcp/cloudrun.adapter.js';
 import { OpenTofuEngine } from '../../adapters/engine/opentofu/engine.js';
@@ -114,6 +115,101 @@ function fixture(options: { owned?: boolean; mapping?: boolean; apiMapping?: boo
   }));
   return { ctx, project, environment, spec, prepare, engine, inspect, requests, mapping };
 }
+
+it('keeps a retained Cloud Run hostname out of retirement during private verification', async () => {
+  const f = fixture({ owned: true, mapping: true, remove: true });
+  const env = f.spec.environments.staging;
+  if (!env?.services.web) throw new Error('missing private web fixture');
+  env.services.web.public = false;
+  env.googleHttpsLoadBalancer = { hostname: 'app.example.com', service: 'web',
+    dns: { provider: 'aws', zone: { id: 'Z123456', name: 'example.com', accountId: '123456789012' } } };
+  vi.spyOn(preparation, 'isCloudPreparedForHttps').mockReturnValue(true);
+  const result = await planInfrastructureEngine(f.ctx, { ...f, environmentName: 'staging', specRevision: 1 });
+  expect(f.prepare).not.toHaveBeenCalled();
+  expect(result).toHaveProperty('blocked');
+  expect(f.engine).not.toHaveBeenCalled();
+});
+
+function privateFrontend() {
+  const f = fixture();
+  const env = f.spec.environments.staging;
+  if (!env?.services.web || !env.dns) throw new Error('missing web and zone fixture');
+  const hostname = 'app.example.com';
+  env.services.web.public = false;
+  env.googleHttpsLoadBalancer = { hostname, service: 'web', dns: env.dns, redirectHttp: true };
+  delete env.domain;
+  delete env.dns;
+  vi.spyOn(preparation, 'isCloudPreparedForHttps').mockReturnValue(true);
+  const id = 'projects/demo-project/locations/global/dnsAuthorizations/' + googleFrontendName(f.environment.id, hostname);
+  const proof = { name: '_acme-challenge_a123.' + hostname + '.', type: 'CNAME', data: 'proof.authorize.certificatemanager.goog.' };
+  const saved = { address: frontend.authorizationAddress, mode: 'managed', values: { id, dns_resource_record: [{ ...proof }] } };
+  const live = { authorized: true, certificate: false, listener: false, redirect: false, malformed: false };
+  const resources = [saved];
+  f.inspect.mockImplementation(async params => ({ ok: true, present: true,
+    value: params.project({ format_version: '1.0', values: { root_module: { resources } } }),
+  }));
+  const original = fetch;
+  vi.stubGlobal('fetch', async (input: string | URL | Request, init?: RequestInit) => {
+    const url = String(input);
+    if (url.includes('/dnsAuthorizations/') && live.authorized) {
+      return Response.json({ name: id, domain: hostname, type: 'PER_PROJECT_RECORD', dnsResourceRecord: proof });
+    }
+    if (url.includes('/forwardingRules/') && live.malformed) return Response.json(null);
+    if (url.includes('/forwardingRules/') && url.endsWith('-http') && live.redirect) return Response.json({});
+    if ((url.includes('/certificates/') && live.certificate) || (url.includes('/forwardingRules/') && live.listener)) return Response.json({});
+    return original(input, init);
+  });
+  const plan = () => planInfrastructureEngine(f.ctx, { ...f, environmentName: 'staging', specRevision: 1 });
+  return { ...f, live, resources, saved, proof, plan };
+}
+
+it('returns the owned verification CNAME while private without writing DNS or opening a listener', async () => {
+  const f = privateFrontend();
+  const result = await f.plan();
+  expect(result).toMatchObject({ customDomains: [{ name: 'app.example.com', status: 'pending',
+    verificationRecord: { name: '_acme-challenge_a123.app.example.com', type: 'CNAME', value: 'proof.authorize.certificatemanager.goog' } }] });
+  expect(f.prepare).not.toHaveBeenCalled();
+  const config = f.engine.mock.calls.at(-1)?.[0].configuration;
+  expect(config?.resources).toHaveProperty([frontend.authorizationAddress]);
+  expect(config?.resources).not.toHaveProperty(['google_certificate_manager_certificate.https']);
+  expect(config?.resources).not.toHaveProperty(['google_compute_global_forwarding_rule.https']);
+});
+
+it.each(['changed-proof', 'certificate', 'listener', 'lost-authorization', 'retained-redirect', 'redirect', 'malformed'] as const)(
+  'blocks private preparation on conflicting Google state (%s)', async conflict => {
+    const f = privateFrontend();
+    if (conflict === 'changed-proof') f.proof.data = 'other.authorize.certificatemanager.goog.';
+    if (conflict === 'certificate') f.live.certificate = true;
+    if (conflict === 'listener') f.live.listener = true;
+    if (conflict === 'redirect') f.live.redirect = true;
+    if (conflict === 'malformed') f.live.malformed = true;
+    if (conflict === 'lost-authorization') f.live.authorized = false;
+    if (conflict === 'retained-redirect') f.resources.push({ ...f.saved, address: 'google_compute_global_forwarding_rule.http_redirect' });
+    expect(await f.plan()).toHaveProperty('blocked');
+    expect(f.prepare).not.toHaveBeenCalled();
+    expect(f.engine).not.toHaveBeenCalled();
+  });
+
+it.each([true, false])('rechecks private authorization before applying the saved plan (listener appeared: %s)', async appeared => {
+  const f = privateFrontend();
+  f.resources.length = 0;
+  f.live.authorized = false;
+  const plan = await f.plan();
+  if ('blocked' in plan) throw new Error(plan.blocked.join(' '));
+  expect(plan.confirmActions).toContain('google-https:app.example.com');
+  f.live.listener = appeared;
+  const mutate = vi.spyOn(OpenTofuEngine.prototype, 'apply').mockResolvedValue({
+    outcomes: { [frontend.authorizationAddress]: 'not_started' }, diagnostics: ['simulated provider refusal'],
+  });
+  const result = await applyInfrastructureEngine(f.ctx, { ...f, specRevision: 1, planId: plan.planRunId, confirmActions: plan.confirmActions });
+  expect(result).toMatchObject({ kind: 'executed', result: { success: false } });
+  expect(mutate).toHaveBeenCalledTimes(appeared ? 0 : 1);
+  if (!appeared) {
+    const environment = f.ctx.repos.environments.findById(f.environment.id);
+    expect(environment?.platformBindings.engine).toMatchObject({ httpsFrontend: { dnsPublication: 'unstarted' } });
+  }
+  expect(f.prepare).not.toHaveBeenCalled();
+});
 
 it.each(['authorize', 'certificate', 'serve'] as const)('renders only the Google frontend resources reviewed for %s', async phase => {
   const f = fixture();

@@ -1325,7 +1325,8 @@ export function buildCloudRunConfiguration(given: GcpCloudRunEngineInput): Engin
   };
   if (input.httpsLoadBalancer || input.retiredHttpsLoadBalancer) {
     const frontend = input.httpsLoadBalancer;
-    const service = input.services.find(candidate => candidate.logicalName === frontend?.service && candidate.workload === 'web' && candidate.public);
+    const service = input.services.find(candidate => candidate.logicalName === frontend?.service && candidate.workload === 'web'
+      && (candidate.public || (candidate.public === false && frontend?.phase === 'authorize')));
     if (frontend && !service) throw new Error('A Google HTTPS frontend requires a public Cloud Run web service.');
     if (!input.environmentId) throw new Error('A Google HTTPS frontend requires a bound environment identity.');
     addGoogleHttpsLoadBalancer(configuration, input.environmentId, input.projectId, input.region,

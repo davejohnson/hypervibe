@@ -1,4 +1,5 @@
 import type { Environment } from '../entities/environment.entity.js';
+import { publicGoogleFrontend } from '../spec/google-routing.js';
 import type { FailureDiagnostic } from '../errors/failure-diagnostic.js';
 import type { EngineProviderRequirement } from '../ports/infrastructure-engine.port.js';
 import { cloudflareScopeHintsForDomain } from '../services/domain-scope.js';
@@ -224,7 +225,7 @@ export function cloudflareUsageReasonsForEnvironment(
   if (envSpec.domains?.some((entry) => entry.dns?.provider === CLOUDFLARE_PROVIDER)) {
     reasons.add('additional_domain_dns');
   }
-  if (envSpec.googleHttpsLoadBalancer?.dns?.provider === CLOUDFLARE_PROVIDER) {
+  if (publicGoogleFrontend(envSpec)?.dns.provider === CLOUDFLARE_PROVIDER) {
     reasons.add('https_lb_dns');
   }
   if (envSpec.domainRedirects && envSpec.domainRedirects.length > 0) {
@@ -383,8 +384,9 @@ export function cloudflareConnectionRequirementsForEnvironment(
       addDnsRequirement(entry.dns, entry.domain, 'domain DNS');
     }
   }
-  if (envSpec.googleHttpsLoadBalancer?.dns?.provider === CLOUDFLARE_PROVIDER) {
-    addDnsRequirement(envSpec.googleHttpsLoadBalancer.dns, envSpec.googleHttpsLoadBalancer.hostname, 'domain DNS');
+  const frontend = publicGoogleFrontend(envSpec);
+  if (frontend?.dns.provider === CLOUDFLARE_PROVIDER) {
+    addDnsRequirement(frontend.dns, frontend.hostname, 'domain DNS');
   }
 
   for (const redirect of envSpec.domainRedirects ?? []) {

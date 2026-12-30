@@ -1,4 +1,4 @@
-import { googleForwardingMonthlyUsd } from '../domain/spec/google-routing.js';
+import { googleForwardingMonthlyUsd, publicGoogleFrontend } from '../domain/spec/google-routing.js';
 import { awsDatabaseServerSettings, azureDatabaseServerSettings, dedicatedAuroraDefaults, requestedDatabasePlacement, sharedDatabaseServerDefaults } from '../domain/spec/database-defaults.js';
 import type { EnvironmentSpec, ProjectSpec, ServiceSpec } from '../domain/spec/spec.schema.js';
 import { azureProjectEnvironments, environmentDomains } from '../domain/services/infrastructure-engine-selection.js';
@@ -194,7 +194,8 @@ export function azureCostReview(environment: EnvironmentSpec, _name?: string, sp
 
 export function gcpCostReview(environment: EnvironmentSpec, _name?: string) {
   const lines: CostLine[] = [];
-  if (environment.googleHttpsLoadBalancer) lines.push({ item: `Dedicated Google HTTPS frontend for ${environment.googleHttpsLoadBalancer.hostname}`,
+  const frontend = publicGoogleFrontend(environment);
+  if (frontend) lines.push({ item: `Dedicated Google HTTPS frontend for ${frontend.hostname}`,
     estimate: `Budget $${googleForwardingMonthlyUsd} for 730 hours of forwarding, plus requests, processing and transfer. Keeping a reserved IP after a partial setup can incur charges.`,
     fixedMonthlyUsd: googleForwardingMonthlyUsd });
   const customComputeServices = new Set<string>();
@@ -227,7 +228,7 @@ export function gcpCostReview(environment: EnvironmentSpec, _name?: string) {
   const web = Object.entries(environment.services).filter(([name, service]) => !customComputeServices.has(name) && (service.workloadKind ?? 'web') === 'web' && !service.alwaysOn && (service.minInstances ?? 0) === 0).length;
   if (web) lines.push({ item: `${web} Cloud Run web service(s) that scale to zero`, estimate: '$0 for compute at zero instances' });
   lines.push(...extensionCostLines);
-  if (environment.googleHttpsLoadBalancer?.redirectHttp) lines.push({ item: 'HTTP-to-HTTPS redirect on the same Google IP',
+  if (frontend?.redirectHttp) lines.push({ item: 'HTTP-to-HTTPS redirect on the same Google IP',
     estimate: 'Adds one global forwarding rule. Extra rules beyond the included allowance can increase the monthly cost.' });
   const jobs = Object.values(environment.services).filter(service => service.workloadKind === 'cron').length;
   if (jobs) lines.push({ item: `${jobs} scheduled job(s)`, estimate: 'Compute is billed during scheduled runs even with zero web traffic.' });

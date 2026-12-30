@@ -16,6 +16,7 @@ export function forwardedDirectRoute(desired: EnvironmentSpec | undefined, envir
   const { data } = review;
   if (data.projectId !== environment.projectId || data.targetId !== environment.id || data.targetEnvironment !== environment.name
     || data.edge.hostname !== data.hostname || desired.hosting.provider !== 'cloudrun' || route.service !== data.targetService
+    || (paid && desired.services[frontend.service]?.public === false)
     || route.dns?.provider !== 'cloudflare' || route.dns.zone.id !== data.zone.zoneId || route.dns.zone.accountId !== data.zone.scope.accountId
     || route.dns.zone.name !== data.zone.zoneName || desired.domainProxy || route.dns.policy?.proxy === 'on'
     || route.dns.policy?.tls === 'disabled' || route.dns.policy?.exposure === 'private') {

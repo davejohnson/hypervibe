@@ -8,6 +8,8 @@ import { buildEngineInput } from '../infrastructure-engine.js';
 import { buildCloudRunConfiguration } from '../../adapters/providers/gcp/tofu/gcp-engine.backend.js';
 import { gcpCostReview } from '../environment-costs.js';
 import { googleRoutingBudgetProblem } from '../../domain/spec/google-routing.js';
+import { environmentHttpsRoutes } from '../../domain/services/infrastructure-engine-selection.js';
+import { cloudflareConnectionRequirementsForEnvironment, cloudflareUsageReasonsForEnvironment } from '../../domain/plan/cloudflare-plugin.contract.js';
 
 const hostname = 'app.example.com';
 function spec(budget?: number) {
@@ -56,6 +58,34 @@ it('generates a billable approved HTTPS frontend only when explicitly selected a
     expect(gcpCostReview(result.data.environments.staging!).items).toContainEqual(expect.objectContaining({ fixedMonthlyUsd: 18.25 }));
     expect(Object.keys(config.resources).some(address => address.startsWith('google_cloud_run_domain_mapping.'))).toBe(false);
   }
+});
+
+it('prepares only a DNS authorization for a private web service and refuses serving phases', () => {
+  const selected = spec(30);
+  if (!selected.success) throw new Error('invalid frontend fixture');
+  const env = selected.data.environments.staging;
+  if (!env?.services.web || !env.googleHttpsLoadBalancer) throw new Error('missing frontend');
+  env.services.web.public = false;
+  const parsed = projectSpecSchema.parse(selected.data);
+  const input = buildEngineInput(parsed, 'staging', { resourceNameFor: name => name, gcpProjectId: 'demo-project',
+    region: 'us-central1', runtimeServiceAccountEmail: 'app@demo-project.iam.gserviceaccount.com' });
+  const render = (phase: 'authorize' | 'certificate' | 'serve') => buildCloudRunConfiguration({ ...input,
+    environmentId: 'ENV1', httpsLoadBalancer: { hostname, service: 'web', phase, redirectHttp: true } });
+  const config = render('authorize');
+  expect(Object.keys(config.resources).filter(key => key.endsWith('.https') || key.endsWith('.http_redirect')))
+    .toEqual(['google_certificate_manager_dns_authorization.https']);
+  expect(JSON.stringify(config.files)).not.toContain('allUsers');
+  expect(() => render('certificate')).toThrow();
+  expect(() => render('serve')).toThrow();
+  expect(environmentHttpsRoutes(env)).toEqual([]);
+  expect(cloudflareUsageReasonsForEnvironment(env)).toEqual([]);
+  expect(cloudflareConnectionRequirementsForEnvironment(env)).toEqual([]);
+  expect(gcpCostReview(env).items).not.toContainEqual(expect.objectContaining({ fixedMonthlyUsd: 18.25 }));
+  env.domainRedirects = [{ from: 'other.example.com', to: hostname, statusCode: 301 }];
+  expect(projectSpecSchema.safeParse(selected.data).success).toBe(false);
+  delete env.domainRedirects;
+  env.domains = [{ domain: hostname, service: 'web', dns: env.googleHttpsLoadBalancer.dns }];
+  expect(projectSpecSchema.safeParse(selected.data).success).toBe(false);
 });
 
 it('uses the HTTPS address for an optional HTTP redirect only when opening the listener', () => {

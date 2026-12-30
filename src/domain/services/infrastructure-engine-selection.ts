@@ -1,4 +1,5 @@
 import { parse } from 'tldts';
+import { publicGoogleFrontend } from '../spec/google-routing.js';
 import { requestedDatabasePlacement, sharedServerOldestMajor } from '../spec/database-defaults.js';
 import { servesHostname, type DomainRedirectSpec } from '../spec/domain-redirects.js';
 import { desiredDomainServiceName as domainServiceFor } from './domain-attach-policy.js';
@@ -221,7 +222,7 @@ export function environmentDomains(environment: EnvironmentSpec) {
 /** A dedicated Google frontend also reports HTTPS readiness, outside direct hosting attachments. */
 export function environmentHttpsRoutes(env: EnvironmentSpec) {
   const routes = environmentDomains(env);
-  const frontend = env.googleHttpsLoadBalancer;
+  const frontend = publicGoogleFrontend(env);
   if (frontend && !routes.some(route => route.domain === frontend.hostname)) {
     routes.push({ domain: frontend.hostname, service: frontend.service, dns: frontend.dns });
   }

@@ -7,7 +7,7 @@ import { actionCreates } from '../adapters/engine/opentofu/plan-mapping.js';
 import { withProductionCheckout } from './production-checkout.js';
 import { isCloudPreparedForHttps } from '../domain/services/cloud-prepare.js';
 import { googleRoutingBudgetProblem } from '../domain/spec/google-routing.js';
-import { planGoogleHttpsRoute, googleHttpsAbsent, loadBalancerOrigin, observeGoogleHttps, verifyFrontendPrerequisites, verifyFrontendRelease, type FrontendObservation, type FrontendReceipt } from './google-https-route.js';
+import { authorizationAddress, planGoogleHttpsRoute, googleHttpsAbsent, loadBalancerOrigin, observeGoogleHttps, verifyFrontendPrerequisites, verifyFrontendRelease, type FrontendObservation, type FrontendReceipt } from './google-https-route.js';
 import { retainedGoogleCallbackOwner } from './engine-workload-bindings.js';
 import { browserAccessBlocker } from './google-private-browser.js';
 import { hashEnvValue } from '../domain/ports/observe.port.js';
@@ -1026,6 +1026,11 @@ function unfinishedDomainRemovals(environmentId: string): string[] {
   return [...pending].filter(([, unfinished]) => unfinished).map(([domain]) => domain);
 }
 
+function retainsNativeDomain(environment: EngineContext['environment'], binding: EngineBinding, hostname: string) {
+  return binding.domains?.includes(hostname) || Boolean(binding.domainClaims?.[hostname])
+    || ownedGcpDnsDomains(environment).includes(hostname) || unfinishedDomainRemovals(environment.id).includes(hostname);
+}
+
 /** Database identity of the most recent engine plan that an apply actually attempted. */
 function lastAttemptedDatabaseInstance(environmentId: string): string | undefined {
   const runs = new RunRepository();
@@ -1136,7 +1141,11 @@ function sharedDatabaseTarget(context: EngineContext, project: Project, token: s
 
 // ---------------------------------------------------------------- Plan
 
-export interface DomainReadiness { name: string; status: 'pending' | 'serving' }
+export interface DomainReadiness {
+  name: string;
+  status: 'pending' | 'serving';
+  verificationRecord?: { name: string; type: 'CNAME'; value: string };
+}
 
 export interface InfrastructurePlanResult {
   customDomain?: DomainReadiness;
@@ -1459,6 +1468,10 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
   const databaseSpec = environmentSpec!.database;
   const selectedFrontend = environmentSpec!.googleHttpsLoadBalancer;
   let googleHttps: Awaited<ReturnType<typeof planGoogleHttpsRoute>> = {};
+  if (selectedFrontend && environmentSpec?.services[selectedFrontend.service]?.public === false
+    && retainsNativeDomain(context.environment, engineBinding, selectedFrontend.hostname)) {
+    return { blocked: ['Keep the existing Cloud Run hostname in place. Review its handoff before preparing private verification.'] };
+  }
   if (selectedFrontend || engineBinding.httpsFrontend) {
     if (!isCloudPreparedForHttps(preparation, environmentProjectId)) return { blocked: ['Review hv_connections provider="cloudrun" action="prepare" frontendAccess="lifecycle" for the selected Google project before managing its HTTPS frontend.'] };
     try { googleHttps = await planGoogleHttpsRoute(ctx, params, context, engineBinding.httpsFrontend); }
@@ -1674,8 +1687,11 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
 
   // DNS and hosting use separate saved engine stages: proof, claim, traffic, readiness.
   const desiredDomains = environmentDomains(environmentSpec!);
+  const proof = selectedFrontend && environmentSpec?.services[selectedFrontend.service]?.public === false
+    ? googleHttps.observed?.records.find(r => r.purpose === 'verification' && r.type === 'CNAME') : undefined;
   const customDomains: DomainReadiness[] = selectedFrontend ? [{ name: selectedFrontend.hostname,
-    status: googleHttps.observed?.publicReady ? 'serving' : 'pending' }] : [];
+    status: googleHttps.observed?.publicReady ? 'serving' : 'pending',
+    ...(proof?.values[0] && { verificationRecord: { name: proof.name, type: 'CNAME', value: proof.values[0] } }) }] : [];
   const primary = environmentSpec!.domain && desiredDomains[0]?.domain;
   const domainContext = { adapter: context.adapter, gcpProjectId: context.gcpProjectId, region: context.region };
   const nativeDomains: NonNullable<GcpCloudRunEngineInput['domains']> = [];
@@ -2839,13 +2855,19 @@ export async function applyGcpInfrastructureEngine(ctx: CommandContext, params: 
           const budget = frontendBudgetProblem(ctx, params.project, params.spec);
           if (budget) return stop(budget);
           const staged = loadBalancerOrigin(envSpec, current);
-          const observation = await observeGoogleHttps(currentContext, desired, envSpec.services[desired.service]!.healthCheckPath ?? '/', engine, undefined, staged);
+          const web = envSpec.services[desired.service];
+          const prepareOnly = web?.public === false;
+          if (prepareOnly && (retainsNativeDomain(current, saved, hostname) || reviewed.frontend?.phase !== 'authorize' || frontendMembers.some(member =>
+            !isDeepStrictEqual(engineSegmentOf(member)?.addresses, [authorizationAddress])))) {
+            return stop('Only certificate verification can be prepared for a private service.');
+          }
+          const observation = await observeGoogleHttps(currentContext, desired, web?.healthCheckPath ?? '/', engine, undefined, staged, prepareOnly);
           if (reviewed.frontend?.phase !== observation.phase || reviewed.frontend.fingerprint !== observation.fingerprint) return stop('The Google certificate or listener changed after review. Prepare a fresh plan.');
-          await verifyFrontendPrerequisites(desired, observation, staged);
+          if (!prepareOnly) await verifyFrontendPrerequisites(desired, observation, staged);
           const proofName = observation.records.find(r => r.purpose === 'verification')?.name ?? saved.httpsFrontend?.proofName;
           ctx.repos.environments.updatePlatformBindings(current.id, { engine: { ...saved, httpsFrontend: {
             hostname, service: desired.service, zone: dnsZoneIdentity(desired.dns), connectionScope: desired.dns.connectionScope, proofName,
-            dnsPublication: saved.httpsFrontend?.dnsPublication ?? (observation.phase === 'authorize' && !proofName ? 'unstarted' : 'attempted'),
+            dnsPublication: saved.httpsFrontend?.dnsPublication ?? (prepareOnly || (observation.phase === 'authorize' && !proofName) ? 'unstarted' : 'attempted'),
             redirectHttpAttempted: saved.httpsFrontend?.redirectHttpAttempted || frontendMembers.some(member => member.id.startsWith('google-http-redirect:') && member.type !== 'destroy'),
           } } });
         } else if (saved.httpsFrontend) {
