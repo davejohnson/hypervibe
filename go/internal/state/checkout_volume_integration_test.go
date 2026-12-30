@@ -30,7 +30,7 @@ func TestCheckoutVolumeBlocksLocalCreate(t *testing.T) {
 	}
 	t.Chdir(dir)
 	driver := testDriver()
-	driver.Write = func(context.Context, VolumeChange) (VolumeWrite, error) {
+	driver.WriteIfAbsent = func(_ context.Context, change VolumeChange) (VolumeWrite, error) {
 		t.Fatal("untracked checkout reached a duplicate create")
 		return VolumeWrite{}, nil
 	}
@@ -159,14 +159,14 @@ func TestCheckoutVolumeSingleDisk(t *testing.T) {
 			f := newBrowserFixture(t, "scoped")
 			claim := f.executionClaim(t, f.First, "")
 			driver := testDriver()
-			driver.Write = func(context.Context, VolumeChange) (VolumeWrite, error) {
+			driver.WriteIfAbsent = func(_ context.Context, change VolumeChange) (VolumeWrite, error) {
 				switch state {
 				case planner.Creating:
 					return VolumeWrite{}, context.DeadlineExceeded
 				case planner.Identified:
-					return AcknowledgedVolume("disk-1"), context.DeadlineExceeded
+					return change.Attempt().Acknowledged("disk-1"), context.DeadlineExceeded
 				default:
-					return AcknowledgedVolume("disk-1"), nil
+					return change.Attempt().Acknowledged("disk-1"), nil
 				}
 			}
 			if err := claim.Execute(t.Context(), driver); (err == nil) != (state == planner.Bound) {
@@ -321,7 +321,7 @@ func TestCheckoutVolumeRepositoryGuards(t *testing.T) {
 				}
 				return observeDisk(ctx, target, id)
 			}
-			driver.Write = func(context.Context, VolumeChange) (VolumeWrite, error) {
+			driver.WriteIfAbsent = func(_ context.Context, change VolumeChange) (VolumeWrite, error) {
 				t.Fatal("repository-backed create reached driver")
 				return VolumeWrite{}, nil
 			}

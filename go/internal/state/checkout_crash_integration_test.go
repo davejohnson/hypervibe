@@ -43,7 +43,7 @@ func (f *applyFixture) dispatchComponent(t *testing.T, a VolumeChange) VolumeWri
 	if err = errors.Join(err, file.Close()); err != nil {
 		t.Fatal(err)
 	}
-	return AcknowledgedVolume(id)
+	return a.Attempt().Acknowledged(id)
 }
 
 func (f *applyFixture) checkDispatches(t *testing.T, want string) {
@@ -112,7 +112,7 @@ func TestCheckoutCrashWorker(t *testing.T) {
 		t.Fatal(err)
 	}
 	d := testDriver()
-	d.Write = func(_ context.Context, a VolumeChange) (VolumeWrite, error) {
+	d.WriteIfAbsent = func(_ context.Context, a VolumeChange) (VolumeWrite, error) {
 		if a.Target.Component == "network" {
 			stop("before dispatch")
 		}
@@ -280,7 +280,7 @@ func (f *applyFixture) resumeCheckout(t *testing.T, q CheckoutVolume, retained m
 		c := f.resumeComponents(t, f.replanComponents(t, "network"), retained)
 		d := testDriver()
 		if state == "" {
-			d.Write = func(_ context.Context, a VolumeChange) (VolumeWrite, error) { return f.dispatchComponent(t, a), nil }
+			d.WriteIfAbsent = func(_ context.Context, a VolumeChange) (VolumeWrite, error) { return f.dispatchComponent(t, a), nil }
 		}
 		if err := c.ExecuteCheckout(t.Context(), d, q); err != nil {
 			t.Fatal(err)

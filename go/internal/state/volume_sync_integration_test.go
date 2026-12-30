@@ -141,8 +141,8 @@ func TestVolumeSyncDisk(t *testing.T) {
 	f := newBrowserFixture(t, "scoped")
 	claim := f.executionClaim(t, f.First, "")
 	driver := testDriver()
-	driver.Write = func(context.Context, VolumeChange) (VolumeWrite, error) {
-		return AcknowledgedVolume("disk-1"), context.DeadlineExceeded
+	driver.WriteIfAbsent = func(_ context.Context, change VolumeChange) (VolumeWrite, error) {
+		return change.Attempt().Acknowledged("disk-1"), context.DeadlineExceeded
 	}
 	if err := claim.Execute(t.Context(), driver); err == nil {
 		t.Fatal("expected an interrupted write")

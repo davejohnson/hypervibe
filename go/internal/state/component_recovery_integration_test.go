@@ -60,16 +60,16 @@ func (f *applyFixture) resumeComponents(t *testing.T, id string, retained map[st
 	return claimApply(t, f.db, approved)
 }
 
-func partialComponents(t *testing.T, result VolumeWrite) *applyFixture {
+func partialComponents(t *testing.T, result func(VolumeAttempt) VolumeWrite) *applyFixture {
 	t.Helper()
 	f := newBrowserFixture(t, "scoped")
 	claim := f.executionClaim(t, f.Staged, "")
 	driver := testDriver()
-	driver.Write = func(_ context.Context, a VolumeChange) (VolumeWrite, error) {
+	driver.WriteIfAbsent = func(_ context.Context, a VolumeChange) (VolumeWrite, error) {
 		if a.Target.Component == "filesystem" {
-			return AcknowledgedVolume("disk-1"), nil
+			return a.Attempt().Acknowledged("disk-1"), nil
 		}
-		return result, nil
+		return result(a.Attempt()), nil
 	}
 	driver.Observe = func(ctx context.Context, target planner.VolumeTarget, id string) (planner.VolumeObservation, error) {
 		if target.Component == "network" && id != "" {
@@ -84,18 +84,18 @@ func partialComponents(t *testing.T, result VolumeWrite) *applyFixture {
 }
 
 func TestComponentRecoverySkipsCompletedWrites(t *testing.T) {
-	f := partialComponents(t, VolumeNotAttempted())
+	f := partialComponents(t, VolumeAttempt.Refused)
 	id := f.replanComponents(t, "network")
 	retained := map[string]volumeIdentity{"filesystem": {planner.Bound, "disk-1"}}
 	claim := f.resumeComponents(t, id, retained)
 	driver := testDriver()
 	var writes int
-	driver.Write = func(_ context.Context, a VolumeChange) (VolumeWrite, error) {
+	driver.WriteIfAbsent = func(_ context.Context, a VolumeChange) (VolumeWrite, error) {
 		writes++
 		if a.Target.Component != "network" || a.Operation != planner.CreateVolume {
 			t.Fatalf("unexpected write: %+v", a)
 		}
-		return AcknowledgedVolume("net-1"), nil
+		return a.Attempt().Acknowledged("net-1"), nil
 	}
 	if err := claim.Execute(t.Context(), driver); err != nil {
 		t.Fatal(err)
@@ -113,14 +113,14 @@ func TestComponentRecoverySkipsCompletedWrites(t *testing.T) {
 func (f *applyFixture) exitDuringNetwork(t *testing.T, point string) {
 	claim := f.executionClaim(t, f.Staged, "")
 	driver := testDriver()
-	driver.Write = func(_ context.Context, a VolumeChange) (VolumeWrite, error) {
+	driver.WriteIfAbsent = func(_ context.Context, a VolumeChange) (VolumeWrite, error) {
 		if a.Target.Component == "filesystem" {
-			return AcknowledgedVolume("disk-1"), nil
+			return a.Attempt().Acknowledged("disk-1"), nil
 		}
 		if point == "network dispatch" {
 			os.Exit(17)
 		}
-		return AcknowledgedVolume("net-1"), nil
+		return a.Attempt().Acknowledged("net-1"), nil
 	}
 	driver.Observe = func(ctx context.Context, target planner.VolumeTarget, id string) (planner.VolumeObservation, error) {
 		if target.Component == "network" && id == "net-1" {
@@ -181,14 +181,14 @@ func TestComponentRecoveryAfterCrash(t *testing.T) {
 				reads = append(reads, target.Component+"="+id)
 				return observeDisk(ctx, target, id)
 			}
-			driver.Write = func(_ context.Context, a VolumeChange) (VolumeWrite, error) {
+			driver.WriteIfAbsent = func(_ context.Context, a VolumeChange) (VolumeWrite, error) {
 				if a.Target.Component != "attachment" || a.Billable || a.Operation != planner.UpdateVolume ||
 					!maps.Equal(a.Prerequisites, map[string]string{"filesystem": "disk-1", "network": "net-1"}) ||
 					!slices.Equal(reads, []string{"filesystem=disk-1", "network=net-1", "attachment="}) {
 					t.Fatalf("unsafe attachment %+v after %v", a, reads)
 				}
 				a.Prerequisites["filesystem"] = "different"
-				return AcknowledgedVolume("mount-1"), nil
+				return a.Attempt().Acknowledged("mount-1"), nil
 			}
 			if err := attachment.Execute(t.Context(), driver); err != nil {
 				t.Fatal(err)
@@ -218,7 +218,7 @@ func TestComponentRecoveryRejectsChangedEvidence(t *testing.T) {
 		"changed live disk":   "",
 	} {
 		t.Run(name, func(t *testing.T) {
-			f := partialComponents(t, VolumeNotAttempted())
+			f := partialComponents(t, VolumeAttempt.Refused)
 			id := f.replanComponents(t, "network")
 			claim := f.resumeComponents(t, id, map[string]volumeIdentity{"filesystem": {planner.Bound, "disk-1"}})
 			if edit != "" {
@@ -233,7 +233,7 @@ func TestComponentRecoveryRejectsChangedEvidence(t *testing.T) {
 				}
 				return observeDisk(ctx, target, "different")
 			}
-			driver.Write = func(context.Context, VolumeChange) (VolumeWrite, error) {
+			driver.WriteIfAbsent = func(_ context.Context, change VolumeChange) (VolumeWrite, error) {
 				t.Fatal("stale recovery reached a write")
 				return VolumeWrite{}, nil
 			}
@@ -249,11 +249,11 @@ func TestComponentRecoveryMixedPlan(t *testing.T) {
 	f := newBrowserFixture(t, "scoped")
 	start := f.executionClaim(t, f.Staged, "")
 	driver := testDriver()
-	driver.Write = func(_ context.Context, a VolumeChange) (VolumeWrite, error) {
+	driver.WriteIfAbsent = func(_ context.Context, a VolumeChange) (VolumeWrite, error) {
 		if a.Target.Component != "filesystem" {
 			t.Fatal("continued after an interrupted write")
 		}
-		return AcknowledgedVolume("disk-1"), context.DeadlineExceeded
+		return a.Attempt().Acknowledged("disk-1"), context.DeadlineExceeded
 	}
 	if err := start.Execute(t.Context(), driver); err == nil {
 		t.Fatal("expected interrupted disk write")
@@ -271,11 +271,11 @@ func TestComponentRecoveryMixedPlan(t *testing.T) {
 
 	id = f.replanComponents(t, "filesystem,network")
 	claim = f.resumeComponents(t, id, retained)
-	driver.Write = func(_ context.Context, a VolumeChange) (VolumeWrite, error) {
+	driver.WriteIfAbsent = func(_ context.Context, a VolumeChange) (VolumeWrite, error) {
 		if a.Target.Component != "network" || len(a.Prerequisites) != 0 {
 			t.Fatalf("unexpected dispatch %+v", a)
 		}
-		return AcknowledgedVolume("net-1"), nil
+		return a.Attempt().Acknowledged("net-1"), nil
 	}
 	if err := claim.Execute(t.Context(), driver); err != nil {
 		t.Fatal(err)
@@ -288,7 +288,7 @@ func TestComponentRecoveryMixedPlan(t *testing.T) {
 }
 
 func TestComponentRecoveryRequiresExactReview(t *testing.T) {
-	f := partialComponents(t, AcknowledgedVolume("net-1"))
+	f := partialComponents(t, func(a VolumeAttempt) VolumeWrite { return a.Acknowledged("net-1") })
 	id := f.replanComponents(t, "network")
 	_, scope, _ := f.reviewed(t, id)
 	retained := map[string]volumeIdentity{"filesystem": {planner.Bound, "disk-1"}, "network": {planner.Identified, "net-1"}}

@@ -56,7 +56,7 @@ func TestVolumeExecutionRequiresDurableEvidence(t *testing.T) {
 	claim := f.executionClaim(t, f.First, "")
 	driver := testDriver()
 	var writes, reads int
-	driver.Write = func(_ context.Context, action VolumeChange) (VolumeWrite, error) {
+	driver.WriteIfAbsent = func(_ context.Context, action VolumeChange) (VolumeWrite, error) {
 		writes++
 		if action.ID != "volume:web" || action.Operation != planner.CreateVolume || reads != 1 {
 			t.Fatalf("unexpected write %+v after %d reads", action, reads)
@@ -65,7 +65,7 @@ func TestVolumeExecutionRequiresDurableEvidence(t *testing.T) {
 		if got.Web.Identity != (volumeIdentity{State: planner.Creating}) || got.Next != "blocked" {
 			t.Fatalf("before write: %+v", got)
 		}
-		return AcknowledgedVolume("disk-1"), nil
+		return action.Attempt().Acknowledged("disk-1"), nil
 	}
 	driver.Observe = func(ctx context.Context, target planner.VolumeTarget, id string) (planner.VolumeObservation, error) {
 		reads++
@@ -92,12 +92,12 @@ func TestVolumeExecutionStopsAtFirstUnverifiedComponent(t *testing.T) {
 	claim := f.executionClaim(t, f.Staged, "")
 	driver := testDriver()
 	writes := 0
-	driver.Write = func(_ context.Context, a VolumeChange) (VolumeWrite, error) {
+	driver.WriteIfAbsent = func(_ context.Context, a VolumeChange) (VolumeWrite, error) {
 		writes++
 		if a.Target.Component != "filesystem" {
 			t.Fatal("released the next step")
 		}
-		return AcknowledgedVolume("fs-1"), nil
+		return a.Attempt().Acknowledged("fs-1"), nil
 	}
 	driver.Observe = func(ctx context.Context, target planner.VolumeTarget, id string) (planner.VolumeObservation, error) {
 		if id != "" {
@@ -117,16 +117,16 @@ func TestVolumeExecutionPartialRefusal(t *testing.T) {
 	f := newBrowserFixture(t, "scoped")
 	claim := f.executionClaim(t, f.Staged, "")
 	driver := testDriver()
-	driver.Write = func(_ context.Context, a VolumeChange) (VolumeWrite, error) {
+	driver.WriteIfAbsent = func(_ context.Context, a VolumeChange) (VolumeWrite, error) {
 		switch a.Target.Component {
 		case "filesystem":
-			return AcknowledgedVolume("fs-1"), nil
+			return a.Attempt().Acknowledged("fs-1"), nil
 		case "network":
 			got := f.volume(t, false).Web
 			if got.Components["filesystem"] != (volumeIdentity{planner.Bound, "fs-1"}) || got.Components["network"].State != planner.Creating {
 				t.Fatalf("before second write: %+v", got)
 			}
-			return VolumeNotAttempted(), nil
+			return a.Attempt().Refused(), nil
 		}
 		t.Fatal("unapproved component")
 		return VolumeWrite{}, nil
@@ -142,11 +142,11 @@ func TestVolumeExecutionPartialRefusal(t *testing.T) {
 func (f *applyFixture) exitDuringExecution(t *testing.T, point string) {
 	claim := f.executionClaim(t, f.First, "")
 	driver := testDriver()
-	driver.Write = func(context.Context, VolumeChange) (VolumeWrite, error) {
+	driver.WriteIfAbsent = func(_ context.Context, change VolumeChange) (VolumeWrite, error) {
 		if point == "during write" {
 			os.Exit(17)
 		}
-		return AcknowledgedVolume("disk-1"), nil
+		return change.Attempt().Acknowledged("disk-1"), nil
 	}
 	driver.Observe = func(ctx context.Context, target planner.VolumeTarget, id string) (planner.VolumeObservation, error) {
 		if id == "disk-1" {
@@ -183,7 +183,7 @@ func TestVolumeExecutionCrashRecovery(t *testing.T) {
 				// A separate, still valid browser approval cannot overwrite the unresolved intent.
 				second := f.executionClaim(t, f.Staged, "")
 				driver := testDriver()
-				driver.Write = func(context.Context, VolumeChange) (VolumeWrite, error) {
+				driver.WriteIfAbsent = func(_ context.Context, change VolumeChange) (VolumeWrite, error) {
 					t.Fatal("duplicate write")
 					return VolumeWrite{}, nil
 				}
@@ -208,19 +208,34 @@ func TestVolumeExecutionCrashRecovery(t *testing.T) {
 	}
 }
 
+func acknowledgeDisk(a VolumeAttempt) VolumeWrite {
+	return a.Acknowledged("disk-1")
+}
+
 func TestVolumeExecutionWriteEvidence(t *testing.T) {
+	unknown := func(VolumeAttempt) VolumeWrite { return VolumeWrite{} }
+	otherAccount := func(a VolumeAttempt) VolumeWrite {
+		a.AccountID = "different-account"
+		return a.Acknowledged("disk-1")
+	}
+	lateRefusal := func(a VolumeAttempt) VolumeWrite {
+		a.RunID = "earlier-run"
+		return a.Refused()
+	}
 	for _, tc := range []struct {
 		name            string
-		result          VolumeWrite
+		result          func(VolumeAttempt) VolumeWrite
 		failure, cancel bool
 		want            volumeIdentity
 	}{
-		{"unknown", VolumeWrite{}, false, false, volumeIdentity{State: planner.Creating}},
-		{"refused", VolumeNotAttempted(), false, false, volumeIdentity{}},
-		{"conflicting refusal", VolumeNotAttempted(), true, false, volumeIdentity{State: planner.Creating}},
-		{"lost response", VolumeWrite{}, true, false, volumeIdentity{State: planner.Creating}},
-		{"error with identity", AcknowledgedVolume("disk-1"), true, false, volumeIdentity{planner.Identified, "disk-1"}},
-		{"canceled with identity", AcknowledgedVolume("disk-1"), false, true, volumeIdentity{planner.Identified, "disk-1"}},
+		{"unknown", unknown, false, false, volumeIdentity{State: planner.Creating}},
+		{"wrong account", otherAccount, false, false, volumeIdentity{State: planner.Creating}},
+		{"late refusal", lateRefusal, false, false, volumeIdentity{State: planner.Creating}},
+		{"refused", VolumeAttempt.Refused, false, false, volumeIdentity{}},
+		{"conflicting refusal", VolumeAttempt.Refused, true, false, volumeIdentity{State: planner.Creating}},
+		{"lost response", unknown, true, false, volumeIdentity{State: planner.Creating}},
+		{"error with identity", acknowledgeDisk, true, false, volumeIdentity{planner.Identified, "disk-1"}},
+		{"canceled with identity", acknowledgeDisk, false, true, volumeIdentity{planner.Identified, "disk-1"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newBrowserFixture(t, "scoped")
@@ -234,14 +249,14 @@ func TestVolumeExecutionWriteEvidence(t *testing.T) {
 				}
 				return observeDisk(ctx, target, id)
 			}
-			driver.Write = func(context.Context, VolumeChange) (VolumeWrite, error) {
+			driver.WriteIfAbsent = func(_ context.Context, change VolumeChange) (VolumeWrite, error) {
 				if tc.cancel {
 					cancel()
 				}
 				if tc.failure {
-					return tc.result, errors.New("private provider detail")
+					return tc.result(change.Attempt()), errors.New("private provider detail")
 				}
-				return tc.result, nil
+				return tc.result(change.Attempt()), nil
 			}
 			err := claim.Execute(ctx, driver)
 			got := f.volume(t, false)
@@ -257,25 +272,47 @@ func TestVolumeExecutionWriteEvidence(t *testing.T) {
 	}
 }
 
+func TestVolumeExecutionReplayedComponent(t *testing.T) {
+	f := newBrowserFixture(t, "scoped")
+	claim := f.executionClaim(t, f.Staged, "")
+	d := testDriver()
+	var disk VolumeWrite
+	d.WriteIfAbsent = func(_ context.Context, change VolumeChange) (VolumeWrite, error) {
+		if change.Target.Component == "filesystem" {
+			disk = change.Attempt().Acknowledged("disk-1")
+		}
+		return disk, nil
+	}
+	if err := claim.Execute(t.Context(), d); err == nil {
+		t.Fatal("accepted a disk receipt for the network")
+	}
+	f.checkSteps(t, claim.ID(), "failed", true, startDisk, endDisk, startNetwork)
+	got := f.volume(t, false).Web.Components
+	if got["filesystem"] != (volumeIdentity{planner.Bound, "disk-1"}) || got["network"] != (volumeIdentity{State: planner.Creating}) {
+		t.Fatal("replay displaced the disk or supplied a network ID")
+	}
+	f.replanComponents(t, "blocked")
+}
+
 func TestVolumeExecutionEditsDuringWrite(t *testing.T) {
 	for _, tc := range []struct {
 		name, mutation string
-		result         VolumeWrite
+		result         func(VolumeAttempt) VolumeWrite
 		want           volumeIdentity
 	}{
-		{"parallel edit", "UPDATE environments SET platform_bindings=json_set(platform_bindings,'$.parallel',1) WHERE id=?", AcknowledgedVolume("disk-1"), volumeIdentity{planner.Identified, "disk-1"}},
-		{"parallel edit before refusal", "UPDATE environments SET platform_bindings=json_set(platform_bindings,'$.parallel',1) WHERE id=?", VolumeNotAttempted(), volumeIdentity{}},
-		{"replaced identity", "UPDATE environments SET platform_bindings=json_set(platform_bindings,'$.parallel',1,'$.serviceVolumes.web.state','identified','$.serviceVolumes.web.externalId','different') WHERE id=?", AcknowledgedVolume("disk-1"), volumeIdentity{planner.Identified, "different"}},
+		{"parallel edit", "UPDATE environments SET platform_bindings=json_set(platform_bindings,'$.parallel',1) WHERE id=?", acknowledgeDisk, volumeIdentity{planner.Identified, "disk-1"}},
+		{"parallel edit before refusal", "UPDATE environments SET platform_bindings=json_set(platform_bindings,'$.parallel',1) WHERE id=?", VolumeAttempt.Refused, volumeIdentity{}},
+		{"replaced identity", "UPDATE environments SET platform_bindings=json_set(platform_bindings,'$.parallel',1,'$.serviceVolumes.web.state','identified','$.serviceVolumes.web.externalId','different') WHERE id=?", acknowledgeDisk, volumeIdentity{planner.Identified, "different"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newBrowserFixture(t, "scoped")
 			claim := f.executionClaim(t, f.First, "")
 			driver := testDriver()
-			driver.Write = func(context.Context, VolumeChange) (VolumeWrite, error) {
+			driver.WriteIfAbsent = func(_ context.Context, change VolumeChange) (VolumeWrite, error) {
 				if _, err := f.db.Exec(tc.mutation, f.EnvironmentID); err != nil {
 					t.Fatal(err)
 				}
-				return tc.result, nil
+				return tc.result(change.Attempt()), nil
 			}
 			driver.Observe = func(ctx context.Context, target planner.VolumeTarget, id string) (planner.VolumeObservation, error) {
 				if id != "" {
@@ -292,7 +329,7 @@ func TestVolumeExecutionEditsDuringWrite(t *testing.T) {
 			if err == nil || parallel != 1 || got.Web.Identity != tc.want {
 				t.Fatalf("expected %+v with parallel edit, got %+v, %v", tc.want, got.Web.Identity, err)
 			}
-			if tc.result.refused {
+			if tc.want.State == "" {
 				f.checkSteps(t, claim.ID(), "failed", false, "volume:web pending", "volume:web failure")
 			} else {
 				f.checkSteps(t, claim.ID(), "failed", true, "volume:web pending")
@@ -303,19 +340,20 @@ func TestVolumeExecutionEditsDuringWrite(t *testing.T) {
 
 func TestVolumeExecutionRejectsUnsafeStarts(t *testing.T) {
 	for name, mutation := range map[string]string{
-		"wrong account":       "",
-		"wrong provider":      "",
-		"already present":     "",
-		"unknown":             "",
-		"read failed":         "",
-		"wrong service":       "UPDATE environments SET platform_bindings=json_set(platform_bindings,'$.services.web.serviceId','other')",
-		"corrupt volumes":     "UPDATE environments SET platform_bindings=json_set(platform_bindings,'$.serviceVolumes',null)",
-		"missing mount":       "UPDATE project_specs SET document=json_remove(document,'$.environments.staging.services.web.volume')",
-		"tracked export":      "INSERT INTO environment_binding_sources SELECT id,'example' FROM environments",
-		"ignored intent":      "CREATE TRIGGER ignore_intent BEFORE UPDATE OF platform_bindings ON environments BEGIN SELECT RAISE(IGNORE); END",
-		"replaced intent":     "CREATE TRIGGER replace_intent AFTER UPDATE OF platform_bindings ON environments BEGIN UPDATE environments SET platform_bindings=OLD.platform_bindings WHERE id=NEW.id; END",
-		"stale target":        "",
-		"missing retained ID": "",
+		"no conditional write": "",
+		"wrong account":        "",
+		"wrong provider":       "",
+		"already present":      "",
+		"unknown":              "",
+		"read failed":          "",
+		"wrong service":        "UPDATE environments SET platform_bindings=json_set(platform_bindings,'$.services.web.serviceId','other')",
+		"corrupt volumes":      "UPDATE environments SET platform_bindings=json_set(platform_bindings,'$.serviceVolumes',null)",
+		"missing mount":        "UPDATE project_specs SET document=json_remove(document,'$.environments.staging.services.web.volume')",
+		"tracked export":       "INSERT INTO environment_binding_sources SELECT id,'example' FROM environments",
+		"ignored intent":       "CREATE TRIGGER ignore_intent BEFORE UPDATE OF platform_bindings ON environments BEGIN SELECT RAISE(IGNORE); END",
+		"replaced intent":      "CREATE TRIGGER replace_intent AFTER UPDATE OF platform_bindings ON environments BEGIN UPDATE environments SET platform_bindings=OLD.platform_bindings WHERE id=NEW.id; END",
+		"stale target":         "",
+		"missing retained ID":  "",
 	} {
 		t.Run(name, func(t *testing.T) {
 			kind, id := "scoped", ""
@@ -336,13 +374,16 @@ func TestVolumeExecutionRejectsUnsafeStarts(t *testing.T) {
 			case "wrong provider":
 				driver.Provider = "other"
 			}
-			driver.Write = func(context.Context, VolumeChange) (VolumeWrite, error) {
+			driver.WriteIfAbsent = func(_ context.Context, change VolumeChange) (VolumeWrite, error) {
 				t.Fatal("unsafe write")
 				return VolumeWrite{}, nil
 			}
+			if name == "no conditional write" {
+				driver.WriteIfAbsent = nil
+			}
 			driver.Observe = func(ctx context.Context, target planner.VolumeTarget, id string) (planner.VolumeObservation, error) {
 				switch name {
-				case "wrong account", "wrong provider":
+				case "wrong account", "wrong provider", "no conditional write":
 					t.Fatal("wrong driver called")
 				case "already present":
 					return observeDisk(ctx, target, "unexpected")
@@ -374,9 +415,9 @@ func TestVolumeExecutionCopiesCannotReplay(t *testing.T) {
 	claim := f.executionClaim(t, f.First, "")
 	var writes atomic.Int32
 	driver := testDriver()
-	driver.Write = func(context.Context, VolumeChange) (VolumeWrite, error) {
+	driver.WriteIfAbsent = func(_ context.Context, change VolumeChange) (VolumeWrite, error) {
 		writes.Add(1)
-		return AcknowledgedVolume("disk-1"), nil
+		return change.Attempt().Acknowledged("disk-1"), nil
 	}
 	results := make(chan error, 2)
 	for range 2 {
@@ -402,8 +443,8 @@ func TestVolumeExecutionRejectsStaleResults(t *testing.T) {
 			f := newBrowserFixture(t, "scoped")
 			claim := f.executionClaim(t, f.First, "")
 			driver := testDriver()
-			driver.Write = func(context.Context, VolumeChange) (VolumeWrite, error) {
-				return AcknowledgedVolume("disk-1"), nil
+			driver.WriteIfAbsent = func(_ context.Context, change VolumeChange) (VolumeWrite, error) {
+				return change.Attempt().Acknowledged("disk-1"), nil
 			}
 			driver.Observe = func(ctx context.Context, target planner.VolumeTarget, id string) (planner.VolumeObservation, error) {
 				if id != "" {
