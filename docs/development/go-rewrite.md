@@ -59,6 +59,10 @@ requires editing both interfaces.
   checked constructors for decisions such as an approved plan. A raw request
   cannot be passed to the executor. Check freshness, scope and lock ownership
   again at the write. Test the zero value, stale review and lost ownership.
+- When the order of events matters, name the states and keep the transitions
+  in one place. State what must survive a retry, crash or late result. For
+  tricky rules, use a small Lean model and check its transitions against Go.
+  Keep ordinary reads and writes direct.
 - Keep provider behavior behind registered capabilities. The plugin extraction
   owns which integrations ship separately, including SendGrid. Consume the
   registered catalog and test its contents for a given installation. Avoid
@@ -152,10 +156,16 @@ For example, this input selects one attempt even after a retry.
 {"action":"get","project":"demo","env":"prod","runId":"aaaaaaaa-bbbb-4ccc-8ddd-000000000001"}
 ```
 
-A successful read sets `ok` to true even when the operation failed. Read
-`data.run.status` for the saved outcome. The reader checks that the environment
-belongs to the project and the attempt belongs to both. Missing and out-of-scope
-records return the same error. The reader never switches to the latest attempt.
+A successful read sets `ok` to true even when the operation failed. With
+`get`, read `data.run.status` for the saved outcome and `data.run.receipts`
+for the history. Use `"action":"progress"` with the same three selectors for
+one snapshot. It returns `data.status`, `data.receiptCount` and, when present,
+`data.lastStep`. The last step can succeed while the run fails. Both actions
+check the full history before returning an outcome.
+
+The reader checks that the environment belongs to the project and the attempt
+belongs to both. Missing and out-of-scope records return the same error. The
+reader never switches to the latest attempt.
 
 Receipts preserve append order, status and time. The same step always has the
 same number within an attempt. Step names, results, plans and raw errors stay
@@ -171,6 +181,23 @@ time has ended with an unknown outcome. An apply marked interrupted remains
 failed, with `interrupted` set to true. Every non-success status tells the
 agent to stop and report. The candidate cannot verify cloud outcomes, mark a
 run interrupted, wait for changes or restart an operation.
+
+The [step state machine](../../go/internal/state/runs.go) starts settled.
+A pending receipt needs a success for that same step. Skipping leaves the
+state alone. Failure and blocking are final for that step in this attempt.
+Only a saved success with every step settled can pass the success check.
+
+The [Lean model](../../go/internal/state/receipts.lean) proves that rejection
+survives any later events and that other steps cannot resolve a pending step.
+The [comparison test](../../go/internal/state/runs_lean_test.go) checks all
+15 Go transitions against it. This checks the rule, while the ordinary
+[CLI and MCP tests](../../test/runtime/runs.mjs) cover SQLite reads, scope
+and redaction. Lean is optional and runs separately from CI. With Lean
+4.37.1 on the path, run
+
+```sh
+go -C go test -count=1 -tags=lean ./internal/state -run TestReceiptTransitionsMatchLean
+```
 
 ### Checking encrypted credentials
 
