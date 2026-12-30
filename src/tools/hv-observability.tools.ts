@@ -42,6 +42,7 @@ import type { EnvironmentSpec, ProjectSpec } from '../domain/spec/spec.schema.js
 import { ignoredOptionWarnings } from '../application/command-options.js';
 import { readEnvironmentBuildLogs } from '../application/environment-build-logs.js';
 import { boundHostingServices } from '../domain/services/hosting-env.service.js';
+import { supportsPrivateCloudRunOidcProbe } from '../domain/services/release-health.js';
 
 function resolveEnvOrThrow(ctx: CommandContext, projectRef: string | undefined, envName: string | undefined) {
   const project = ctx.resolveProjectOrThrow({ project: projectRef, readOnly: 'existing' });
@@ -478,8 +479,7 @@ export function registerHvObservabilityTools(commands: CommandRegistrar, ctx: Co
         && resolvedProject
         && resolvedEnvironment
         && hostingProvider === 'cloudrun'
-        && resolvedDesiredService?.public === false
-        && !resolvedDesiredService.gcpIap
+        && Boolean(resolvedDesiredService && supportsPrivateCloudRunOidcProbe(resolvedDesiredService))
       );
 
       let check: HealthCheckResult | undefined;

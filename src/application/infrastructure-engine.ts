@@ -26,7 +26,7 @@ import { classifyWakerReadError, type WakerReadFailure } from './waker-read-erro
 import { checkHmacCreateAccess, publishNewHmacKey, retireStorageHmacKey } from '../adapters/providers/gcp/gcp-hmac-key.js';
 import { releaseRepository, repositorySourceArchive } from './repository-source.js';
 import { canonicalJsonSha256 } from '../lib/canonical-json.js';
-import { healthCheckFailed, strictHealthCheck } from '../domain/services/release-health.js';
+import { healthCheckFailed, strictHealthCheck, supportsPrivateCloudRunOidcProbe } from '../domain/services/release-health.js';
 import { EnvironmentRepository } from '../adapters/db/repositories/environment.repository.js';
 import { releaseWorkloadChanges, retainedReleaseIdentities, unknownReleaseIdentity, releaseAddress, type GcpReleaseIdentity } from './gcp-release-identities.js';
 import type { OpenTofuEngine } from '../adapters/engine/opentofu/engine.js';
@@ -3617,7 +3617,7 @@ async function releaseGcpImage(context: EngineContext, name: string, serviceSpec
   const result: EngineReleaseResult = { service: name, imageUri, ...released };
   if (released.status === 'released' && released.url && serviceSpec.workloadKind !== 'worker') {
     const path = serviceSpec.healthCheckPath ?? '/';
-    const privateDeclaredHealth = serviceSpec.public === false && Boolean(serviceSpec.healthCheckPath);
+    const privateDeclaredHealth = Boolean(serviceSpec.healthCheckPath) && supportsPrivateCloudRunOidcProbe(serviceSpec);
     try {
       const headers: Record<string, string> = {};
       let authenticatedPrivateProbe = false;

@@ -453,6 +453,35 @@ describe('Plugin API v2 serviceExtensions and @hypervibe/plugin-gcp-gpu', () => 
     await expect(runPrivateRelease(403)).rejects.toThrow('/health returned HTTP 403');
     await expect(runPrivateRelease(404)).rejects.toThrow('/health returned HTTP 404');
     await expect(runPrivateRelease(200, 403)).rejects.toThrow('Could not mint OIDC identity token');
+
+    // IAP-protected private services reject Cloud Run service-audience OIDC tokens (HTTP 401)
+    // and must never receive HYPERVIBE_HEALTH_AUTH_SA or strictHealth in CI release targets.
+    const iapSpec = projectSpecSchema.parse({
+      version: 1,
+      project: 'iap-ci-test',
+      environments: {
+        staging: {
+          hosting: { provider: 'cloudrun', gcpProjectId: 'demo-project', region: 'us-central1' },
+          services: {
+            web: {
+              workloadKind: 'web',
+              public: false,
+              gcpIap: true,
+              healthCheckPath: '/api/health',
+              extensions: spec.environments.staging!.services.worker!.extensions,
+            },
+          },
+        },
+      },
+    });
+    const iapTargets = ciReleaseTargets(
+      iapSpec.environments.staging!,
+      { web: { serviceId: 'staging-web' } },
+      { region: 'us-central1', gcpProjectId: 'demo-project', environmentName: 'staging', releaseIdentity }
+    );
+    expect(iapTargets[0]).toMatchObject({ name: 'web', healthPath: '/api/health' });
+    expect(iapTargets[0]?.authHealthIdentity).toBeUndefined();
+    expect(iapTargets[0]?.strictHealth).toBeUndefined();
   });
 
   it('mints Google OIDC identity tokens for private Cloud Run health checks on CloudRunAdapter and fails loudly on denial', async () => {

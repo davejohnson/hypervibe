@@ -24,7 +24,7 @@ export { estimateMonthlyCost, estimateAwsMonthlyCost, estimateAzureMonthlyCost, 
 import { browserApprovedRunActions } from './browser-approved-run.js';
 import { environmentDomains, environmentHttpsRoutes, sharedDatabaseSpecProblems } from '../domain/services/infrastructure-engine-selection.js';
 import { getGitHubAdapter } from '../domain/services/github-ops.service.js';
-import { strictHealthCheck } from '../domain/services/release-health.js';
+import { strictHealthCheck, supportsPrivateCloudRunOidcProbe } from '../domain/services/release-health.js';
 import { getPluginServiceExtension } from '../plugin/registry.js';
 import { engineKey } from '../adapters/providers/gcp/tofu/gcp-engine.backend.js';
 import { firstProviderSpecValidationFailure } from '../domain/services/provider-spec-validation.js';
@@ -801,9 +801,8 @@ export function ciReleaseTargets(environmentSpec: EnvironmentSpec, bindings: Rec
     if (!address) return [];
     const { kind, resource } = address;
     const authHealthIdentity = kind === 'services'
-      && service.workloadKind !== 'worker'
-      && service.public === false
       && Boolean(service.healthCheckPath)
+      && supportsPrivateCloudRunOidcProbe(service)
       && extensionGrantsCiInvoker(service, name, resource, target)
       ? target.releaseIdentity
       : undefined;

@@ -10,6 +10,20 @@ export function strictHealthCheck(service: { healthCheckPath?: string; public?: 
   return service.healthCheckPath !== undefined && service.public !== false;
 }
 
+/**
+ * True when a private Cloud Run web service accepts a Cloud Run service-URL
+ * OIDC ID token on health probes. Services behind Google IAP reject Cloud Run
+ * service-audience OIDC tokens with HTTP 401 and must be probed without an
+ * OIDC Authorization header instead.
+ */
+export function supportsPrivateCloudRunOidcProbe(service: {
+  workloadKind?: string;
+  public?: boolean;
+  gcpIap?: boolean;
+}): boolean {
+  return service.workloadKind !== 'worker' && service.public === false && !service.gcpIap;
+}
+
 export function healthCheckFailed(status: number, strict: boolean): boolean {
   return status >= (strict ? 400 : 500);
 }
