@@ -31,7 +31,7 @@ func TestCheckoutExecutionOrdersWrites(t *testing.T) {
 	source := "export:" + q.Commit
 	ids := map[string]string{"filesystem": "disk-1", "network": "net-1"}
 	var writes, verified int
-	driver.Write = func(_ context.Context, a VolumeChange) (VolumeWrite, error) {
+	driver.WriteIfAbsent = func(_ context.Context, a VolumeChange) (VolumeWrite, error) {
 		stored := f.inspectExport(t, source).Components
 		key := a.Target.Component
 		if stored[key] != (volumeIdentity{State: planner.Creating}) || verified != writes {
@@ -41,7 +41,7 @@ func TestCheckoutExecutionOrdersWrites(t *testing.T) {
 			t.Fatal("advanced before exporting the verified disk")
 		}
 		writes++
-		return AcknowledgedVolume(ids[key]), nil
+		return a.Attempt().Acknowledged(ids[key]), nil
 	}
 	driver.Observe = func(ctx context.Context, target planner.VolumeTarget, id string) (planner.VolumeObservation, error) {
 		if id != "" {
@@ -86,9 +86,9 @@ func TestCheckoutExecutionCancellation(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	driver := testDriver()
-	driver.Write = func(context.Context, VolumeChange) (VolumeWrite, error) {
+	driver.WriteIfAbsent = func(_ context.Context, change VolumeChange) (VolumeWrite, error) {
 		cancel()
-		return AcknowledgedVolume("disk-1"), context.Canceled
+		return change.Attempt().Acknowledged("disk-1"), context.Canceled
 	}
 	if err := c.ExecuteCheckout(ctx, driver, q); !errors.Is(err, context.Canceled) {
 		t.Fatalf("expected cancellation, got %v", err)
@@ -103,7 +103,9 @@ func TestCheckoutExecutionRefusal(t *testing.T) {
 	f, q, c := checkoutExecution(t, false)
 	base := f.snapshotSync(t).contents
 	driver := testDriver()
-	driver.Write = func(context.Context, VolumeChange) (VolumeWrite, error) { return VolumeNotAttempted(), nil }
+	driver.WriteIfAbsent = func(_ context.Context, change VolumeChange) (VolumeWrite, error) {
+		return change.Attempt().Refused(), nil
+	}
 	if err := c.ExecuteCheckout(t.Context(), driver, q); err == nil {
 		t.Fatal("ignored refusal")
 	}
@@ -122,11 +124,11 @@ func TestCheckoutExecutionLateEdit(t *testing.T) {
 		reads++
 		return observeDisk(ctx, target, id)
 	}
-	driver.Write = func(context.Context, VolumeChange) (VolumeWrite, error) {
+	driver.WriteIfAbsent = func(_ context.Context, change VolumeChange) (VolumeWrite, error) {
 		prior = f.snapshotSync(t).contents
 		edited = append(bytes.Clone(prior), ' ')
 		writeCheckoutFile(t, checkoutBindings, edited)
-		return AcknowledgedVolume("disk-1"), nil
+		return change.Attempt().Acknowledged("disk-1"), nil
 	}
 	if err := c.ExecuteCheckout(t.Context(), driver, q); err == nil || reads != 1 {
 		t.Fatalf("verification ran after a failed export: %d", reads)
@@ -146,7 +148,7 @@ func TestCheckoutExecutionLateEdit(t *testing.T) {
 func TestCheckoutExecutionStopsBeforeDispatch(t *testing.T) {
 	f, q, c := checkoutExecution(t, false)
 	driver := testDriver()
-	driver.Write = func(context.Context, VolumeChange) (VolumeWrite, error) {
+	driver.WriteIfAbsent = func(_ context.Context, change VolumeChange) (VolumeWrite, error) {
 		t.Fatal("dispatched without a durable intent")
 		return VolumeWrite{}, nil
 	}
@@ -165,9 +167,9 @@ func TestCheckoutExecutionStopsBeforeDispatch(t *testing.T) {
 func TestCheckoutExecutionChangedLocal(t *testing.T) {
 	f, q, c := checkoutExecution(t, false)
 	driver := testDriver()
-	driver.Write = func(context.Context, VolumeChange) (VolumeWrite, error) {
+	driver.WriteIfAbsent = func(_ context.Context, change VolumeChange) (VolumeWrite, error) {
 		f.changeBindings(t, "json_set(platform_bindings,'$.privateKey','local-only')")
-		return AcknowledgedVolume("disk-1"), nil
+		return change.Attempt().Acknowledged("disk-1"), nil
 	}
 	if err := c.ExecuteCheckout(t.Context(), driver, q); err == nil {
 		t.Fatal("continued past a concurrent change")
@@ -191,9 +193,9 @@ func interruptedDiskExport(t *testing.T) (*applyFixture, CheckoutVolume, []byte)
 	driver := testDriver()
 	var before []byte
 	var writes int
-	driver.Write = func(context.Context, VolumeChange) (VolumeWrite, error) {
+	driver.WriteIfAbsent = func(_ context.Context, change VolumeChange) (VolumeWrite, error) {
 		writes++
-		return AcknowledgedVolume("disk-1"), nil
+		return change.Attempt().Acknowledged("disk-1"), nil
 	}
 	driver.Observe = func(ctx context.Context, target planner.VolumeTarget, id string) (planner.VolumeObservation, error) {
 		if id != "" {
@@ -230,7 +232,7 @@ func TestCheckoutExecutionFailedPromotion(t *testing.T) {
 func TestCheckoutExecutionUnknown(t *testing.T) {
 	f, q, c := checkoutExecution(t, false)
 	driver := testDriver()
-	driver.Write = func(context.Context, VolumeChange) (VolumeWrite, error) {
+	driver.WriteIfAbsent = func(_ context.Context, change VolumeChange) (VolumeWrite, error) {
 		return VolumeWrite{}, context.DeadlineExceeded
 	}
 	if err := c.ExecuteCheckout(t.Context(), driver, q); err == nil {
@@ -247,7 +249,7 @@ func TestCheckoutExecutionScope(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			f, q, c := checkoutExecution(t, true)
 			driver := testDriver()
-			driver.Write = func(context.Context, VolumeChange) (VolumeWrite, error) {
+			driver.WriteIfAbsent = func(_ context.Context, change VolumeChange) (VolumeWrite, error) {
 				t.Fatal("dispatched an unauthorized checkout write")
 				return VolumeWrite{}, nil
 			}
@@ -295,7 +297,7 @@ func TestCheckoutExecutionLostDuringPublication(t *testing.T) {
 		return published(ctx, repository)
 	}
 	d := testDriver()
-	d.Write = func(context.Context, VolumeChange) (VolumeWrite, error) {
+	d.WriteIfAbsent = func(_ context.Context, change VolumeChange) (VolumeWrite, error) {
 		t.Fatal("dispatched after losing the run during publication lookup")
 		return VolumeWrite{}, nil
 	}
@@ -312,7 +314,7 @@ func TestCheckoutExecutionLostDuringPublication(t *testing.T) {
 func TestCheckoutExecutionProtectsUnresolvedWrite(t *testing.T) {
 	f, q, c := checkoutExecution(t, false)
 	driver := testDriver()
-	driver.Write = func(context.Context, VolumeChange) (VolumeWrite, error) {
+	driver.WriteIfAbsent = func(_ context.Context, change VolumeChange) (VolumeWrite, error) {
 		return VolumeWrite{}, context.DeadlineExceeded
 	}
 	if err := c.ExecuteCheckout(t.Context(), driver, q); err == nil {
@@ -353,7 +355,7 @@ func TestCheckoutExecutionPreflightSize(t *testing.T) {
 	checkoutGit(t, ".", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "Full checkout")
 	q.Commit = fastForwardCheckout(t, filepath.Join(f.dir, "source"), ".")
 	driver := testDriver()
-	driver.Write = func(context.Context, VolumeChange) (VolumeWrite, error) {
+	driver.WriteIfAbsent = func(_ context.Context, change VolumeChange) (VolumeWrite, error) {
 		t.Fatal("released oversized intent")
 		return VolumeWrite{}, nil
 	}
@@ -390,12 +392,12 @@ func TestCheckoutExecutionOtherEnvironment(t *testing.T) {
 	f, q, c := checkoutExecution(t, false)
 	driver := testDriver()
 	var other struct{ Reason, ID string }
-	driver.Write = func(context.Context, VolumeChange) (VolumeWrite, error) {
+	driver.WriteIfAbsent = func(_ context.Context, change VolumeChange) (VolumeWrite, error) {
 		f.typescript(t, map[string]string{"operation": "reserve", "id": f.Independent}, &other)
 		if other.Reason != "reserved" {
 			t.Fatalf("other environment: %+v", other)
 		}
-		return AcknowledgedVolume("disk-1"), nil
+		return change.Attempt().Acknowledged("disk-1"), nil
 	}
 	if err := c.ExecuteCheckout(t.Context(), driver, q); err == nil {
 		t.Fatal("continued during another apply")

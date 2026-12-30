@@ -94,7 +94,7 @@ func (p *volumeOperator) interrupt(t *testing.T, acknowledged bool) {
 	p.use(t)
 	c := p.executionClaim(t, p.Staged, "")
 	d := testDriver()
-	d.Write = func(_ context.Context, a VolumeChange) (VolumeWrite, error) {
+	d.WriteIfAbsent = func(_ context.Context, a VolumeChange) (VolumeWrite, error) {
 		result := p.dispatchComponent(t, a)
 		if a.Target.Component == "network" {
 			if !acknowledged {
@@ -140,7 +140,7 @@ func TestCheckoutHandoffVerifiedNetwork(t *testing.T) {
 	a.checkDispatches(t, "filesystem\nnetwork\n")
 	attachment := a.resumeComponents(t, a.replanComponents(t, "attachment"), got.Components)
 	d := testDriver()
-	d.Write = func(_ context.Context, change VolumeChange) (VolumeWrite, error) {
+	d.WriteIfAbsent = func(_ context.Context, change VolumeChange) (VolumeWrite, error) {
 		if change.Prerequisites["network"] != "net-1" || change.Prerequisites["filesystem"] != "disk-1" {
 			t.Fatal("attachment lost the shared prerequisites")
 		}
@@ -183,7 +183,7 @@ func TestCheckoutHandoffStaleApproval(t *testing.T) {
 		a.publish(t)
 		return target.Absent(), nil
 	}
-	d.Write = func(context.Context, VolumeChange) (VolumeWrite, error) {
+	d.WriteIfAbsent = func(_ context.Context, change VolumeChange) (VolumeWrite, error) {
 		t.Fatal("stale approval repeated a teammate's write")
 		return VolumeWrite{}, nil
 	}
@@ -224,7 +224,7 @@ func TestCheckoutHandoffLatePublication(t *testing.T) {
 		return head, err
 	}
 	d := testDriver()
-	d.Write = func(context.Context, VolumeChange) (VolumeWrite, error) {
+	d.WriteIfAbsent = func(_ context.Context, change VolumeChange) (VolumeWrite, error) {
 		t.Fatal("dispatched a mount removed during intent publication")
 		return VolumeWrite{}, nil
 	}
@@ -256,13 +256,13 @@ func TestCheckoutHandoffRefusedConcurrentWrite(t *testing.T) {
 		return absent, nil
 	}
 	var refused bool
-	d.Write = func(_ context.Context, change VolumeChange) (VolumeWrite, error) {
+	d.WriteIfAbsent = func(_ context.Context, change VolumeChange) (VolumeWrite, error) {
 		if change.Target.Component != "filesystem" || refused {
 			t.Fatal("unexpected write after refusal")
 		}
 		a.checkDispatches(t, "filesystem\nnetwork\n")
 		refused = true
-		return VolumeNotAttempted(), nil
+		return change.Attempt().Refused(), nil
 	}
 	base := b.snapshotSync(t)
 	if err := c.ExecuteCheckout(t.Context(), d, b.q); err == nil || !refused {
@@ -292,7 +292,7 @@ func TestCheckoutHandoffUnpublishedResource(t *testing.T) {
 		}
 		return target.Present("disk-1", planner.VolumeStatus{PendingDeletion: new(false)}), nil
 	}
-	d.Write = func(context.Context, VolumeChange) (VolumeWrite, error) {
+	d.WriteIfAbsent = func(_ context.Context, change VolumeChange) (VolumeWrite, error) {
 		t.Fatal("repeated a visible create")
 		return VolumeWrite{}, nil
 	}

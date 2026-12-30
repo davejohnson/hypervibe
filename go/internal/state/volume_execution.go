@@ -14,25 +14,48 @@ import (
 type VolumeDriver struct {
 	Provider, AccountID string
 	Observe             planner.ObserveVolume
-	Write               func(context.Context, VolumeChange) (VolumeWrite, error)
+	// The provider must atomically require absence at the native target,
+	// including for an unattached component. Leave nil if unsupported.
+	// A read followed by an unconditional write cannot provide this guarantee.
+	WriteIfAbsent func(context.Context, VolumeChange) (VolumeWrite, error)
+}
+
+// All operators compete on the same account and native target. RunID
+// distinguishes the winning request and must never partition that target.
+type VolumeAttempt struct {
+	AccountID string
+	Target    planner.VolumeTarget
+	RunID     string
 }
 
 // Prerequisites maps each direct dependency's component key to the exact
 // verified identity. The driver receives its own copy for this write.
 type VolumeChange struct {
 	planner.VolumeAction
-	Prerequisites map[string]string
+	AccountID, RunID string
+	Prerequisites    map[string]string
 }
 
-// The zero value means the effect is unknown. Only an explicit refusal
-// before dispatch permits undoing a durable intent.
+func (c VolumeChange) Attempt() VolumeAttempt {
+	return VolumeAttempt{AccountID: c.AccountID, Target: c.Target, RunID: c.RunID}
+}
+
+// A provider may replay a prior result. Report the original attempt from
+// the provider's evidence. Use the zero value when ownership is uncertain.
 type VolumeWrite struct {
+	attempt VolumeAttempt
 	id      string
 	refused bool
 }
 
-func AcknowledgedVolume(id string) VolumeWrite { return VolumeWrite{id: id} }
-func VolumeNotAttempted() VolumeWrite          { return VolumeWrite{refused: true} }
+func (a VolumeAttempt) Acknowledged(id string) VolumeWrite {
+	return VolumeWrite{attempt: a, id: id}
+}
+
+// Refused requires positive evidence that this attempt had no effect.
+func (a VolumeAttempt) Refused() VolumeWrite {
+	return VolumeWrite{attempt: a, refused: true}
+}
 
 // Execute consumes the reserved browser review in order. Each new step must
 // still match the exact document saved by the preceding step.
@@ -47,7 +70,7 @@ func (c ApplyClaim) Execute(ctx context.Context, driver VolumeDriver) error {
 	// A recovery plan may combine a local finalization and a later write.
 	for _, change := range c.remaining {
 		action, ok := change.Decision.Action()
-		if !ok || (driver.Write == nil && action.Operation != planner.FinalizeVolume) {
+		if !ok || (driver.WriteIfAbsent == nil && action.Operation != planner.FinalizeVolume) {
 			return c.stop(ctx, errors.New("driver cannot execute all reviewed changes"))
 		}
 	}
@@ -194,13 +217,16 @@ func (s *applyStep) write(ctx context.Context, driver VolumeDriver, m *volumeMou
 			return "", s.refuse(ctx, intent, err)
 		}
 	}
-	result := VolumeNotAttempted()
-	var writeErr error
-	if ctx.Err() == nil {
-		result, writeErr = driver.Write(ctx, VolumeChange{VolumeAction: s.action, Prerequisites: prerequisites})
+	if err := ctx.Err(); err != nil {
+		return "", s.refuse(ctx, intent, err)
+	}
+	change := VolumeChange{VolumeAction: s.action, AccountID: s.claim.scope.AccountID, RunID: s.claim.id, Prerequisites: prerequisites}
+	result, writeErr := driver.WriteIfAbsent(ctx, change)
+	if result.attempt != change.Attempt() {
+		return "", s.interrupt(ctx, errors.New("cannot confirm volume write ownership, inspect retained intent"))
 	}
 	if result.refused && writeErr == nil {
-		return "", s.refuse(ctx, intent, errors.New("volume write was not attempted"))
+		return "", s.refuse(ctx, intent, errors.New("volume write was refused without effect"))
 	}
 	if strings.TrimSpace(result.id) == "" {
 		return "", s.interrupt(ctx, errors.New("unknown volume write outcome, inspect retained intent"))

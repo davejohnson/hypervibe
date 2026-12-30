@@ -35,6 +35,7 @@ Check mistakes that span different boundaries.
 | The executor sends a create before its intent reaches the checkout | Verify both stores before dispatch | Skip the intent export in a disposable build and the failed-export test catches the driver call |
 | A worker verifies the network before exporting its ID | Kill the worker as verification starts and inspect both stores | Skip the ID export and the crash test finds a pending marker |
 | An old approval repeats a teammate's write | Compare the reviewed commit with the published head after saving intent | Skip the publication check and a stale clone dispatches a second create |
+| Two agents claim the same disk | Match the provider receipt to the account, native target and apply run | Disable that comparison and a replay gives both checkouts a success receipt |
 
 The first two cases run against both the packaged runtime and the Go candidate.
 The remaining cases compare volume planning, approvals, reservations and recovery.
@@ -322,15 +323,19 @@ The [Go executor](../../go/internal/state/volume_execution.go) accepts a
 reserved browser approval and a driver scoped to the reviewed provider and
 account. Only tests supply a driver. Go checks the desired mount, native
 service and [local bindings](../../go/internal/state/volume_binding.go).
-It requires a fresh observation of absence before starting a write.
+It requires a fresh observation of absence and a driver that can enforce
+absence atomically at write time. This applies to both creates and attachment
+updates for missing components. A driver without that capability can still
+verify a previously acknowledged ID.
 The local-only executor uses the following transitions. Checkout execution
 also requires a verified export before each handoff.
 
 | Evidence | SQLite state | What can happen next |
 | --- | --- | --- |
 | Pending receipt and intent committed together | `creating` | Dispatch once. An unknown outcome blocks automatic retry even on a new plan |
-| Driver confirms no attempt | Previous bindings restored with a failure receipt | Review again, keeping any completed components |
-| Driver returns an ID | `identified` | Read the exact attachment. On interruption, a fresh review can finalize the disk or component locally |
+| Driver confirms this attempt had no effect | Previous bindings restored with a failure receipt | Review again, keeping any completed components |
+| Missing or mismatched write receipt | `creating` and an interrupted run | Keep the intent and block automatic retries |
+| Driver acknowledges this attempt with an ID | `identified` | Read the exact attachment. On interruption, a fresh review can finalize the disk or component locally |
 | Same target and ID, ready and clear of deletion | `bound` and success receipt committed together | Start the next independent step or finish |
 
 The [execution tests](../../go/internal/state/volume_execution_integration_test.go)
@@ -501,11 +506,32 @@ evidence. A pending export, changed native ID
 or lost component cannot be replaced this way. Go releases SQLite during
 the lookup and rechecks ownership and the exact records before importing.
 
-Directory locks protect one checkout. Two agents can still observe absence
-before either creates a resource. The race test models a provider that
-rejects the second create atomically. A confirmed refusal that restores the
-original file also restores its previous source, including an absent source.
-The test does not establish this guarantee for a live provider.
+### Simultaneous creates
+
+Directory locks protect one checkout. Two agents can observe absence and
+save intent against the same published revision. The provider must allow
+only one create for the account and native target. The apply run ID
+identifies the request that won. Using it as the resource key would give
+each agent a separate disk.
+
+An adapter must establish the original request from provider evidence.
+Copying the current request onto a replayed result would let both agents
+claim success. Go checks the run, account and full target, including the
+component, before accepting either an ID or a refusal.
+
+The [race tests](../../go/internal/state/checkout_race_integration_test.go)
+pause two processes after both have saved intent. A local file link models
+an atomic create for one mount. The tests check both profiles and checkouts.
+
+| Provider response | Result |
+| --- | --- |
+| One success and one confirmed refusal | The loser restores the original file and source, then imports the winner's published binding. The next plan has no work |
+| Both receive the winner's receipt | Only the winner records success. The other run stays interrupted |
+| The winner loses its response and the other agent receives a replay | Both keep unresolved intent. Neither retries automatically |
+
+No live provider has been verified for this contract. A driver must leave
+conditional writes disabled until it can guarantee exclusion and distinguish
+the original attempt on replay.
 
 ## Check both interfaces
 
