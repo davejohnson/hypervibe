@@ -6,6 +6,7 @@ import path from 'node:path';
 import { afterAll, expect, it, vi } from 'vitest';
 import { buildCloudRunConfiguration, gcpEngineBackend, planWithCloudRunRevisionMinimums, type GcpCloudRunServiceInput } from '../../../providers/gcp/tofu/gcp-engine.backend.js';
 import { ensureEngineBinary } from '../install.js';
+import { parseEnginePlan } from '../plan-mapping.js';
 import { runTofu } from '../runner.js';
 import { materializeWorkingDirectory } from '../workspace.js';
 
@@ -18,6 +19,8 @@ const cases = [
   { name: 'maximum', desired: { maxInstances: 5 }, observed: undefined, actions: ['update'], expected: [{ max_instance_count: 5 }] },
   { name: 'capped', desired: { maxInstances: 5 }, observed: { maxInstanceCount: 5 }, actions: ['no-op'], expected: [{ max_instance_count: 5 }] },
   { name: 'reset', desired: {}, observed: { minInstanceCount: 2 }, actions: ['update'], expected: [{ min_instance_count: 0 }] },
+  { name: 'port', desired: { port: 9090 }, observed: undefined, actions: ['update'], expected: [] },
+  { name: 'invoker', desired: { public: true }, observed: undefined, actions: ['no-op'], expected: [] },
 ];
 const projectId = 'synthetic-project';
 const region = 'us-central1';
@@ -55,7 +58,7 @@ it('converges normalized Cloud Run revision scaling and plans requested limits w
     logicalName: name, resourceName: name, workload: 'web', public: false, initialImage: image, runtimeServiceAccountEmail: email, ...desired,
   }));
   const input = { projectId, region, services };
-  const configuration = buildCloudRunConfiguration(input);
+  let configuration = buildCloudRunConfiguration(input);
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
   const endpoint = `http://127.0.0.1:${(server.address() as AddressInfo).port}/`;
   const provider = configuration.files['provider.tf.json'] as { provider: { google: object[] } };
@@ -78,8 +81,8 @@ it('converges normalized Cloud Run revision scaling and plans requested limits w
   const decisions: boolean[] = [];
   const changes = await planWithCloudRunRevisionMinimums(services, async verify => {
     if (decisions.length) {
-      const rebuilt = buildCloudRunConfiguration(input);
-      fs.writeFileSync(path.join(work, 'cloudrun.tf.json'), JSON.stringify(rebuilt.files['cloudrun.tf.json']));
+      configuration = buildCloudRunConfiguration(input);
+      fs.writeFileSync(path.join(work, 'cloudrun.tf.json'), JSON.stringify(configuration.files['cloudrun.tf.json']));
     }
     const plan = await runTofu({ kind: 'plan', out: planFile }, { ...options, env });
     expect(plan.exitCode, plan.stderr || plan.stdout).toBe(2);
@@ -91,7 +94,16 @@ it('converges normalized Cloud Run revision scaling and plans requested limits w
       expect(reset.change.actions).toEqual(['no-op']);
       expect(reset.change.after.template[0].scaling).toMatchObject([{ min_instance_count: 2 }]);
     }
-    decisions.push(verify(candidate));
+    const accepted = verify(candidate);
+    decisions.push(accepted);
+    if (accepted) {
+      // Record the same value-free boundary the two planners consume. The
+      // private configuration and raw OpenTofu plan stay in the temp directory.
+      const parsed = parseEnginePlan(shown.stdout);
+      const resources = configuration.resources;
+      expect(parsed.changes.map(c => c.address).sort()).toEqual(Object.keys(resources).sort());
+      await expect(JSON.stringify({ parsed, resources }, null, 2) + '\n').toMatchFileSnapshot('./fixtures/cloud-run-plan.json');
+    }
     return candidate.resource_changes;
   });
   expect(decisions).toEqual([false, true]);

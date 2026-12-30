@@ -36,9 +36,11 @@ Check mistakes that span different boundaries.
 | A worker verifies the network before exporting its ID | Kill the worker as verification starts and inspect both stores | Skip the ID export and the crash test finds a pending marker |
 | An old approval repeats a teammate's write | Compare the reviewed commit with the published head after saving intent | Skip the publication check and a stale clone dispatches a second create |
 | Two agents claim the same disk | Match the provider receipt to the account, native target and apply run | Disable that comparison and a replay gives both checkouts a success receipt |
+| An unknown scaling block hides a potential charge | Treat an unknown parent as a change to its cost settings | Ignore the parent in a disposable build and the Cloud Run comparison catches a missing charge flag and approval |
 
 The first two cases run against both the packaged runtime and the Go candidate.
-The remaining cases compare volume planning, approvals, reservations and recovery.
+The remaining cases compare Cloud Run planning, volume planning, approvals,
+reservations and recovery.
 Reassess the design if the same mistakes still pass, or preventing one
 requires editing both interfaces.
 
@@ -187,6 +189,38 @@ record at 1 MiB. A nonblank override takes precedence. Missing, malformed or
 unsafe keys stop the read. Go never generates a replacement key or changes
 permissions. This checks file and message compatibility only. It does not
 test live credentials, select an account, renew sessions or migrate a store.
+
+### Comparing Cloud Run plans
+
+The [pinned engine test](../../src/adapters/engine/opentofu/__tests__/cloud-run-scaling-plan.test.ts)
+runs OpenTofu 1.13.9 and the Google provider 8.9.0 against synthetic Cloud Run
+responses on localhost. It records the accepted plan after the engine has
+checked whether a revision minimum needs resetting. The
+[recording](../../src/adapters/engine/opentofu/__tests__/fixtures/cloud-run-plan.json)
+contains parsed changes, attribute paths, public access labels and resource
+mappings. Raw plan values, credentials and configuration files stay out.
+
+The [Go preview](../../go/internal/planner/cloudrun/plan.go) and
+[TypeScript comparison](../../test/runtime/cloud-run-plan.mjs) independently
+group those changes into service actions. They compare independent actions
+by exact ID and preserve the order of operations within an action. They also
+compare changed fields, access labels, cost flags, required confirmations,
+blockers and unmanaged deletions. The preview has no CLI, MCP or apply entry
+point.
+
+| Recorded observation | Expected decision |
+| --- | --- |
+| Default scaling or an unchanged maximum | No engine operation |
+| New minimum, new maximum or reset minimum | Update with a potential charge and explicit confirmation |
+| Port change alone | Update without a scaling charge |
+| Public invoker added to an unchanged service | Confirm the public grant. Only the IAM address may change |
+
+Separate synthetic cases exercise unknown costs, sensitive fields, adoption,
+replacement and unmanaged changes. The [Go tests](../../go/internal/planner/cloudrun/plan_test.go)
+also check the decisions independently and reject incomplete evidence or
+unrecognized access labels.
+This checks translation after the TypeScript engine parser has removed
+values. It does not verify live GCP access, apply behavior or pricing.
 
 ### Planning a retained service volume
 

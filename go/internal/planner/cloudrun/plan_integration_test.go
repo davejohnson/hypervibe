@@ -1,0 +1,65 @@
+//go:build integration
+
+package cloudrun_test
+
+import (
+	"bytes"
+	"context"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
+	"os/exec"
+	"slices"
+	"testing"
+	"time"
+
+	"github.com/davejohnson/hypervibe/go/internal/planner/cloudrun"
+)
+
+func TestPlansMatchTypeScript(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "node", "../../../../test/runtime/cloud-run-plan.mjs")
+	dir := t.TempDir()
+	cmd.Env = []string{"HOME=" + dir, "USERPROFILE=" + dir, "HYPERVIBE_DATA_DIR=" + dir}
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("TypeScript Cloud Run plans: %v\n%s", err, output)
+	}
+	var cases []struct {
+		Name          string         `json:"name"`
+		Observation   jsontext.Value `json:"observation"`
+		Expected      jsontext.Value `json:"expected"`
+		Confirmations []string       `json:"confirmations"`
+	}
+	if err := json.Unmarshal(output, &cases, json.RejectUnknownMembers(true)); err != nil {
+		t.Fatal(err)
+	}
+	if len(cases) == 0 || cases[0].Name != "recorded Cloud Run plan" {
+		t.Fatal("missing pinned Cloud Run recording")
+	}
+	for _, c := range cases {
+		t.Run(c.Name, func(t *testing.T) {
+			plan, err := cloudrun.Preview(c.Observation)
+			if err != nil {
+				t.Fatal(err)
+			}
+			raw, err := json.Marshal(plan)
+			if err != nil {
+				t.Fatal(err)
+			}
+			actual := jsontext.Value(raw)
+			if err := actual.Canonicalize(); err != nil {
+				t.Fatal(err)
+			}
+			if err := c.Expected.Canonicalize(); err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(actual, c.Expected) {
+				t.Fatalf("Go: %s\nTypeScript: %s", actual, c.Expected)
+			}
+			if ids := plan.Confirmations(); !slices.Equal(ids, c.Confirmations) {
+				t.Fatalf("Go confirmations %v, TypeScript %v", ids, c.Confirmations)
+			}
+		})
+	}
+}
