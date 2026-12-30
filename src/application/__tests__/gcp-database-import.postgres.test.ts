@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { appendFileSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import * as transfer from '../../domain/services/postgres-transfer.service.js';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -9,10 +9,12 @@ import * as sql from '../../adapters/providers/gcp/gcp-data.client.js';
 import * as secrets from '../../adapters/providers/gcp/gcp-secret-manager.client.js';
 import { projectSpecSchema } from '../../domain/spec/spec.schema.js';
 import { startPostgres, postgresBin, type LocalPostgres } from './pause-fixtures.js';
+import { runWithWorkspaceDirectories } from '../../lib/workspace-context.js';
 import { registerCoreTools } from '../../tools/core.tools.js';
 import { createCommandContext } from '../context.js';
 import { CommandRegistry } from '../commands.js';
 import * as engine from '../infrastructure-engine.js';
+import * as domains from '../moved-domain-record.js';
 import * as login from '../infrastructure-engine-database.js';
 import * as archive from '../../domain/services/postgres-archive.service.js';
 
@@ -55,10 +57,11 @@ afterEach(() => {
   vi.unstubAllEnvs();
 });
 
-function fixture() {
+function fixture(remote?: string) {
   const ctx = createCommandContext();
-  const project = ctx.repos.projects.create({ name: 'archive-test', defaultPlatform: 'cloudrun' });
+  const project = ctx.repos.projects.create({ name: 'archive-test', defaultPlatform: 'cloudrun', gitRemoteUrl: remote });
   const spec = projectSpecSchema.parse({ version: 1, project: project.name, environments: { staging: {
+    ...(remote && { production: true }),
     hosting: { provider: 'cloudrun', region, gcpProjectId: cloudProject }, services: { web: {} },
     database: { provider: 'cloudsql', engine: 'postgres', version, placement: 'dedicated', appAccess: 'database-only' },
   } } });
@@ -83,13 +86,13 @@ function fixture() {
     try { return await work(client); } finally { await server.close(client); }
   });
   const restore = vi.spyOn(archive, 'restoreArchive');
-  const commands = new CommandRegistry();
+  const commands = new CommandRegistry(ctx);
   registerCoreTools(commands, ctx);
   const preview = (options = {}) => commands.execute('hv_plan', { project: project.name, env: 'staging',
     scope: 'database-import', postgresArchive: file, ...options });
   const review = async () => {
     const planned = await preview();
-    expect(planned).toMatchObject({ ok: true, data: { confirmActions: [expect.any(String)] } });
+    expect(planned, planned.error?.message).toMatchObject({ ok: true, data: { confirmActions: [expect.any(String)] } });
     const { planId, confirmActions, htmlPath } = planned.data as { planId: string; confirmActions: string[]; htmlPath: string };
     const html = readFileSync(htmlPath, 'utf8');
     for (const output of [JSON.stringify(planned), JSON.stringify(ctx.repos.runs.findById(planId)), html]) {
@@ -99,10 +102,53 @@ function fixture() {
     expect(html.includes(path.basename(file)) && html.includes(cloudProject) && html.includes(instance)).toBe(true);
     return (confirm = true) => commands.execute('hv_apply', { project: project.name, planId, confirmActions: confirm ? confirmActions : [] });
   };
-  return { native, restore, preview, review };
+  return { native, restore, preview, review, ctx, project, environment, spec, commands };
 }
 
 describe('an approved local backup to a dedicated Google database', () => {
+  it('checks the selected binding before preview and apply without rewriting an unrelated environment', async () => {
+    const root = mkdtempSync(path.join(directory, 'repo-'));
+    const remote = path.join(root, 'remote.git'), app = path.join(root, 'app');
+    const git = (cwd: string, ...args: string[]) => execFileSync('git', args, { cwd, stdio: 'pipe' });
+    git(root, 'init', '--bare', '--initial-branch=main', remote);
+    git(root, 'clone', remote, app);
+    const { preview, review, ctx, project, environment, spec, restore, commands } = fixture(remote);
+    const syncDomain = vi.spyOn(domains, 'syncMovedDomainRecord');
+    const other = ctx.repos.environments.create({ projectId: project.id, name: 'preview',
+      platformBindings: { provider: 'cloudrun', projectId: 'example-preview', region, engine: { kind: 'opentofu' } } });
+    const config = path.join(app, '.hypervibe');
+    mkdirSync(config);
+    writeFileSync(path.join(config, 'spec.json'), JSON.stringify(spec));
+    writeFileSync(path.join(config, 'bindings.json'), JSON.stringify({ version: 1, project: project.name, environments: {
+      staging: { platformBindings: environment.platformBindings },
+      preview: { platformBindings: { ...other.platformBindings, engine: { kind: 'opentofu', database: { instanceName: 'preview-db' } } } },
+    } }));
+    git(app, 'add', '.hypervibe');
+    git(app, '-c', 'user.name=Test', '-c', 'user.email=test@example.test', 'commit', '-m', 'Publish bindings');
+    git(app, 'push', 'origin', 'main');
+    vi.stubEnv('HYPERVIBE_DISABLE_REPO_SPEC', '0');
+    await runWithWorkspaceDirectories([app], async () => {
+      expect(() => ctx.resolveProjectOrThrow({ project: project.name, readOnly: true })).toThrow();
+      expect((await commands.execute('hv_plan', { project: project.name, env: environment.name })).ok).toBe(false);
+      expect(sql.sqlAdmin).not.toHaveBeenCalled();
+      const apply = await review();
+      const original = environment.platformBindings;
+      // This machine learned a new ID in a different checkout. Keep the published checkout unchanged.
+      const updateLocal = (bindings: Record<string, unknown>) => runWithWorkspaceDirectories([root], async () =>
+        ctx.repos.environments.updatePlatformBindings(environment.id, bindings));
+      await updateLocal({ ...original, engine: { kind: 'opentofu', database: { instanceName: 'replacement' } } });
+      vi.mocked(sql.sqlAdmin).mockClear();
+      expect((await preview()).ok).toBe(false);
+      expect((await apply()).ok).toBe(false);
+      expect(sql.sqlAdmin).not.toHaveBeenCalled();
+      expect(restore).not.toHaveBeenCalled();
+      await updateLocal(original);
+      const applied = await apply();
+      expect(applied, applied.error?.message).toMatchObject({ ok: true, data: { applied: true } });
+      expect(ctx.repos.environments.findById(other.id)?.platformBindings).toEqual(other.platformBindings);
+      expect(syncDomain).not.toHaveBeenCalled();
+    });
+  }, 30_000);
   it('requires exact consent, imports once as app_owner, then refuses another import', async () => {
     const { restore, preview, review } = fixture();
     const apply = await review();
