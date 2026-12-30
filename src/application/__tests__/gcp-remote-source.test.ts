@@ -1153,3 +1153,149 @@ describe('GCP queue-triggered on-demand worker release boundary', () => {
     expect(f.fetch.mock.calls.some(([url]) => String(url).includes('/workerPools/'))).toBe(false);
   });
 });
+
+describe('GCP release post-deploy health checks for private and IAP-protected Cloud Run services', () => {
+  function registerPinnedGcpConnection() {
+    const connections = new ConnectionRepository();
+    const pinned = connections.create({
+      provider: 'cloudrun',
+      scope: 'owner/app#gcp:demo-project',
+      credentialsEncrypted: getSecretStore().encryptObject({
+        projectId: 'demo-project',
+        runtimeServiceAccountEmail: 'runtime@demo-project.iam.gserviceaccount.com',
+        credentials: JSON.stringify({
+          type: 'service_account',
+          project_id: 'demo-project',
+          private_key: 'test-private-key',
+          client_email: 'deploy@demo-project.iam.gserviceaccount.com',
+        }),
+      }),
+    });
+    connections.updateStatus(pinned.id, 'verified');
+  }
+
+  it('does not mint a Cloud Run service-audience OIDC token for gcpIap services and accepts IAP 302 without failing', async () => {
+    const f = fixture('owner/app');
+    registerPinnedGcpConnection();
+    const image = `us-central1-docker.pkg.dev/demo-project/hypervibe/staging-web@sha256:${'b'.repeat(64)}`;
+    const serviceUrl = 'https://web-iap.a.run.app';
+    f.uploadBuild.mockResolvedValue({ success: true, imageUri: image });
+    const idTokenSpy = vi.spyOn(CloudRunAdapter.prototype, 'engineIdToken').mockResolvedValue('wrong-audience-oidc-token');
+    const spec = projectSpecSchema.parse({
+      version: 1, project: f.project.name, gitRemoteUrl: f.project.gitRemoteUrl,
+      environments: {
+        staging: {
+          hosting: { provider: 'cloudrun', gcpProjectId: 'demo-project', region: 'us-central1' },
+          services: {
+            web: { workloadKind: 'web', public: false, gcpIap: true, healthCheckPath: '/api/health' },
+          },
+        },
+      },
+    });
+    let currentImage = 'us-central1-docker.pkg.dev/demo-project/hypervibe/staging-web@sha256:' + '0'.repeat(64);
+    let healthStatusWhenUnauthed = 302;
+    const prevFetch = f.fetch.getMockImplementation()!;
+    f.fetch.mockImplementation(async (url: string | URL, init?: RequestInit) => {
+      const target = String(url);
+      if (target.includes('/services/web-staging')) {
+        if (init?.method === 'PATCH') {
+          currentImage = image;
+          return Response.json({ name: 'projects/demo-project/locations/us-central1/operations/op-1', done: true });
+        }
+        return Response.json({
+          name: 'projects/demo-project/locations/us-central1/services/web-staging',
+          uid: webUid, etag: 'service-etag', uri: serviceUrl,
+          labels: { 'managed-by': 'hypervibe', 'hv-service': 'web' },
+          template: { containers: [{ image: currentImage }] },
+          terminalCondition: { state: 'CONDITION_SUCCEEDED' },
+          latestReadyRevision: 'web-staging-00002', latestCreatedRevision: 'web-staging-00002',
+        });
+      }
+      if (target === `${serviceUrl}/api/health`) {
+        expect(init?.redirect).toBe('manual');
+        const headers = new Headers(init?.headers);
+        // Real Google Cloud IAP rejects a Cloud Run service-audience OIDC Bearer token with 401.
+        if (headers.get('authorization')) return new Response('Invalid IAP credentials', { status: 401 });
+        return new Response(null, { status: healthStatusWhenUnauthed, headers: { location: 'https://accounts.google.com/o/oauth2/v2/auth' } });
+      }
+      return prevFetch(target, init);
+    });
+
+    const released = await releaseGcpEngineServices(f.ctx, {
+      project: f.project, spec, environmentName: 'staging', specRevision: 1, revision: sha,
+    });
+    if ('blocked' in released) throw new Error(released.blocked);
+    expect(idTokenSpy).not.toHaveBeenCalled();
+    expect(released.results).toEqual([
+      expect.objectContaining({ service: 'web', status: 'released', health: { status: 302, path: '/api/health' } }),
+    ]);
+
+    // Counterexample: a 5xx from the IAP-protected endpoint still fails the release loudly.
+    healthStatusWhenUnauthed = 503;
+    const failed = await releaseGcpEngineServices(f.ctx, {
+      project: f.project, spec, environmentName: 'staging', specRevision: 1, revision: sha,
+    });
+    if ('blocked' in failed) throw new Error(failed.blocked);
+    expect(failed.results[0]).toMatchObject({ service: 'web', status: 'failed', health: { status: 503, path: '/api/health' } });
+  });
+
+  it('still mints a Cloud Run OIDC token and enforces strict < 400 health checks for non-IAP private services', async () => {
+    const f = fixture('owner/app');
+    registerPinnedGcpConnection();
+    const image = `us-central1-docker.pkg.dev/demo-project/hypervibe/staging-web@sha256:${'d'.repeat(64)}`;
+    const serviceUrl = 'https://web-private.a.run.app';
+    f.uploadBuild.mockResolvedValue({ success: true, imageUri: image });
+    const idTokenSpy = vi.spyOn(CloudRunAdapter.prototype, 'engineIdToken').mockResolvedValue('valid-cloudrun-oidc-token');
+    const spec = projectSpecSchema.parse({
+      version: 1, project: f.project.name, gitRemoteUrl: f.project.gitRemoteUrl,
+      environments: {
+        staging: {
+          hosting: { provider: 'cloudrun', gcpProjectId: 'demo-project', region: 'us-central1' },
+          services: {
+            web: { workloadKind: 'web', public: false, healthCheckPath: '/health' },
+          },
+        },
+      },
+    });
+    let currentImage = 'us-central1-docker.pkg.dev/demo-project/hypervibe/staging-web@sha256:' + '0'.repeat(64);
+    let probeStatus = 200;
+    const prevFetch = f.fetch.getMockImplementation()!;
+    f.fetch.mockImplementation(async (url: string | URL, init?: RequestInit) => {
+      const target = String(url);
+      if (target.includes('/services/web-staging')) {
+        if (init?.method === 'PATCH') {
+          currentImage = image;
+          return Response.json({ name: 'projects/demo-project/locations/us-central1/operations/op-2', done: true });
+        }
+        return Response.json({
+          name: 'projects/demo-project/locations/us-central1/services/web-staging',
+          uid: webUid, etag: 'service-etag', uri: serviceUrl,
+          labels: { 'managed-by': 'hypervibe', 'hv-service': 'web' },
+          template: { containers: [{ image: currentImage }] },
+          terminalCondition: { state: 'CONDITION_SUCCEEDED' },
+          latestReadyRevision: 'web-staging-00003', latestCreatedRevision: 'web-staging-00003',
+        });
+      }
+      if (target === `${serviceUrl}/health`) {
+        const headers = new Headers(init?.headers);
+        expect(headers.get('authorization')).toBe('Bearer valid-cloudrun-oidc-token');
+        return new Response('ok', { status: probeStatus });
+      }
+      return prevFetch(target, init);
+    });
+
+    const ok = await releaseGcpEngineServices(f.ctx, {
+      project: f.project, spec, environmentName: 'staging', specRevision: 1, revision: sha,
+    });
+    if ('blocked' in ok) throw new Error(ok.blocked);
+    expect(idTokenSpy).toHaveBeenCalledWith(serviceUrl);
+    expect(ok.results[0]).toMatchObject({ service: 'web', status: 'released', health: { status: 200, path: '/health' } });
+
+    probeStatus = 401;
+    const denied = await releaseGcpEngineServices(f.ctx, {
+      project: f.project, spec, environmentName: 'staging', specRevision: 1, revision: sha,
+    });
+    if ('blocked' in denied) throw new Error(denied.blocked);
+    expect(denied.results[0]).toMatchObject({ service: 'web', status: 'failed', health: { status: 401, path: '/health' } });
+  });
+});

@@ -71,7 +71,7 @@ if (!isJob && healthPath) {
     if (!idToken) throw new Error('IAM Credentials returned no OIDC identity token for ' + healthPath);
     headers.Authorization = 'Bearer ' + idToken;
   }
-  const response = await fetch(new URL(healthPath, after.uri), authSa ? { headers } : undefined);
+  const response = await fetch(new URL(healthPath, after.uri), { redirect: 'manual', ...(authSa ? { headers } : {}) });
   // Mirrors healthCheckFailed in release-health.ts: a declared path on a public service, or an authenticated private probe, must answer below 400.
   if (response.status >= ((process.env.HYPERVIBE_HEALTH_STRICT === '1' || Boolean(authSa)) ? 400 : 500)) throw new Error(healthPath + ' returned HTTP ' + response.status);
   console.log('Health ' + healthPath + ': HTTP ' + response.status);
