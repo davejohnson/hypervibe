@@ -63,12 +63,23 @@ async function listZones(provider: DnsProvider, name: string, material: Material
     check(material.token);
     const active = getActiveCloudflareIntegration();
     check(active?.dnsObservation);
-    return active.dnsObservation.discoverZones({
+    const expectedAccountId = credentials.accountId ? textValue(credentials.accountId) : undefined;
+    const listed = await active.dnsObservation.discoverZones({
       name,
       token: material.token,
-      ...(credentials.accountId ? { accountId: textValue(credentials.accountId) } : {}),
+      ...(expectedAccountId ? { accountId: expectedAccountId } : {}),
       signal,
     });
+    check(Array.isArray(listed) && listed.length <= 20);
+    for (const candidate of listed) {
+      check(candidate && typeof candidate === 'object' && candidate.provider === 'cloudflare');
+      check(normalizeDnsName(textValue(candidate.zoneName)) === name);
+      const id = textValue(candidate.zoneId);
+      const accountId = textValue(candidate.scope?.accountId);
+      check(/^[a-f0-9]{32}$/.test(id) && /^[a-f0-9]{32}$/.test(accountId) && (!expectedAccountId || accountId === expectedAccountId));
+      add(id, { accountId });
+    }
+    return candidates;
   }
   await pages(async cursor => {
     signal.throwIfAborted();
@@ -195,8 +206,23 @@ export async function discoverDnsZone(ctx: CommandContext, hostname: string, rep
           : provider === 'aws'
             ? await new AwsDnsObserver(zone, material.route53!, material.awsAccountId!).observeZone()
             : await new HttpDnsObserver(zone, material.token!).observeZone();
-        check(observed.status === 'present' && observed.value.providerNativeId && observed.value.visibility !== 'unknown'
-          && (!zone.listedNativeId || zone.listedNativeId === observed.value.providerNativeId));
+        check(
+          observed.status === 'present'
+          && observed.value.providerNativeId
+          && observed.value.visibility !== 'unknown'
+          && observed.value.identity.provider === provider
+          && observed.value.identity.zoneId === zone.zoneId
+          && normalizeDnsName(observed.value.identity.zoneName) === name
+          && (!zone.listedNativeId || zone.listedNativeId === observed.value.providerNativeId)
+          && (
+            provider !== 'cloudflare'
+            || (
+              observed.value.providerNativeId === zone.zoneId
+              && observed.value.identity.scope.accountId === zone.scope.accountId
+              && (!credentials.accountId || observed.value.identity.scope.accountId === textValue(credentials.accountId))
+            )
+          )
+        );
         if (observed.value.visibility !== 'public') continue;
         const nativeNs = canonicalNameservers(observed.value.nameservers);
         check(nativeNs.length);

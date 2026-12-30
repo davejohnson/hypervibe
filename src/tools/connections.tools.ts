@@ -617,8 +617,11 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
             next: ['hv_connections'],
           });
       }
+      // Re-read live provider registrations so removing a plugin while the server is
+      // running immediately fails closed instead of hitting stale metadata.
+      const activeProviderNames = [...new Set([...providerRegistry.names(), ...secretManagerRegistry.names()])];
       // Stale connections for unregistered providers must stay removable.
-      if (requestedAction !== 'remove' && !providerNames.includes(provider)) {
+      if (requestedAction !== 'remove' && !activeProviderNames.includes(provider)) {
         if (provider === 'cloudflare' && !hasActiveCloudflareIntegration()) {
           const msg = missingCloudflarePluginMessage('Managing Cloudflare connections');
           return commandError('UNSUPPORTED', msg, {
@@ -627,7 +630,7 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
           });
         }
         return commandError('VALIDATION', `Unknown provider: ${provider}.`, {
-          hint: `Available providers: ${providerNames.join(', ')}`,
+          hint: `Available providers: ${activeProviderNames.join(', ')}`,
         });
       }
       if (requestedAction === 'describe') {
@@ -646,7 +649,19 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
           ...(environment ? { environment } : {}),
           ...(scope ? { scope } : {}),
         };
-        const metadata = providerRegistry.getMetadata(provider) ?? secretManagerRegistry.getMetadata(provider)!;
+        const metadata = providerRegistry.getMetadata(provider) ?? secretManagerRegistry.getMetadata(provider);
+        if (!metadata) {
+          if (provider === 'cloudflare' && !hasActiveCloudflareIntegration()) {
+            const msg = missingCloudflarePluginMessage('Managing Cloudflare connections');
+            return commandError('UNSUPPORTED', msg, {
+              details: { pluginMissing: true, package: CLOUDFLARE_PLUGIN_PACKAGE },
+              hint: msg,
+            });
+          }
+          return commandError('VALIDATION', `Unknown provider: ${provider}.`, {
+            hint: `Available providers: ${activeProviderNames.join(', ')}`,
+          });
+        }
         const connectionSetup = connectionSetupDetails(provider, { ...context, ...(formRoles ? { requiredCredentialKeys: formRoles } : {}) });
         return commandSuccess({
           provider: role ? { name: provider, displayName: metadata.displayName } : providerDiscoveryEntry(metadata, context),

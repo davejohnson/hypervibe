@@ -89,8 +89,7 @@ import { environmentUsesManagedCi, resolveDevOpsSelection } from '../spec/devops
 import { devOpsProviderRegistry } from '../registry/devops.registry.js';
 import { hasActiveCloudflareIntegration } from '../registry/cloudflare-integration.registry.js';
 import {
-  cloudflareScopeHintsForEnvironment,
-  environmentUsesCloudflare,
+  cloudflareConnectionRequirementsForEnvironment,
   missingCloudflarePluginMessage,
 } from './cloudflare-plugin.contract.js';
 import { hasActiveIosIntegration, planIosThroughRegistry } from '../registry/ios-integration.registry.js';
@@ -921,13 +920,14 @@ export class PlanService {
   /** Connections that must exist+verify before apply can run. */
   preflight(environmentSpec: EnvironmentSpec, environmentName?: string, projectSpec?: ProjectSpec, environment?: Pick<Environment, 'platformBindings'> | null): Array<{ category?: 'connection' | 'prerequisite'; provider: string; reason: string; scope?: string; policy?: 'hard' | 'action-scoped-if-independent-actions'; requiredCredentialKeys?: string[] }> {
     const blocked: Array<{ category?: 'connection' | 'prerequisite'; provider: string; reason: string; scope?: string; policy?: 'hard' | 'action-scoped-if-independent-actions'; requiredCredentialKeys?: string[] }> = [];
-    const required: Array<{ provider: string; scopeHints?: string[] }> = [
+    const required: Array<{ provider: string; scopeHints?: string[]; exactScope?: string }> = [
       { provider: environmentSpec.hosting.provider },
     ];
     if (environmentSpec.database) required.push({ provider: environmentSpec.database.provider });
     if (environmentSpec.cache) required.push({ provider: environmentSpec.cache.provider });
     for (const storage of Object.values(environmentSpec.storage ?? {})) required.push({ provider: storage.provider });
-    if (environmentUsesCloudflare(environmentSpec, environment)) {
+    const cloudflareReqs = cloudflareConnectionRequirementsForEnvironment(environmentSpec, environment);
+    if (cloudflareReqs.length > 0) {
       if (!hasActiveCloudflareIntegration()) {
         blocked.push({
           category: 'prerequisite',
@@ -936,8 +936,13 @@ export class PlanService {
           reason: missingCloudflarePluginMessage(),
         });
       } else {
-        const hints = cloudflareScopeHintsForEnvironment(environmentSpec);
-        required.push({ provider: 'cloudflare', ...(hints.length > 0 ? { scopeHints: hints } : {}) });
+        for (const req of cloudflareReqs) {
+          required.push({
+            provider: 'cloudflare',
+            ...(req.scopeHints.length > 0 ? { scopeHints: req.scopeHints } : {}),
+            ...(req.exactScope ? { exactScope: req.exactScope } : {}),
+          });
+        }
       }
     }
     if (hasSendGridEmail(environmentSpec.email)) required.push({ provider: 'sendgrid' });
@@ -981,22 +986,29 @@ export class PlanService {
     }
     const seen = new Set<string>();
     for (const requirement of required) {
-      const key = `${requirement.provider}:${requirement.scopeHints?.join('|') ?? '*'}`;
+      const key = `${requirement.provider}:${requirement.exactScope ? `exact:${requirement.exactScope}` : requirement.scopeHints?.join('|') ?? '*'}`;
       if (seen.has(key)) continue;
       seen.add(key);
       const connectionProviders = providerRegistry.connectionProviders(requirement.provider);
-      const scoped = requirement.scopeHints?.length
+      const exactLookupScope = requirement.exactScope
+        ? (requirement.exactScope === 'global' ? null : requirement.exactScope)
+        : undefined;
+      const scoped = requirement.exactScope !== undefined
         ? connectionProviders
-          .map((connectionProvider) => this.connectionRepo.findBestVerifiedMatchFromHints(connectionProvider, requirement.scopeHints!))
-          .find((candidate) => candidate !== null)
-        : null;
-      const verified = requirement.scopeHints?.length
+          .map((connectionProvider) => this.connectionRepo.findByProviderAndScope(connectionProvider, exactLookupScope ?? null))
+          .find((candidate) => candidate !== null && candidate.status === 'verified') ?? null
+        : requirement.scopeHints?.length
+          ? connectionProviders
+            .map((connectionProvider) => this.connectionRepo.findBestVerifiedMatchFromHints(connectionProvider, requirement.scopeHints!))
+            .find((candidate) => candidate !== null)
+          : null;
+      const verified = requirement.exactScope !== undefined || requirement.scopeHints?.length
         ? Boolean(scoped)
         : connectionProviders.some((connectionProvider) =>
           this.connectionRepo.findAllByProvider(connectionProvider).some((connection) => connection.status === 'verified')
         );
       if (!verified) {
-        const scope = requirement.scopeHints?.[0];
+        const scope = requirement.exactScope ?? requirement.scopeHints?.[0];
         blocked.push({
           provider: requirement.provider,
           requiredCredentialKeys: providerRequiredCredentialKeys(requirement.provider),
@@ -2480,7 +2492,7 @@ export class PlanService {
       : dataMigration.pending
       ? this.providerPreflight(dataMigration.providers)
       : [
-          ...this.preflight(environmentSpec, environmentName, specResult.spec),
+          ...this.preflight(environmentSpec, environmentName, specResult.spec, environment),
           ...this.projectPreflight(projectForPlan, specResult.spec, environmentName),
         ];
     const sourceWarnings = await this.checkBranchDeploySource(projectForPlan, environmentSpec);

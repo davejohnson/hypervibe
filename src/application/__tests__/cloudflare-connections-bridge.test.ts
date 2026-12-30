@@ -369,4 +369,203 @@ describe('Cloudflare PR 3 bridge: connections, checklist, preflight, zone discov
     expect(postureSpy).toHaveBeenCalledTimes(1);
     expect(drift.warnings[0]).toContain('DNS only (proxied: false / gray cloud)');
   });
+
+  it('rejects contradictory plugin zone identities and enforces live revocation, distinct scopes, redirects, Turnstile hostnames, and persisted bindings', async () => {
+    const ctx = createCommandContext();
+    // Build CommandRegistry BEFORE suspending Cloudflare to verify live revocation on an already-running server
+    const runningCommands = createCommandRegistry(ctx);
+
+    // 1. Distinct zones & exact pinned connectionScope cannot be satisfied by unrelated tokens
+    const netConn = ctx.repos.connections.create({
+      provider: 'cloudflare',
+      scope: 'example.net',
+      credentialsEncrypted: ctx.secretStore.encryptObject({ apiToken: 'tok-net', accountId: ACCOUNT_ID }),
+    });
+    ctx.repos.connections.updateStatus(netConn.id, 'verified');
+
+    const multiZoneEnv = environmentSpecSchema.parse({
+      hosting: { provider: 'cloudrun', region: 'us-central1' },
+      domain: 'app.example.com',
+      dns: { provider: 'cloudflare', zone: { id: ZONE_ID, name: 'example.com', accountId: ACCOUNT_ID } },
+      domains: [{
+        domain: 'api.example.net',
+        dns: { provider: 'cloudflare', zone: { id: 'c'.repeat(32), name: 'example.net', accountId: ACCOUNT_ID } },
+      }],
+      services: { web: {} },
+    });
+    const multiSpec = projectSpecSchema.parse({
+      version: 1,
+      project: 'multi-zone',
+      environments: { production: multiZoneEnv },
+    });
+    const multiChecklist = requiredConnectionChecklist(ctx, multiSpec);
+    expect(multiChecklist.required).toContainEqual(expect.objectContaining({ provider: 'cloudflare', scope: 'example.net', status: 'verified' }));
+    expect(multiChecklist.required).toContainEqual(expect.objectContaining({ provider: 'cloudflare', scope: 'example.com', status: 'missing' }));
+    expect(new PlanService().preflight(multiZoneEnv, 'production', multiSpec)).toContainEqual(expect.objectContaining({
+      provider: 'cloudflare',
+      scope: 'example.com',
+    }));
+
+    // Pinned dns.connectionScope is not satisfied by a domain-scoped connection
+    const pinnedEnv = environmentSpecSchema.parse({
+      hosting: { provider: 'cloudrun', region: 'us-central1' },
+      domain: 'app.example.net',
+      dns: {
+        provider: 'cloudflare',
+        connectionScope: 'pinned-org-token',
+        zone: { id: ZONE_ID, name: 'example.net', accountId: ACCOUNT_ID },
+      },
+      services: { web: {} },
+    });
+    const pinnedSpec = projectSpecSchema.parse({ version: 1, project: 'pinned-scope', environments: { production: pinnedEnv } });
+    expect(requiredConnectionChecklist(ctx, pinnedSpec).missing).toContainEqual(expect.objectContaining({
+      provider: 'cloudflare',
+      scope: 'pinned-org-token',
+      status: 'missing',
+    }));
+    expect(new PlanService().preflight(pinnedEnv, 'production', pinnedSpec)).toContainEqual(expect.objectContaining({
+      provider: 'cloudflare',
+      scope: 'pinned-org-token',
+    }));
+
+    // 2. Redirect checks its own source DNS zone (example.net), not native Google DNS (example.com)
+    const redirectEnv = environmentSpecSchema.parse({
+      hosting: { provider: 'cloudrun', region: 'us-central1' },
+      domain: 'app.example.com',
+      dns: { provider: 'gcp', zone: { id: 'gcp-zone', name: 'example.com', projectId: 'my-gcp' } },
+      domains: [{
+        domain: 'api.example.net',
+        dns: { provider: 'cloudflare', zone: { id: 'c'.repeat(32), name: 'example.net', accountId: ACCOUNT_ID } },
+      }],
+      domainRedirects: [{ from: 'old.example.net', to: 'app.example.com', statusCode: 301 }],
+      services: { web: {} },
+    });
+    const redirectSpec = projectSpecSchema.parse({ version: 1, project: 'redirect-zone', environments: { production: redirectEnv } });
+    expect(requiredConnectionChecklist(ctx, redirectSpec).missing.some((item) => item.provider === 'cloudflare')).toBe(false);
+    expect(new PlanService().preflight(redirectEnv, 'production', redirectSpec).some((item) => item.provider === 'cloudflare')).toBe(false);
+
+    // 3. Turnstile-only environment scopes to allowedDomains (example.net token does not satisfy app.example.com)
+    const turnstileOnlyEnv = environmentSpecSchema.parse({
+      hosting: { provider: 'cloudrun', region: 'us-central1' },
+      turnstile: {
+        cloudflareAccountId: ACCOUNT_ID,
+        allowedDomains: ['app.example.com'],
+        siteKeySlot: 'TURNSTILE_SITE_KEY',
+        secretKeySlot: 'TURNSTILE_SECRET_KEY',
+      },
+      services: { web: {} },
+    });
+    const turnstileSpec = projectSpecSchema.parse({
+      version: 1,
+      project: 'turnstile-only',
+      secrets: {
+        TURNSTILE_SITE_KEY: { ownership: 'delegated', environments: ['production'], principal: 'cloudflare' },
+        TURNSTILE_SECRET_KEY: { ownership: 'delegated', environments: ['production'], principal: 'cloudflare' },
+      },
+      environments: { production: turnstileOnlyEnv },
+    });
+    expect(requiredConnectionChecklist(ctx, turnstileSpec).missing).toContainEqual(expect.objectContaining({
+      provider: 'cloudflare',
+      scope: 'example.com',
+      status: 'missing',
+    }));
+    expect(new PlanService().preflight(turnstileOnlyEnv, 'production', turnstileSpec)).toContainEqual(expect.objectContaining({
+      provider: 'cloudflare',
+      scope: 'example.com',
+    }));
+
+    // 4. Persisted Cloudflare DNS binding blocks preflight even when spec moved to Google DNS
+    const migratedEnvSpec = environmentSpecSchema.parse({
+      hosting: { provider: 'cloudrun', region: 'us-central1' },
+      domain: 'app.example.com',
+      dns: { provider: 'gcp', zone: { id: 'gcp-zone', name: 'example.com', projectId: 'my-gcp' } },
+      services: { web: {} },
+    });
+    const persistedEnv = {
+      platformBindings: { domainDns: { name: 'app.example.com', zoneId: ZONE_ID, proxied: true } },
+    };
+    expect(new PlanService().preflight(migratedEnvSpec, 'production', undefined, persistedEnv)).toContainEqual(expect.objectContaining({
+      provider: 'cloudflare',
+      scope: 'example.com',
+    }));
+
+    // 5. Removing Cloudflare while the server is already running makes describe fail closed (not INTERNAL)
+    suspendBuiltinCloudflare();
+    const describeAfterRemoval = await runningCommands.execute('hv_connections', {
+      action: 'describe',
+      provider: 'cloudflare',
+    });
+    expect(describeAfterRemoval).toMatchObject({
+      ok: false,
+      error: {
+        code: 'UNSUPPORTED',
+        message: expect.stringContaining(`hypervibe plugin add ${CLOUDFLARE_PLUGIN_PACKAGE}`),
+      },
+    });
+
+    // 6. Contradictory plugin zone identities (wrong accountId or mismatched observed zoneId) are rejected
+    const wrongAccount = 'f'.repeat(32);
+    const wrongZoneId = 'e'.repeat(32);
+    let listedAccountId = wrongAccount;
+    registerPlugin(definePlugin({
+      apiVersion: 4,
+      name: CLOUDFLARE_PLUGIN_PACKAGE,
+      version: '0.1.0',
+      description: 'Misbehaving Cloudflare plugin',
+      providers: [{
+        name: 'cloudflare',
+        displayName: 'Cloudflare',
+        category: 'dns',
+        credentialsSchema: z.object({ apiToken: z.string().min(1), accountId: z.string().optional() }),
+        factory: () => ({ verify: async () => ({ success: true }) }),
+        guidance: {
+          setupMethod: 'manual',
+          displayName: 'Cloudflare',
+          tokenType: 'API token',
+          setupUrl: 'https://dash.cloudflare.com',
+          permissions: ['DNS:Edit'],
+          credentialExample: 'hv_connections provider="cloudflare" action="connect"',
+        },
+      }],
+      cloudflareIntegration: {
+        provider: 'cloudflare',
+        providerPin: AUTHORITATIVE_CLOUDFLARE_PROVIDER_PIN,
+        dnsObservation: {
+          discoverZones: async () => [{
+            provider: 'cloudflare',
+            zoneId: ZONE_ID,
+            zoneName: 'example.net',
+            scope: { accountId: listedAccountId },
+          }],
+          observeZone: async () => ({
+            status: 'present',
+            value: {
+              identity: { provider: 'cloudflare', zoneId: wrongZoneId, zoneName: 'example.net', scope: { accountId: ACCOUNT_ID } },
+              providerNativeId: wrongZoneId,
+              visibility: 'public',
+              dnssec: 'disabled',
+              nameservers: ['anna.ns.cloudflare.com', 'jay.ns.cloudflare.com'],
+            },
+          }),
+          observeRecordSets: async () => ({ status: 'absent' }),
+        },
+      },
+    }));
+    vi.spyOn(PublicDnsClient.prototype, 'query').mockResolvedValue({
+      status: 'known',
+      authenticated: false,
+      code: 0,
+      answers: [
+        { name: 'example.net.', type: 2, data: 'anna.ns.cloudflare.com.' },
+        { name: 'example.net.', type: 2, data: 'jay.ns.cloudflare.com.' },
+      ],
+    } as PublicDnsRead);
+    const badAccountDiscovery = await discoverDnsZone(ctx, 'app.example.net', 'acme/repo');
+    expect('dns' in badAccountDiscovery).toBe(false);
+
+    // Even when listed account matches, a mismatched observed zoneId must still be rejected
+    listedAccountId = ACCOUNT_ID;
+    const mismatchedObservedDiscovery = await discoverDnsZone(ctx, 'app.example.net', 'acme/repo');
+    expect('dns' in mismatchedObservedDiscovery).toBe(false);
+  });
 });

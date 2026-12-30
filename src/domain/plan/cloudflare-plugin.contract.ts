@@ -2,6 +2,7 @@ import type { Environment } from '../entities/environment.entity.js';
 import type { FailureDiagnostic } from '../errors/failure-diagnostic.js';
 import type { EngineProviderRequirement } from '../ports/infrastructure-engine.port.js';
 import { cloudflareScopeHintsForDomain } from '../services/domain-scope.js';
+import { resolveDomainRedirectDns } from '../spec/domain-redirects.js';
 import type { EnvironmentSpec, ProjectSpec } from '../spec/spec.schema.js';
 
 export const CLOUDFLARE_PLUGIN_PACKAGE = '@hypervibe/plugin-cloudflare';
@@ -262,50 +263,187 @@ export function specUsesCloudflare(
   );
 }
 
+export interface CloudflareConnectionRequirement {
+  reason: string;
+  /** Ordered fallback hints when exactScope is not pinned. */
+  scopeHints: string[];
+  /** When set (explicit dns.connectionScope), ONLY that exact connection scope satisfies this requirement. */
+  exactScope?: string;
+}
+
 /**
- * Derive ordered Cloudflare connection scope hints for an environment that uses Cloudflare.
- * Preserves exact existing zone-first ordering for primary domains while also collecting
- * explicit connection scopes and secondary/LB Cloudflare zones.
+ * Derive distinct Cloudflare connection requirements for an environment.
+ * Each distinct zone or explicitly pinned connectionScope stays separate so one
+ * verified zone cannot silently satisfy an unrelated zone or missing pinned scope.
  */
-export function cloudflareScopeHintsForEnvironment(envSpec: EnvironmentSpec): string[] {
-  const hints: string[] = [];
-  const addDomain = (domain?: string, extra: string[] = []) => {
-    if (!domain) return;
-    hints.push(...cloudflareScopeHintsForDomain(domain, extra));
+export function cloudflareConnectionRequirementsForEnvironment(
+  envSpec: EnvironmentSpec,
+  environment?: Pick<Environment, 'platformBindings'> | null
+): CloudflareConnectionRequirement[] {
+  const requirements = new Map<string, CloudflareConnectionRequirement>();
+  const addRequirement = (reason: string, scopeHints: string[], exactScope?: string) => {
+    const normalizedHints = exactScope
+      ? [exactScope]
+      : [...new Set(scopeHints.filter(Boolean))];
+    const key = exactScope ? `exact:${exactScope}` : `hints:${normalizedHints.join('|')}`;
+    if (!requirements.has(key)) {
+      requirements.set(key, {
+        reason,
+        scopeHints: normalizedHints,
+        ...(exactScope ? { exactScope } : {}),
+      });
+    }
+  };
+  const addDnsRequirement = (
+    dns: NonNullable<EnvironmentSpec['dns']>,
+    hostname: string | undefined,
+    reason: string
+  ) => {
+    if (dns.provider !== CLOUDFLARE_PROVIDER) return;
+    if (dns.connectionScope) {
+      addRequirement(reason, [dns.connectionScope], dns.connectionScope);
+      return;
+    }
+    addRequirement(reason, cloudflareScopeHintsForDomain(hostname ?? dns.zone.name, [dns.zone.name]));
   };
 
   if (envSpec.dns?.provider === CLOUDFLARE_PROVIDER) {
-    if (envSpec.dns.connectionScope) hints.push(envSpec.dns.connectionScope);
-    addDomain(envSpec.domain ?? envSpec.dns.zone.name, [envSpec.dns.zone.name]);
+    const reason = envSpec.domainRegistration?.register ? 'domain registration and DNS' : 'domain DNS';
+    addDnsRequirement(envSpec.dns, envSpec.domain, reason);
   } else if (
     envSpec.domain
     && (
       envSpec.hosting.provider === 'railway'
-      || envSpec.domainRegistration?.register
-      || (envSpec.domainRedirects && envSpec.domainRedirects.length > 0)
+      || (envSpec.domainRegistration?.register && (envSpec.domainRegistration.provider ?? CLOUDFLARE_PROVIDER) === CLOUDFLARE_PROVIDER)
       || (envSpec.email?.enabled && envSpec.email.forwarding)
       || envSpec.domainTarget
       || envSpec.maintenance?.enabled === true
     )
   ) {
-    addDomain(envSpec.domain);
+    const reason = envSpec.domainRegistration?.register ? 'domain registration and DNS' : 'domain DNS';
+    addRequirement(reason, cloudflareScopeHintsForDomain(envSpec.domain));
   }
 
   for (const entry of envSpec.domains ?? []) {
     if (entry.dns?.provider === CLOUDFLARE_PROVIDER) {
-      if (entry.dns.connectionScope) hints.push(entry.dns.connectionScope);
-      addDomain(entry.domain, [entry.dns.zone.name]);
+      addDnsRequirement(entry.dns, entry.domain, 'domain DNS');
     }
   }
   if (envSpec.googleHttpsLoadBalancer?.dns?.provider === CLOUDFLARE_PROVIDER) {
-    if (envSpec.googleHttpsLoadBalancer.dns.connectionScope) {
-      hints.push(envSpec.googleHttpsLoadBalancer.dns.connectionScope);
-    }
-    addDomain(envSpec.googleHttpsLoadBalancer.hostname, [envSpec.googleHttpsLoadBalancer.dns.zone.name]);
-  }
-  if (envSpec.edgeDomain?.hostname) {
-    addDomain(envSpec.edgeDomain.hostname);
+    addDnsRequirement(envSpec.googleHttpsLoadBalancer.dns, envSpec.googleHttpsLoadBalancer.hostname, 'domain DNS');
   }
 
-  return [...new Set(hints.filter(Boolean))];
+  for (const redirect of envSpec.domainRedirects ?? []) {
+    const resolvedDns = resolveDomainRedirectDns(envSpec, redirect);
+    if (resolvedDns?.provider === CLOUDFLARE_PROVIDER) {
+      addDnsRequirement(resolvedDns, redirect.from, 'domain redirects');
+    } else {
+      addRequirement('domain redirects', cloudflareScopeHintsForDomain(redirect.from));
+    }
+  }
+
+  if (envSpec.turnstile) {
+    const turnstileHints = envSpec.turnstile.allowedDomains.flatMap((host) => cloudflareScopeHintsForDomain(host));
+    addRequirement('Cloudflare Turnstile', turnstileHints);
+  }
+
+  if (envSpec.edgeDomain?.hostname) {
+    addRequirement('Cloudflare edge routing', cloudflareScopeHintsForDomain(envSpec.edgeDomain.hostname));
+  }
+
+  // Persisted Cloudflare bindings still require Cloudflare access for retirement/recovery
+  // even after spec fields are changed or removed.
+  const bindings = asRecord(environment?.platformBindings);
+  if (bindings) {
+    const domainDns = asRecord(bindings.domainDns);
+    if (domainDns && (typeof domainDns.zoneId === 'string' || typeof domainDns.proxied === 'boolean')) {
+      const boundName = typeof domainDns.name === 'string' && domainDns.name.trim() ? domainDns.name.trim() : undefined;
+      addRequirement('domain DNS', boundName ? cloudflareScopeHintsForDomain(boundName) : []);
+    }
+    for (const [key, value] of Object.entries(bindings)) {
+      if (!key.startsWith('dnsEngine')) continue;
+      const entry = asRecord(value);
+      const zone = asRecord(entry?.zone);
+      if (zone?.provider === CLOUDFLARE_PROVIDER) {
+        const zoneName = typeof zone.name === 'string' && zone.name.trim() ? zone.name.trim() : undefined;
+        const connScope = typeof entry?.connectionScope === 'string' && entry.connectionScope.trim()
+          ? entry.connectionScope.trim()
+          : undefined;
+        if (connScope) addRequirement('domain DNS', [connScope], connScope);
+        else addRequirement('domain DNS', zoneName ? cloudflareScopeHintsForDomain(zoneName) : []);
+      }
+    }
+    const domainRedirects = asRecord(bindings.domainRedirects);
+    if (domainRedirects && Object.keys(domainRedirects).length > 0) {
+      const zoneName = typeof domainRedirects.zoneName === 'string' && domainRedirects.zoneName.trim()
+        ? domainRedirects.zoneName.trim()
+        : undefined;
+      const connScope = typeof domainRedirects.connectionScope === 'string' && domainRedirects.connectionScope.trim()
+        ? domainRedirects.connectionScope.trim()
+        : undefined;
+      if (connScope) addRequirement('domain redirects', [connScope], connScope);
+      else addRequirement('domain redirects', zoneName ? cloudflareScopeHintsForDomain(zoneName) : []);
+    }
+    const emailBinding = asRecord(bindings.email);
+    const emailDns = asRecord(emailBinding?.dns);
+    const emailForwarding = asRecord(emailBinding?.forwarding);
+    if (
+      emailDns?.provider === CLOUDFLARE_PROVIDER
+      || (emailForwarding && Object.keys(emailForwarding).length > 0)
+    ) {
+      const boundDomain = typeof emailDns?.domain === 'string' && emailDns.domain.trim()
+        ? emailDns.domain.trim()
+        : envSpec.domain;
+      addRequirement('Cloudflare email DNS', boundDomain ? cloudflareScopeHintsForDomain(boundDomain) : []);
+    }
+    const registrations = asRecord(bindings.domainRegistrations);
+    if (registrations) {
+      for (const [domainKey, entry] of Object.entries(registrations)) {
+        const reg = asRecord(entry);
+        if (reg && (reg.provider === CLOUDFLARE_PROVIDER || reg.provider === undefined)) {
+          const domainName = typeof reg.domain === 'string' && reg.domain.trim() ? reg.domain.trim() : domainKey;
+          addRequirement('domain registration and DNS', domainName ? cloudflareScopeHintsForDomain(domainName) : []);
+        }
+      }
+    }
+    const maintenance = asRecord(bindings.maintenance);
+    const edgeHosts = [
+      asRecord(maintenance?.edge)?.hostname,
+      asRecord(maintenance?.pendingEdge)?.hostname,
+      asRecord(bindings.edgeDomain)?.hostname,
+      asRecord(bindings.domainHandoff)?.hostname,
+      asRecord(bindings.domainHandoffRoute)?.hostname,
+      asRecord(bindings.domainHandoffIncoming)?.hostname,
+    ].filter((host): host is string => typeof host === 'string' && host.trim().length > 0);
+    if (edgeHosts.length > 0) {
+      for (const host of edgeHosts) {
+        addRequirement('Cloudflare edge routing', cloudflareScopeHintsForDomain(host));
+      }
+    } else if (
+      asRecord(maintenance?.edge)
+      || asRecord(maintenance?.pendingEdge)
+      || asRecord(bindings.edgeDomain)
+      || asRecord(bindings.domainHandoff)
+      || asRecord(bindings.domainHandoffRoute)
+      || asRecord(bindings.domainHandoffIncoming)
+    ) {
+      addRequirement('Cloudflare edge routing', []);
+    }
+  }
+
+  return [...requirements.values()];
+}
+
+/**
+ * Derive ordered Cloudflare connection scope hints for an environment that uses Cloudflare.
+ */
+export function cloudflareScopeHintsForEnvironment(
+  envSpec: EnvironmentSpec,
+  environment?: Pick<Environment, 'platformBindings'> | null
+): string[] {
+  return [...new Set(
+    cloudflareConnectionRequirementsForEnvironment(envSpec, environment)
+      .flatMap((entry) => entry.scopeHints)
+      .filter(Boolean)
+  )];
 }
