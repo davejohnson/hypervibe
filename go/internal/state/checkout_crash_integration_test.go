@@ -67,6 +67,7 @@ func TestCheckoutCrashWorker(t *testing.T) {
 	}
 	f, q := &input.Fixture, input.Scope
 	f.dir = os.Getenv("HYPERVIBE_DATA_DIR")
+	q.PublishedHead = fixturePublishedHead(filepath.Join(f.dir, "source"))
 	if f.dir == "" || f.dir != os.Getenv("HOME") || f.Staged == "" {
 		t.Fatal("expected disposable checkout profile")
 	}
@@ -268,7 +269,7 @@ func (f *applyFixture) resumeCheckout(t *testing.T, q CheckoutVolume, retained m
 	t.Helper()
 	checkoutGit(t, ".", "add", "--", checkoutBindings)
 	checkoutGit(t, ".", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "Recovered identities")
-	q.Commit = checkoutGit(t, ".", "rev-parse", "HEAD")
+	q.Commit = fastForwardCheckout(t, filepath.Join(f.dir, "source"), ".")
 	state := retained["network"].State
 	if state == planner.Creating {
 		f.replanComponents(t, "blocked")

@@ -60,6 +60,16 @@ func writeCheckoutFile(t *testing.T, path string, data []byte) {
 	}
 }
 
+func fixturePublishedHead(source string) func(context.Context, string) (string, error) {
+	return func(ctx context.Context, repository string) (string, error) {
+		if repository != "acme/test-app" {
+			return "", errors.New("wrong repository")
+		}
+		head, err := checkoutObject(ctx, filepath.Join(source, ".hypervibe"), "rev-parse", "--verify", "HEAD")
+		return strings.TrimSpace(string(head)), err
+	}
+}
+
 func exportCheckout(t *testing.T, f *applyFixture, staged bool) CheckoutVolume {
 	t.Helper()
 	return cloneVolumeCheckout(t, f, staged, false)
@@ -80,7 +90,8 @@ func cloneVolumeCheckout(t *testing.T, f *applyFixture, staged, empty bool) Chec
 	checkoutGit(t, source, "add", "--", ".hypervibe")
 	checkoutGit(t, source, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "Synthetic export")
 	q := CheckoutVolume{Project: "test-app", Environment: "staging", Service: "web", AccountID: "account", Repository: "acme/test-app", Commit: checkoutGit(t, source, "rev-parse", "HEAD"),
-		Target: planner.VolumeTarget{Provider: "fixture", ProjectID: "native-project", EnvironmentID: "staging", ServiceID: "service-1", MountPath: "/data"}}
+		PublishedHead: fixturePublishedHead(source),
+		Target:        planner.VolumeTarget{Provider: "fixture", ProjectID: "native-project", EnvironmentID: "staging", ServiceID: "service-1", MountPath: "/data"}}
 	if staged {
 		q.Components = []planner.VolumeComponent{
 			{Key: "filesystem", Description: "filesystem", DependsOn: []string{}, Operation: planner.CreateVolume, Billable: new(true)},

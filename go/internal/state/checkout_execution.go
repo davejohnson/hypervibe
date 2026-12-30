@@ -84,7 +84,41 @@ func (c ApplyClaim) checkoutMount(ctx context.Context, action planner.VolumeActi
 		return nil, errors.New("invalid volume environment")
 	}
 	s.pending = record
+	s.originalSource = record.source
 	return c.reviewedMount(m, action)
+}
+
+// Publication can take long enough for another worker to recover the run.
+// The lookup must not hold SQLite open or grant authority to a lost owner.
+func (c ApplyClaim) checkDispatch(ctx context.Context) error {
+	s := c.checkout
+	if err := s.scope.checkPublished(ctx); err != nil {
+		return err
+	}
+	if err := s.checkFiles(ctx, s.before); err != nil {
+		return err
+	}
+	tx, err := c.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	current, err := s.record(ctx, tx)
+	if err != nil || current != s.pending {
+		return errors.New("volume changed during publication check")
+	}
+	receipts, err := json.Marshal(c.receipts)
+	if err != nil {
+		return err
+	}
+	if err := c.verifyStored(ctx, tx, applyUpdate{status: "running", after: string(receipts)}); err != nil {
+		return err
+	}
+	plan, err := savedVolumePlan(ctx, tx, c.scope)
+	if err != nil {
+		return err
+	}
+	return recheckConsent(ctx, tx, c.scope, plan)
 }
 
 // The run owner and receipt prefix are checked by applyAttempt.store in this

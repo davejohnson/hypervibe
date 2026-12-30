@@ -64,6 +64,7 @@ type volumeSync struct {
 	pending                    syncRecord
 	owner                      string
 	original                   retainedMount
+	originalSource             string
 }
 
 type syncRecord struct {
@@ -179,13 +180,29 @@ func (s *volumeSync) prepare(ctx context.Context, db *sql.DB) error {
 		return errors.New("unexpected staged checkout bindings")
 	}
 	if record.source != "" && record.source != q.Commit && record.source != pending && record.source != exported {
-		// A later commit can contain the same recovery evidence. Leave
-		// the original source intact until publication has been verified.
 		prior := strings.TrimPrefix(record.source, "export:")
-		if local.equal(saved) && bytes.Equal(before, base) && checkoutDescendsFrom(ctx, s.dir, prior, q.Commit) {
+		if !bytes.Equal(before, base) || !saved.equal(merged) || !checkoutDescendsFrom(ctx, s.dir, prior, q.Commit) {
+			return errors.New("recorded binding source differs from this checkout")
+		}
+		if local.equal(saved) {
 			return nil
 		}
-		return errors.New("recorded binding source differs from this checkout")
+		// Never hold the SQLite writer while asking for the published
+		// revision. Reacquire the exact environment before importing.
+		if err := tx.Rollback(); err != nil {
+			return err
+		}
+		if err := s.checkAdvance(ctx, record, prior, local); err != nil {
+			return err
+		}
+		tx, err = db.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		if now, err := s.record(ctx, tx); err != nil || now != record {
+			return errors.New("recorded volume changed during publication check")
+		}
 	}
 	if record.source == pending {
 		// An interrupted apply can leave the previous checkpoint in
@@ -277,6 +294,11 @@ func (s *volumeSync) publish(ctx context.Context, tx *sql.Tx) error {
 	}
 	after := current
 	after.source = "export:" + s.scope.Commit
+	if s.owner != "" && bytes.Equal(s.output, s.base) {
+		// Restoring the original file after a refusal creates no new
+		// publication evidence, even if the reviewed commit was stale.
+		after.source = s.originalSource
+	}
 	if err := s.store(ctx, tx, current, after); err != nil {
 		return err
 	}
@@ -299,7 +321,11 @@ func (s *volumeSync) store(ctx context.Context, tx *sql.Tx, before, after syncRe
 		}
 	}
 	// The existing SQLite trigger clears the source on a bindings edit.
-	if before.bindings != after.bindings || before.source != after.source {
+	if after.source == "" {
+		if _, err := tx.ExecContext(ctx, "DELETE FROM environment_binding_sources WHERE environment_id=? AND source_commit=?", before.environment, before.source); err != nil {
+			return errors.New("cannot clear unattempted volume export")
+		}
+	} else if before.bindings != after.bindings || before.source != after.source {
 		_, err := tx.ExecContext(ctx, `INSERT INTO environment_binding_sources(environment_id,source_commit) VALUES(?,?)
 			ON CONFLICT(environment_id) DO UPDATE SET source_commit=excluded.source_commit`, before.environment, after.source)
 		if err != nil {

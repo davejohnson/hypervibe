@@ -117,6 +117,11 @@ func (c ApplyClaim) executeNext(ctx context.Context, driver VolumeDriver, m *vol
 		}
 	case planner.FinalizeVolume:
 		// Recheck the retained identity in the same transaction as the receipt.
+		if c.checkout != nil {
+			if err := c.checkout.scope.checkPublished(ctx); err != nil {
+				return nil, c.stop(ctx, err)
+			}
+		}
 	default:
 		return nil, c.stop(ctx, errors.New("unsupported volume operation"))
 	}
@@ -172,20 +177,30 @@ func (s applyStep) interrupt(ctx context.Context, cause error) error {
 	return errors.Join(cause, ctx.Err(), err)
 }
 
+func (s *applyStep) refuse(ctx context.Context, intent *bindingEdit, cause error) error {
+	local, cancel := settlement(ctx)
+	defer cancel()
+	restore := &bindingEdit{before: intent.after, after: intent.before}
+	if _, err := s.complete(local, applyNoEffect, restore); err != nil {
+		return s.interrupt(ctx, errors.Join(cause, err))
+	}
+	return errors.Join(cause, ctx.Err())
+}
+
 func (s *applyStep) write(ctx context.Context, driver VolumeDriver, m *volumeMount, intent *bindingEdit, prerequisites map[string]string) (string, error) {
+	// The published branch can move while the intent is being saved.
+	if s.claim.checkout != nil {
+		if err := s.claim.checkDispatch(ctx); err != nil {
+			return "", s.refuse(ctx, intent, err)
+		}
+	}
 	result := VolumeNotAttempted()
 	var writeErr error
 	if ctx.Err() == nil {
 		result, writeErr = driver.Write(ctx, VolumeChange{VolumeAction: s.action, Prerequisites: prerequisites})
 	}
 	if result.refused && writeErr == nil {
-		local, cancel := settlement(ctx)
-		defer cancel()
-		restore := &bindingEdit{before: intent.after, after: intent.before}
-		if _, err := s.complete(local, applyNoEffect, restore); err != nil {
-			return "", s.interrupt(ctx, err)
-		}
-		return "", errors.Join(errors.New("volume write was not attempted"), ctx.Err())
+		return "", s.refuse(ctx, intent, errors.New("volume write was not attempted"))
 	}
 	if strings.TrimSpace(result.id) == "" {
 		return "", s.interrupt(ctx, errors.New("unknown volume write outcome, inspect retained intent"))
