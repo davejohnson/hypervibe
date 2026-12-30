@@ -31,6 +31,7 @@ Check mistakes that span different boundaries.
 | An agent treats a returned disk ID as success | Save the ID and read the exact attachment before advancing | Remove the verification read and the wrong-service test catches a second write |
 | Recovery trusts a completed component that has since changed | Match the saved bindings and read each reviewed identity before continuing | Skip the fresh read and the changed-disk test catches a lookup of the next component |
 | A fresh checkout hides an interrupted create or downgrades a binding | Check the committed export and preserve newer local evidence | Replay an older export over a bound network and an attachment awaiting verification |
+| A retry overwrites an edit to the bindings file | Check the bytes displaced by the atomic exchange | Disable that check and the concurrent edit test loses the user's save |
 
 The first two cases run against both the packaged runtime and the Go candidate.
 The remaining cases compare volume planning, approvals, reservations and recovery.
@@ -386,9 +387,39 @@ SQLite had recorded its source. The local executor now refuses a project
 with a remote in its database record or saved spec. It also stops inside
 a Git checkout, even when a sparse checkout hides the export.
 
-The Go CLI and MCP server remain read-only. Repository-backed writes still
-use TypeScript so that SQLite changes and exported identities stay in sync.
-These offline checks do not prove live provider or filesystem durability.
+### Keeping local and repository volume IDs in sync
+
+The internal [synchronizer](../../go/internal/state/volume_sync.go) uses
+the same resolved checkout and mount as the preview. It requires an existing
+SQLite environment, an idle project and both files tracked at the reviewed
+commit. The Git index must agree. The binding source belongs to the whole
+environment, so other public bindings must agree too. Go preserves unrelated
+fields in each store and never copies private settings into the checkout.
+
+For an import, SQLite saves the merged identities and their source commit
+together. For an export, it saves the identities with the existing
+`export:pending:<commit>` marker first. Go then rechecks the owner, local
+state and checkout, [exchanges the files](../../go/internal/state/volume_export.go)
+and verifies both versions before recording `export:<commit>`. A retry can
+finish from the original file or the exact replacement. Go checks any
+displaced file left at `.hypervibe/.bindings-sync` before retiring it.
+If another writer saved during replacement, Go stops and restores the edit
+when its own output is still in place. Otherwise it preserves both files.
+An unchanged repeat writes nothing. If a later reviewed commit
+already contains the same bindings, the original source stays in place.
+Only the shipping runtime verifies publication.
+
+The [sync tests](../../go/internal/state/volume_sync_integration_test.go)
+use disposable SQLite databases, local Git clones and the shipping
+TypeScript reader. They interrupt the export before, during and after
+replacement, replay a stale writer and check the next plan from an empty
+profile. Directory locks coordinate Go writers on Linux and macOS. Sync
+requires a filesystem that supports atomic exchange. The lock cannot
+coordinate editors that keep writing to an already open file descriptor.
+
+The Go CLI and MCP server remain read-only. TypeScript still owns
+repository-backed applies. Go does not commit or publish the file.
+These offline checks do not prove live provider or power-loss recovery.
 
 ## Check both interfaces
 

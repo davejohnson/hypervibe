@@ -84,23 +84,31 @@ func checkUnusedConsent(ctx context.Context, tx *sql.Tx, planID string) error {
 // The writer owns a live SQLite connection. Read the plan through its
 // transaction and copy only the separate journal from the same profile.
 func recheckConsent(ctx context.Context, tx *sql.Tx, scope planner.ReviewScope, plan storedVolumePlan) error {
-	dir, err := dataDirectory()
+	dir, err := writerProfile(ctx, tx)
 	if err != nil {
 		return err
-	}
-	dir, err = filepath.Abs(dir)
-	if err != nil {
-		return err
-	}
-	var file string
-	if err := tx.QueryRowContext(ctx, "SELECT file FROM pragma_database_list WHERE name='main'").Scan(&file); err != nil || file != filepath.Join(dir, database) {
-		return errors.New("writer does not belong to the selected review profile")
 	}
 	image, err := captureProfile(ctx, dir, reviewsOnly)
 	if err != nil || image[reviews].info == nil {
 		return errors.New("cannot confirm approval journal")
 	}
 	return verifyConsent(ctx, image, scope, plan)
+}
+
+func writerProfile(ctx context.Context, tx *sql.Tx) (string, error) {
+	dir, err := dataDirectory()
+	if err != nil {
+		return "", err
+	}
+	dir, err = filepath.Abs(dir)
+	if err != nil {
+		return "", err
+	}
+	var file string
+	if err := tx.QueryRowContext(ctx, "SELECT file FROM pragma_database_list WHERE name='main'").Scan(&file); err != nil || file != filepath.Join(dir, database) {
+		return "", errors.New("writer does not belong to the selected profile")
+	}
+	return dir, nil
 }
 
 func verifyConsent(ctx context.Context, image snapshot, scope planner.ReviewScope, plan storedVolumePlan) error {
