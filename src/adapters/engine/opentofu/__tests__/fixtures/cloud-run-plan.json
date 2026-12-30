@@ -1,0 +1,316 @@
+{
+  "parsed": {
+    "changes": [
+      {
+        "address": "google_cloud_run_v2_service.capped",
+        "type": "google_cloud_run_v2_service",
+        "action": "noop",
+        "changedAttributes": [],
+        "changedAttributePaths": [],
+        "hasSensitiveValues": false
+      },
+      {
+        "address": "google_cloud_run_v2_service.default",
+        "type": "google_cloud_run_v2_service",
+        "action": "noop",
+        "changedAttributes": [],
+        "changedAttributePaths": [],
+        "hasSensitiveValues": false
+      },
+      {
+        "address": "google_cloud_run_v2_service.invoker",
+        "type": "google_cloud_run_v2_service",
+        "action": "noop",
+        "changedAttributes": [],
+        "changedAttributePaths": [],
+        "hasSensitiveValues": false
+      },
+      {
+        "address": "google_cloud_run_v2_service.maximum",
+        "type": "google_cloud_run_v2_service",
+        "action": "update",
+        "changedAttributes": [
+          "template"
+        ],
+        "changedAttributePaths": [
+          [
+            "template",
+            0,
+            "scaling",
+            0,
+            "concurrency_utilization"
+          ],
+          [
+            "template",
+            0,
+            "scaling",
+            0,
+            "cpu_utilization"
+          ],
+          [
+            "template",
+            0,
+            "scaling",
+            0,
+            "max_instance_count"
+          ],
+          [
+            "template",
+            0,
+            "scaling",
+            0,
+            "min_instance_count"
+          ]
+        ],
+        "hasSensitiveValues": false
+      },
+      {
+        "address": "google_cloud_run_v2_service.minimum",
+        "type": "google_cloud_run_v2_service",
+        "action": "update",
+        "changedAttributes": [
+          "template"
+        ],
+        "changedAttributePaths": [
+          [
+            "template",
+            0,
+            "scaling",
+            0,
+            "concurrency_utilization"
+          ],
+          [
+            "template",
+            0,
+            "scaling",
+            0,
+            "cpu_utilization"
+          ],
+          [
+            "template",
+            0,
+            "scaling",
+            0,
+            "max_instance_count"
+          ],
+          [
+            "template",
+            0,
+            "scaling",
+            0,
+            "min_instance_count"
+          ]
+        ],
+        "hasSensitiveValues": false
+      },
+      {
+        "address": "google_cloud_run_v2_service.port",
+        "type": "google_cloud_run_v2_service",
+        "action": "update",
+        "changedAttributes": [
+          "template"
+        ],
+        "changedAttributePaths": [
+          [
+            "template",
+            0,
+            "containers",
+            0,
+            "ports",
+            0,
+            "container_port"
+          ]
+        ],
+        "hasSensitiveValues": false
+      },
+      {
+        "address": "google_cloud_run_v2_service.reset",
+        "type": "google_cloud_run_v2_service",
+        "action": "update",
+        "changedAttributes": [
+          "template"
+        ],
+        "changedAttributePaths": [
+          [
+            "template",
+            0,
+            "scaling",
+            0,
+            "min_instance_count"
+          ]
+        ],
+        "hasSensitiveValues": false
+      },
+      {
+        "access": [
+          {
+            "field": "member",
+            "from": "resource absent",
+            "to": "anyone on the internet"
+          },
+          {
+            "field": "role",
+            "from": "resource absent",
+            "to": "permission to invoke this service"
+          }
+        ],
+        "accessNeedsApproval": true,
+        "address": "google_cloud_run_v2_service_iam_member.invoker_public",
+        "type": "google_cloud_run_v2_service_iam_member",
+        "action": "create",
+        "changedAttributes": [
+          "condition",
+          "etag",
+          "id",
+          "location",
+          "member",
+          "name",
+          "project",
+          "role"
+        ],
+        "changedAttributePaths": [
+          [
+            "condition"
+          ],
+          [
+            "location"
+          ],
+          [
+            "member"
+          ],
+          [
+            "name"
+          ],
+          [
+            "project"
+          ],
+          [
+            "role"
+          ],
+          [
+            "etag"
+          ],
+          [
+            "id"
+          ]
+        ],
+        "hasSensitiveValues": false
+      }
+    ],
+    "unsupported": []
+  },
+  "resources": {
+    "google_cloud_run_v2_service.default": {
+      "actionId": "service:default",
+      "kind": "service",
+      "name": "default",
+      "billable": true,
+      "costAttributes": [
+        "template.*.containers.*.resources.*.limits.cpu",
+        "template.*.containers.*.resources.*.limits.memory",
+        "template.*.containers.*.resources.*.cpu_idle",
+        "template.*.scaling.*.min_instance_count",
+        "template.*.scaling.*.max_instance_count",
+        "scaling.*.manual_instance_count"
+      ]
+    },
+    "google_cloud_run_v2_service.minimum": {
+      "actionId": "service:minimum",
+      "kind": "service",
+      "name": "minimum",
+      "billable": true,
+      "costAttributes": [
+        "template.*.containers.*.resources.*.limits.cpu",
+        "template.*.containers.*.resources.*.limits.memory",
+        "template.*.containers.*.resources.*.cpu_idle",
+        "template.*.scaling.*.min_instance_count",
+        "template.*.scaling.*.max_instance_count",
+        "scaling.*.manual_instance_count"
+      ]
+    },
+    "google_cloud_run_v2_service.maximum": {
+      "actionId": "service:maximum",
+      "kind": "service",
+      "name": "maximum",
+      "billable": true,
+      "costAttributes": [
+        "template.*.containers.*.resources.*.limits.cpu",
+        "template.*.containers.*.resources.*.limits.memory",
+        "template.*.containers.*.resources.*.cpu_idle",
+        "template.*.scaling.*.min_instance_count",
+        "template.*.scaling.*.max_instance_count",
+        "scaling.*.manual_instance_count"
+      ]
+    },
+    "google_cloud_run_v2_service.capped": {
+      "actionId": "service:capped",
+      "kind": "service",
+      "name": "capped",
+      "billable": true,
+      "costAttributes": [
+        "template.*.containers.*.resources.*.limits.cpu",
+        "template.*.containers.*.resources.*.limits.memory",
+        "template.*.containers.*.resources.*.cpu_idle",
+        "template.*.scaling.*.min_instance_count",
+        "template.*.scaling.*.max_instance_count",
+        "scaling.*.manual_instance_count"
+      ]
+    },
+    "google_cloud_run_v2_service.reset": {
+      "actionId": "service:reset",
+      "kind": "service",
+      "name": "reset",
+      "billable": true,
+      "costAttributes": [
+        "template.*.containers.*.resources.*.limits.cpu",
+        "template.*.containers.*.resources.*.limits.memory",
+        "template.*.containers.*.resources.*.cpu_idle",
+        "template.*.scaling.*.min_instance_count",
+        "template.*.scaling.*.max_instance_count",
+        "scaling.*.manual_instance_count"
+      ]
+    },
+    "google_cloud_run_v2_service.port": {
+      "actionId": "service:port",
+      "kind": "service",
+      "name": "port",
+      "billable": true,
+      "costAttributes": [
+        "template.*.containers.*.resources.*.limits.cpu",
+        "template.*.containers.*.resources.*.limits.memory",
+        "template.*.containers.*.resources.*.cpu_idle",
+        "template.*.scaling.*.min_instance_count",
+        "template.*.scaling.*.max_instance_count",
+        "scaling.*.manual_instance_count"
+      ]
+    },
+    "google_cloud_run_v2_service.invoker": {
+      "actionId": "service:invoker",
+      "kind": "service",
+      "name": "invoker",
+      "billable": true,
+      "costAttributes": [
+        "template.*.containers.*.resources.*.limits.cpu",
+        "template.*.containers.*.resources.*.limits.memory",
+        "template.*.containers.*.resources.*.cpu_idle",
+        "template.*.scaling.*.min_instance_count",
+        "template.*.scaling.*.max_instance_count",
+        "scaling.*.manual_instance_count"
+      ]
+    },
+    "google_cloud_run_v2_service_iam_member.invoker_public": {
+      "actionId": "service:invoker",
+      "kind": "service",
+      "name": "invoker",
+      "billable": true,
+      "costAttributes": [
+        "template.*.containers.*.resources.*.limits.cpu",
+        "template.*.containers.*.resources.*.limits.memory",
+        "template.*.containers.*.resources.*.cpu_idle",
+        "template.*.scaling.*.min_instance_count",
+        "template.*.scaling.*.max_instance_count",
+        "scaling.*.manual_instance_count"
+      ]
+    }
+  }
+}
