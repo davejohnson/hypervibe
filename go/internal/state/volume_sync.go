@@ -136,7 +136,12 @@ func (s *volumeSync) render(m retainedMount) ([]byte, error) {
 		return nil, err
 	}
 	parent := jsontext.Pointer("/environments").AppendToken(s.scope.Environment).AppendToken("platformBindings")
-	return s.replaceVolumes(s.base, parent, m)
+	// Private settings in SQLite do not count toward the checkout file limit.
+	out, err := replaceVolumes(s.base, parent, s.scope.Service, m)
+	if len(out) > 1<<20 {
+		return nil, errors.New("oversized volume export")
+	}
+	return out, err
 }
 
 func (s *volumeSync) prepare(ctx context.Context, db *sql.DB) error {
@@ -225,7 +230,7 @@ func (s *volumeSync) prepare(ctx context.Context, db *sql.DB) error {
 	}
 	after := record
 	if !local.equal(merged) {
-		raw, err := s.replaceVolumes([]byte(record.bindings), "", merged)
+		raw, err := replaceVolumes([]byte(record.bindings), "", q.Service, merged)
 		if err != nil {
 			return err
 		}

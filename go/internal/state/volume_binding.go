@@ -184,7 +184,7 @@ func (m *volumeMount) advance(component string, state planner.BindingState, id s
 		}
 		m.binding.Components[component] = identity
 	}
-	after, err := patchVolumes([]byte(m.document), "", m.name, m.binding)
+	after, err := replaceVolumes([]byte(m.document), "", m.name, m.binding)
 	if err != nil {
 		return nil, err
 	}
