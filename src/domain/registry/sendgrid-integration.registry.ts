@@ -23,7 +23,7 @@ export interface SendGridTransport {
   validateDomainAuthentication(domainId: number): Promise<SendGridValidationResult>;
   createDomainAuthentication(
     domain: string,
-    options?: { subdomain?: string; automaticSecurity?: boolean; customSpf?: boolean }
+    options?: { subdomain?: string; default?: boolean }
   ): Promise<SendGridDomainAuthentication>;
   listVerifiedSenders(): Promise<SendGridVerifiedSender[]>;
   checkSenderIdentities(addresses: string[]): Promise<Array<'verified-domain' | 'verified-sender' | 'unverified' | 'unknown'>>;
@@ -33,7 +33,7 @@ export interface SendGridTransport {
   resolveEventWebhookSigning(
     url: string,
     boundId?: string
-  ): Promise<{ id: string; url: string; enabled: boolean; signing: boolean; publicKey?: string } | undefined>;
+  ): Promise<{ id: string; url: string; enabled: boolean; signing: boolean; publicKey?: string }>;
   getEventWebhookSigning(id: string): Promise<{ id: string; url: string; enabled: boolean; signing: boolean; publicKey?: string }>;
   setEventWebhookSigning(id: string, enabled: boolean): Promise<void>;
   updateEventWebhookSettings(
@@ -44,15 +44,15 @@ export interface SendGridTransport {
   getInboundParseSecurityPolicy(id: string): Promise<SendGridInboundSecurityPolicy>;
   attachInboundParseSecurityPolicy(
     hostname: string,
-    options: { name: string; currentPolicyId?: string; verifyKey?: boolean }
-  ): Promise<SendGridInboundSecurityPolicy>;
+    policyId: string,
+    current: Pick<SendGridInboundParseWebhook, 'url' | 'spam_check' | 'send_raw'>
+  ): Promise<void>;
   listInboundParseWebhooks(): Promise<SendGridInboundParseWebhook[]>;
   createInboundParseWebhook(
     hostname: string,
     url: string,
-    options?: { spamCheck?: boolean; sendRaw?: boolean }
+    options?: { spam_check?: boolean; send_raw?: boolean }
   ): Promise<SendGridInboundParseWebhook>;
-  deleteInboundParseWebhook(hostname: string): Promise<void>;
 }
 
 export type SendGridClientResolution =

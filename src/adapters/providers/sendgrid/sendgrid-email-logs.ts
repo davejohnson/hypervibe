@@ -1,12 +1,13 @@
 import { z } from 'zod';
-import type {
-  SendGridEmailLogEvent,
-  SendGridEmailLogMessage,
-  SendGridEmailLogs,
-  SendGridEmailLogsInput,
-  SendGridLogsErrorCategory,
-  SendGridLogsValidation,
-  SendGridTraceLink,
+import {
+  SENDGRID_LOGS_SAFE_MESSAGES,
+  type SendGridEmailLogEvent,
+  type SendGridEmailLogMessage,
+  type SendGridEmailLogs,
+  type SendGridEmailLogsInput,
+  type SendGridLogsErrorCategory,
+  type SendGridLogsValidation,
+  type SendGridTraceLink,
 } from '../../../domain/plan/sendgrid-plugin.contract.js';
 import { redactSensitiveString } from '../../../utils/redact-sensitive-string.js';
 
@@ -35,20 +36,10 @@ const inputSchema = z.object({
   limit: z.number().int().min(1).max(500).optional(),
 }).strict();
 
-const safeErrors: Record<SendGridLogsErrorCategory, string> = {
-  invalid_input: 'SendGrid logs require a valid bounded search within the last 30 days, or an exact messageId without search filters. Recipient addresses containing quotes, backslashes or whitespace are unsupported.',
-  access_denied: 'SendGrid Email Logs access is unavailable with this connection. Check the API key permissions and account or subuser scope; this response does not establish a billing requirement.',
-  not_found: 'SendGrid did not find that message in the selected account history. It may be outside retention; this does not prove that no send was attempted.',
-  rate_limited: 'SendGrid Email Logs rate limited this read. Wait before retrying the same bounded request.',
-  unavailable: 'SendGrid Email Logs could not be read. Check provider availability and connectivity before retrying.',
-  invalid_response: 'SendGrid returned incomplete or invalid email-log evidence. Delivery state remains unknown.',
-  budget_exhausted: 'SendGrid Email Logs exceeded the bounded read budget. Narrow the time window or reduce the limit.',
-};
-
 /** Fixed messages only: upstream errors can echo recipients, credentials and email contents. */
 export class SendGridLogsError extends Error {
   constructor(readonly category: SendGridLogsErrorCategory, readonly status?: number, readonly validation?: SendGridLogsValidation) {
-    super(safeErrors[category]);
+    super(SENDGRID_LOGS_SAFE_MESSAGES[category]);
     this.name = 'SendGridLogsError';
   }
 }

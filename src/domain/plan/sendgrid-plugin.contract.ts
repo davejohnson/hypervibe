@@ -264,9 +264,24 @@ export interface SendGridTraceReceipt {
   at: string;
 }
 
+export const SENDGRID_LOGS_SAFE_MESSAGES: Readonly<Record<SendGridLogsErrorCategory, string>> = Object.freeze({
+  invalid_input: 'SendGrid logs require a valid bounded search within the last 30 days, or an exact messageId without search filters. Recipient addresses containing quotes, backslashes or whitespace are unsupported.',
+  access_denied: 'SendGrid Email Logs access is unavailable with this connection. Check the API key permissions and account or subuser scope; this response does not establish a billing requirement.',
+  not_found: 'SendGrid did not find that message in the selected account history. It may be outside retention; this does not prove that no send was attempted.',
+  rate_limited: 'SendGrid Email Logs rate limited this read. Wait before retrying the same bounded request.',
+  unavailable: 'SendGrid Email Logs could not be read. Check provider availability and connectivity before retrying.',
+  invalid_response: 'SendGrid returned incomplete or invalid email-log evidence. Delivery state remains unknown.',
+  budget_exhausted: 'SendGrid Email Logs exceeded the bounded read budget. Narrow the time window or reduce the limit.',
+});
+
+const SENDGRID_LOGS_VALIDATION_STAGES = new Set(['response', 'search-results', 'message', 'events']);
+const SENDGRID_LOGS_VALIDATION_REASONS = new Set(['schema', 'json', 'identity_mismatch', 'filter_mismatch', 'unsafe_identity']);
+const SAFE_VALIDATION_FIELD = /^[A-Za-z0-9_.*-]{1,64}$/;
+
 /**
  * Duck-typed check so bundled SendGrid plugin errors preserve structured
- * category/status/validation without cross-bundle `instanceof` checks.
+ * category/status/validation without cross-bundle `instanceof` checks (OWASP A10).
+ * Validates every optional field strictly before trusting plugin error metadata.
  */
 export interface SendGridLogsErrorLike {
   name: 'SendGridLogsError';
@@ -276,13 +291,72 @@ export interface SendGridLogsErrorLike {
   validation?: SendGridLogsValidation;
 }
 
+function isValidSendGridLogsValidation(value: unknown): value is SendGridLogsValidation {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const candidate = value as Record<string, unknown>;
+  if (
+    typeof candidate.stage !== 'string'
+    || !SENDGRID_LOGS_VALIDATION_STAGES.has(candidate.stage)
+    || typeof candidate.reason !== 'string'
+    || !SENDGRID_LOGS_VALIDATION_REASONS.has(candidate.reason)
+    || !Array.isArray(candidate.fields)
+    || candidate.fields.length > 5
+  ) {
+    return false;
+  }
+  return candidate.fields.every((field) => typeof field === 'string' && SAFE_VALIDATION_FIELD.test(field));
+}
+
 export function isSendGridLogsError(value: unknown): value is SendGridLogsErrorLike {
   if (!value || typeof value !== 'object') return false;
   const candidate = value as Record<string, unknown>;
-  return candidate.name === 'SendGridLogsError'
-    && typeof candidate.message === 'string'
-    && typeof candidate.category === 'string'
-    && SENDGRID_LOGS_ERROR_CATEGORIES.has(candidate.category as SendGridLogsErrorCategory);
+  if (
+    candidate.name !== 'SendGridLogsError'
+    || typeof candidate.message !== 'string'
+    || typeof candidate.category !== 'string'
+    || !SENDGRID_LOGS_ERROR_CATEGORIES.has(candidate.category as SendGridLogsErrorCategory)
+  ) {
+    return false;
+  }
+  if (
+    candidate.status !== undefined
+    && (typeof candidate.status !== 'number' || !Number.isInteger(candidate.status) || candidate.status < 100 || candidate.status > 599)
+  ) {
+    return false;
+  }
+  if (candidate.validation !== undefined && !isValidSendGridLogsValidation(candidate.validation)) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Normalize an unknown thrown error into a safe, host-owned SendGridLogsErrorLike
+ * with fixed public messaging (never echoing raw plugin or provider error text).
+ */
+export function normalizeSendGridLogsError(value: unknown): SendGridLogsErrorLike {
+  if (isSendGridLogsError(value)) {
+    return {
+      name: 'SendGridLogsError',
+      category: value.category,
+      message: SENDGRID_LOGS_SAFE_MESSAGES[value.category],
+      ...(value.status !== undefined ? { status: value.status } : {}),
+      ...(value.validation !== undefined
+        ? {
+          validation: {
+            stage: value.validation.stage,
+            reason: value.validation.reason,
+            fields: [...value.validation.fields],
+          },
+        }
+        : {}),
+    };
+  }
+  return {
+    name: 'SendGridLogsError',
+    category: 'unavailable',
+    message: SENDGRID_LOGS_SAFE_MESSAGES.unavailable,
+  };
 }
 
 function asRecord(value: unknown): Record<string, unknown> | null {
@@ -295,11 +369,14 @@ export type SendGridUsageReason =
   | 'transactional_email'
   | 'inbound_parse'
   | 'delivery_events'
+  | 'runtime_api_key'
   | 'persisted_email_binding';
 
 /**
  * Shared capability detector for whether an environment spec or its persisted
- * platform bindings require SendGrid. Excludes Cloudflare-only email forwarding.
+ * platform bindings require SendGrid. Covers managed email, persisted SendGrid
+ * bindings, and runtime `SENDGRID_API_KEY` declarations while excluding
+ * Cloudflare-only email forwarding.
  */
 export function sendgridUsageReasonsForEnvironment(
   envSpec: EnvironmentSpec,
@@ -311,6 +388,11 @@ export function sendgridUsageReasonsForEnvironment(
     reasons.add('transactional_email');
     if (envSpec.email.inbound) reasons.add('inbound_parse');
     if (envSpec.email.deliveryEvents) reasons.add('delivery_events');
+  }
+
+  const hasRuntimeSendGridKey = Object.hasOwn(envSpec.envVars ?? {}, 'SENDGRID_API_KEY');
+  if (hasRuntimeSendGridKey) {
+    reasons.add('runtime_api_key');
   }
 
   const emailBinding = asRecord(asRecord(environment?.platformBindings)?.email);
@@ -344,6 +426,9 @@ export function specUsesSendGrid(
   spec: ProjectSpec,
   environmentsByName?: Readonly<Record<string, Pick<Environment, 'platformBindings'> | null | undefined>>
 ): boolean {
+  if (spec.secrets && Object.hasOwn(spec.secrets, 'SENDGRID_API_KEY')) {
+    return true;
+  }
   return Object.entries(spec.environments).some(([name, envSpec]) =>
     environmentUsesSendGrid(envSpec, environmentsByName?.[name])
   );

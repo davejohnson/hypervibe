@@ -20,6 +20,7 @@ import {
   type SendGridVerifiedSender,
 } from '../../../domain/plan/sendgrid-plugin.contract.js';
 import { providerRegistry } from '../../../domain/registry/provider.registry.js';
+import type { SendGridTransport } from '../../../domain/registry/sendgrid-integration.registry.js';
 import { readSendGridEmailLogs, readSendGridTraceReceipt, SendGridLogsError, type SendGridEmailLogsInput, type SendGridTraceLink } from './sendgrid-email-logs.js';
 
 export {
@@ -102,7 +103,7 @@ function missingSetupScopeSummary(permissions: SendGridPermissionAudit): string 
     .join('; ');
 }
 
-export class SendGridAdapter {
+export class SendGridAdapter implements SendGridTransport {
   readonly name = 'sendgrid';
   private credentials: SendGridCredentials | null = null;
 

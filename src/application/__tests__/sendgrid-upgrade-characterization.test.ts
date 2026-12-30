@@ -7,11 +7,13 @@ import { SqliteAdapter } from '../../adapters/db/sqlite.adapter.js';
 import { SendGridAdapter } from '../../adapters/providers/sendgrid/sendgrid.adapter.js';
 import { SendGridLogsError } from '../../adapters/providers/sendgrid/sendgrid-email-logs.js';
 import {
+  SENDGRID_LOGS_SAFE_MESSAGES,
   SENDGRID_PLUGIN_PACKAGE,
   assessSendGridScopes,
   environmentUsesSendGrid,
   isSendGridLogsError,
   missingSendGridPluginMessage,
+  normalizeSendGridLogsError,
   sendgridUsageReasonsForEnvironment,
   specUsesSendGrid,
 } from '../../domain/plan/sendgrid-plugin.contract.js';
@@ -107,6 +109,15 @@ describe('SendGrid PR 1 plugin contract, capability detector, and Plugin API v4 
       platformBindings: { email: { eventSigning: { endpointId: 'ep-1' } } },
     })).toEqual(['persisted_email_binding']);
 
+    // Runtime SENDGRID_API_KEY with managed email disabled still requires SendGrid (email-sender-readiness).
+    const runtimeKeyOnly = environmentSpecSchema.parse({
+      hosting: { provider: 'railway' },
+      envVars: { SENDGRID_API_KEY: '${SENDGRID_API_KEY}', TRANSACTIONAL_EMAIL_FROM: 'noreply@example.com' },
+      services: { web: {} },
+    });
+    expect(sendgridUsageReasonsForEnvironment(runtimeKeyOnly)).toEqual(['runtime_api_key']);
+    expect(environmentUsesSendGrid(runtimeKeyOnly)).toBe(true);
+
     const projectSpec = projectSpecSchema.parse({
       version: 1,
       project: 'sg-detector',
@@ -162,10 +173,11 @@ describe('SendGrid PR 1 plugin contract, capability detector, and Plugin API v4 
       },
     }))).toThrow(/requires apiVersion 4/);
 
-    // Registers cleanly on apiVersion 4 and revokes immediately when disk-liveness flips false.
+    // Registers cleanly on apiVersion 4 with a real SendGridAdapter implementing SendGridTransport
+    // and revokes immediately when disk-liveness flips false.
     let enabledOnDisk = true;
-    const getScopesSpy = vi.fn(async () => ['whitelabel.read', 'whitelabel.create', 'whitelabel.update']);
-    const fakeTransport = { getScopes: getScopesSpy } as unknown as SendGridTransport;
+    const realAdapter: SendGridTransport = new SendGridAdapter();
+    vi.spyOn(realAdapter, 'getScopes').mockResolvedValue(['whitelabel.read', 'whitelabel.create', 'whitelabel.update']);
     registerPlugin(definePlugin({
       apiVersion: 4,
       name: SENDGRID_PLUGIN_PACKAGE,
@@ -190,8 +202,8 @@ describe('SendGrid PR 1 plugin contract, capability detector, and Plugin API v4 
       sendgridIntegration: {
         provider: 'sendgrid',
         packageName: SENDGRID_PLUGIN_PACKAGE,
-        client: () => ({ transport: fakeTransport }),
-        clientForApiKey: () => fakeTransport,
+        client: () => ({ transport: realAdapter }),
+        clientForApiKey: () => realAdapter,
       },
     }), { isEnabledOnDisk: () => enabledOnDisk });
 
@@ -215,6 +227,23 @@ describe('SendGrid PR 1 plugin contract, capability detector, and Plugin API v4 
     expect(isSendGridLogsError(err)).toBe(true);
     expect(isSendGridLogsError({ name: 'SendGridLogsError', message: 'safe', category: 'not_found', status: 404 })).toBe(true);
     expect(isSendGridLogsError({ name: 'SendGridLogsError', message: 'bad', category: 'bogus_category' })).toBe(false);
+    // Rejects malformed optional status or validation fields (OWASP A10).
+    expect(isSendGridLogsError({ name: 'SendGridLogsError', message: 'bad', category: 'not_found', status: '404' })).toBe(false);
+    expect(isSendGridLogsError({ name: 'SendGridLogsError', message: 'bad', category: 'not_found', status: 999 })).toBe(false);
+    expect(isSendGridLogsError({ name: 'SendGridLogsError', message: 'bad', category: 'invalid_response', validation: { stage: 'message', reason: 'schema', fields: 7 } })).toBe(false);
+    expect(isSendGridLogsError({ name: 'SendGridLogsError', message: 'bad', category: 'invalid_response', validation: { stage: 'bogus', reason: 'schema', fields: [] } })).toBe(false);
+    // Normalizer replaces arbitrary plugin error messages with fixed host-owned public messages.
+    expect(normalizeSendGridLogsError({
+      name: 'SendGridLogsError',
+      message: 'SG.leaked_secret_from_plugin',
+      category: 'access_denied',
+      status: 403,
+    })).toEqual({
+      name: 'SendGridLogsError',
+      category: 'access_denied',
+      message: SENDGRID_LOGS_SAFE_MESSAGES.access_denied,
+      status: 403,
+    });
     expect(isSendGridLogsError(new Error('other'))).toBe(false);
 
     const audit = assessSendGridScopes(['whitelabel.*']);
