@@ -33,6 +33,7 @@ Check mistakes that span different boundaries.
 | A fresh checkout hides an interrupted create or downgrades a binding | Check the committed export and preserve newer local evidence | Replay an older export over a bound network and an attachment awaiting verification |
 | A retry overwrites an edit to the bindings file | Check the bytes displaced by the atomic exchange | Disable that check and the concurrent edit test loses the user's save |
 | The executor sends a create before its intent reaches the checkout | Verify both stores before dispatch | Skip the intent export in a disposable build and the failed-export test catches the driver call |
+| A worker verifies the network before exporting its ID | Kill the worker as verification starts and inspect both stores | Skip the ID export and the crash test finds a pending marker |
 
 The first two cases run against both the packaged runtime and the Go candidate.
 The remaining cases compare volume planning, approvals, reservations and recovery.
@@ -458,6 +459,20 @@ provider responses. They cover an interrupted export, lost ownership,
 changed pricing, a concurrent environment, explicit refusal, cancellation
 and subsequent recovery. When the disk is already verified, TypeScript
 proposes only the remaining network change.
+
+The [process crash tests](../../go/internal/state/checkout_crash_integration_test.go)
+kill a child executor at 14 points from the first component's success
+through the last receipt. Temporary SQLite triggers stop it inside an
+uncommitted update, after the checkpoint commits or after file replacement
+but before the export marker commits. The simulated provider records
+dispatches outside both stores so rollback cannot hide a repeated write.
+
+On restart, both runtimes refuse to replay the original plan. A new review
+can start a missing network or verify its saved ID without another create.
+If the only evidence is an intent, both planners stop, even if the process
+died just before dispatch. A completed network leaves only the attachment
+to plan. These tests exercise process death on a running machine. They
+do not cover power loss or live provider behavior.
 
 ## Check both interfaces
 
