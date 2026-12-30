@@ -45,19 +45,18 @@ async function restoreTool(targetMajor: number) {
   let selected: { path: string; major: number } | undefined;
   const candidates = process.platform === 'darwin'
     ? ['/opt/homebrew/bin/pg_restore', '/usr/local/bin/pg_restore', '/Applications/Postgres.app/Contents/Versions/latest/bin/pg_restore']
-    : ['/usr/bin/pg_restore', '/usr/local/bin/pg_restore'];
+    : [`/usr/lib/postgresql/${targetMajor}/bin/pg_restore`, '/usr/bin/pg_restore', '/usr/local/bin/pg_restore'];
   for (const candidate of candidates) {
     try {
       const tool = await realpath(candidate);
-      if (!/^\/(?:opt\/homebrew|usr\/(?:local|share\/postgresql-common|lib\/postgresql|bin)|Applications\/Postgres\.app)\//.test(tool)
-        || !['pg_restore', 'pg_wrapper'].includes(path.basename(tool))) continue;
+      if (!/^\/(?:opt\/homebrew|usr\/(?:local|lib\/postgresql|bin)|Applications\/Postgres\.app)\//.test(tool)
+        || path.basename(tool) !== 'pg_restore') continue;
       const info = await stat(tool);
       if (info.isFile() && (info.uid === 0 || info.uid === process.getuid?.()) && !(info.mode & 0o022) && (info.mode & 0o111)) {
-        // Debian's pg_wrapper selects the client from argv[0].
-        const binary = path.basename(tool) === 'pg_wrapper' ? candidate : tool;
-        const { stdout } = await promisify(execFile)(binary, ['--version'], { env: toolEnvironment, timeout: 5_000 });
+        const { stdout } = await promisify(execFile)(tool, ['--version'], { env: toolEnvironment, timeout: 5_000 });
         const major = Number(/^pg_restore \(PostgreSQL\) (\d+)\./.exec(stdout)?.[1]);
-        if (major <= targetMajor && major > (selected?.major ?? 0)) selected = { path: binary, major };
+        if (major === targetMajor) return tool;
+        if (major < targetMajor && major > (selected?.major ?? 0)) selected = { path: tool, major };
       }
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;

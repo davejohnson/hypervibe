@@ -109,7 +109,8 @@ describe('an approved local backup to a dedicated Google database', () => {
     await apply(false);
     expect(restore).not.toHaveBeenCalled();
     const applied = await apply();
-    expect(applied).toMatchObject({ ok: true, data: { applied: true } });
+    const receipt = (applied.data as { receipts?: Array<{ message?: string }> } | undefined)?.receipts?.[0];
+    expect(applied, receipt?.message).toMatchObject({ ok: true, data: { applied: true } });
     expect(JSON.stringify(applied)).not.toContain(password);
     expect(sqlQuery('SELECT count(*) FROM example', 'app')).toBe('2');
     expect(sqlQuery("SELECT tableowner FROM pg_tables WHERE tablename='example'", 'app')).toBe('app_owner');
