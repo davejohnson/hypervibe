@@ -315,4 +315,304 @@ describe('Cloudflare PR 4 Registrar bridge and purchase safeguards', () => {
     });
     expect(createSpy).not.toHaveBeenCalled();
   });
+
+  it('keeps 409/503/omitted-status rejections pending, enforces declared accountId, restores unsent attempts on mid-apply plugin removal, and scrubs resolver errors', async () => {
+    suspendBuiltinCloudflare();
+
+    const ctx = createCommandContext();
+    const project = ctx.repos.projects.create({ name: 'reg-hardening', defaultPlatform: 'railway' });
+    const OTHER_ACCOUNT = 'c'.repeat(32);
+
+    // 1. Ambiguous statuses (409, 503, missing httpStatus) returned OR thrown MUST stay pending/submitted (never confirmed failure)
+    const ambiguousCases: Array<{ label: string; mode: 'return' | 'throw'; httpStatus?: number }> = [
+      { label: 'returned 409', mode: 'return', httpStatus: 409 },
+      { label: 'thrown 503', mode: 'throw', httpStatus: 503 },
+      { label: 'returned missing status', mode: 'return' },
+      { label: 'thrown missing status', mode: 'throw' },
+    ];
+    for (const [index, testCase] of ambiguousCases.entries()) {
+      resetPlugins();
+      const envName = `ambig-${index}`;
+      const env = ctx.repos.environments.create({ projectId: project.id, name: envName });
+      const envSpec = registrarEnvSpec('example.com');
+      const rejection = createCloudflareTransportRejection({
+        kind: 'registrar_purchase_rejected',
+        message: `Ambiguous ${testCase.label}`,
+        ...(testCase.httpStatus !== undefined ? { httpStatus: testCase.httpStatus } : {}),
+      });
+      registerPlugin(definePlugin({
+        apiVersion: 4,
+        name: CLOUDFLARE_PLUGIN_PACKAGE,
+        version: '0.1.0',
+        description: 'Ambiguous rejection test plugin',
+        providers: [{
+          name: 'cloudflare',
+          displayName: 'Cloudflare',
+          category: 'dns',
+          credentialsSchema: z.object({ apiToken: z.string().min(1) }),
+          factory: () => ({ verify: async () => ({ success: true }) }),
+          guidance: {
+            setupMethod: 'manual',
+            displayName: 'Cloudflare',
+            tokenType: 'API token',
+            setupUrl: 'https://dash.cloudflare.com',
+            permissions: ['Registrar:Edit'],
+            credentialExample: 'hv_connections provider="cloudflare" action="connect"',
+          },
+        }],
+        cloudflareIntegration: {
+          provider: 'cloudflare',
+          providerPin: AUTHORITATIVE_CLOUDFLARE_PROVIDER_PIN,
+          registrar: async () => ({
+            transport: {
+              resolveAccountId: async () => ACCOUNT_ID,
+              searchDomains: async () => [standardCandidate],
+              checkDomains: async () => [standardCandidate],
+              createRegistration: async () => {
+                if (testCase.mode === 'throw') throw rejection;
+                return rejection;
+              },
+              getRegistrationStatus: async () => ({
+                completed: false,
+                created_at: '2026-12-29T00:00:00Z',
+                updated_at: '2026-12-29T00:00:00Z',
+                links: { self: 'https://api.cloudflare.com/status' },
+                state: 'in_progress',
+              }),
+              hasActiveRegistration: async () => false,
+            },
+          }),
+        },
+      }));
+
+      const planned = await planCloudflareDomainRegistration({ environmentSpec: envSpec, environment: env });
+      expect(planned.action?.type).toBe('create');
+      const applied = await applyCloudflareDomainRegistration({
+        project,
+        envName,
+        environmentSpec: envSpec,
+        action: planned.action!,
+      });
+      expect(applied).toMatchObject({ success: false, status: 'pending' });
+      const saved = ctx.repos.environments.findById(env.id)!.platformBindings.domainRegistrations as Record<string, Record<string, unknown>>;
+      expect(saved['example.com']).toMatchObject({ state: 'submitted', completed: false });
+      // Next plan MUST offer poll ('update'), NOT a second billable 'create'
+      const nextPlan = await planCloudflareDomainRegistration({
+        environmentSpec: envSpec,
+        environment: ctx.repos.environments.findById(env.id),
+      });
+      expect(nextPlan.action?.type).toBe('update');
+    }
+
+    // 2. Plugin resolving a different account than spec.domainRegistration.accountId is rejected in both plan and apply
+    resetPlugins();
+    const acctEnv = ctx.repos.environments.create({ projectId: project.id, name: 'acct-check' });
+    const declaredAccountSpec = environmentSpecSchema.parse({
+      hosting: { provider: 'railway' },
+      domain: 'example.com',
+      domainRegistration: {
+        provider: 'cloudflare',
+        accountId: ACCOUNT_ID,
+        register: true,
+        years: 1,
+      },
+      services: { web: {} },
+    });
+    const wrongAcctCreateSpy = vi.fn(async () => ({
+      completed: true,
+      created_at: '2026-12-29T00:00:00Z',
+      updated_at: '2026-12-29T00:01:00Z',
+      links: { self: 'https://api.cloudflare.com/status' },
+      state: 'succeeded',
+    }));
+    registerPlugin(definePlugin({
+      apiVersion: 4,
+      name: CLOUDFLARE_PLUGIN_PACKAGE,
+      version: '0.1.0',
+      description: 'Wrong account plugin',
+      providers: [{
+        name: 'cloudflare',
+        displayName: 'Cloudflare',
+        category: 'dns',
+        credentialsSchema: z.object({ apiToken: z.string().min(1) }),
+        factory: () => ({ verify: async () => ({ success: true }) }),
+        guidance: {
+          setupMethod: 'manual',
+          displayName: 'Cloudflare',
+          tokenType: 'API token',
+          setupUrl: 'https://dash.cloudflare.com',
+          permissions: ['Registrar:Edit'],
+          credentialExample: 'hv_connections provider="cloudflare" action="connect"',
+        },
+      }],
+      cloudflareIntegration: {
+        provider: 'cloudflare',
+        providerPin: AUTHORITATIVE_CLOUDFLARE_PROVIDER_PIN,
+        registrar: async () => ({
+          transport: {
+            resolveAccountId: async () => OTHER_ACCOUNT,
+            searchDomains: async () => [standardCandidate],
+            checkDomains: async () => [standardCandidate],
+            createRegistration: wrongAcctCreateSpy,
+            getRegistrationStatus: async () => ({
+              completed: false,
+              created_at: '2026-12-29T00:00:00Z',
+              updated_at: '2026-12-29T00:00:00Z',
+              links: { self: 'https://api.cloudflare.com/status' },
+              state: 'in_progress',
+            }),
+            hasActiveRegistration: async () => false,
+          },
+        }),
+      },
+    }));
+
+    const wrongAcctPlan = await planCloudflareDomainRegistration({ environmentSpec: declaredAccountSpec, environment: acctEnv });
+    expect(wrongAcctPlan.action).toBeUndefined();
+    expect(wrongAcctPlan.warnings[0]).toContain(ACCOUNT_ID);
+    expect(wrongAcctPlan.warnings[0]).toContain(OTHER_ACCOUNT);
+
+    const wrongAcctApply = await applyCloudflareDomainRegistration({
+      project,
+      envName: 'acct-check',
+      environmentSpec: declaredAccountSpec,
+      action: {
+        id: 'domain:example.com:register',
+        type: 'create',
+        resource: { kind: 'domain', name: 'example.com', provider: 'cloudflare' },
+        verified: true,
+        billable: true,
+        requiresConfirm: true,
+        reason: 'Register',
+        metadata: { operation: 'cloudflareRegistrarRegistration', accountId: OTHER_ACCOUNT },
+      },
+    });
+    expect(wrongAcctApply).toMatchObject({ success: false, status: 'blocked' });
+    expect(wrongAcctCreateSpy).not.toHaveBeenCalled();
+
+    // 3. Removing the plugin while apply awaits checkDomains blocks cleanly and leaves ZERO pending submitted binding
+    resetPlugins();
+    let enabledMidApply = true;
+    const midApplyEnv = ctx.repos.environments.create({ projectId: project.id, name: 'mid-apply-remove' });
+    const midApplySpec = registrarEnvSpec('example.com');
+    let checkCalls = 0;
+    const midApplyCreateSpy = vi.fn(async () => ({
+      completed: true,
+      created_at: '2026-12-29T00:00:00Z',
+      updated_at: '2026-12-29T00:01:00Z',
+      links: { self: 'https://api.cloudflare.com/status' },
+      state: 'succeeded',
+    }));
+    registerPlugin(definePlugin({
+      apiVersion: 4,
+      name: CLOUDFLARE_PLUGIN_PACKAGE,
+      version: '0.1.0',
+      description: 'Mid-apply removal test plugin',
+      providers: [{
+        name: 'cloudflare',
+        displayName: 'Cloudflare',
+        category: 'dns',
+        credentialsSchema: z.object({ apiToken: z.string().min(1) }),
+        factory: () => ({ verify: async () => ({ success: true }) }),
+        guidance: {
+          setupMethod: 'manual',
+          displayName: 'Cloudflare',
+          tokenType: 'API token',
+          setupUrl: 'https://dash.cloudflare.com',
+          permissions: ['Registrar:Edit'],
+          credentialExample: 'hv_connections provider="cloudflare" action="connect"',
+        },
+      }],
+      cloudflareIntegration: {
+        provider: 'cloudflare',
+        providerPin: AUTHORITATIVE_CLOUDFLARE_PROVIDER_PIN,
+        registrar: async () => ({
+          transport: {
+            resolveAccountId: async () => ACCOUNT_ID,
+            searchDomains: async () => [standardCandidate],
+            checkDomains: async () => {
+              checkCalls += 1;
+              if (checkCalls === 2) {
+                // Simulate out-of-band plugin removal during apply's availability check
+                enabledMidApply = false;
+              }
+              return [standardCandidate];
+            },
+            createRegistration: midApplyCreateSpy,
+            getRegistrationStatus: async () => ({
+              completed: false,
+              created_at: '2026-12-29T00:00:00Z',
+              updated_at: '2026-12-29T00:00:00Z',
+              links: { self: 'https://api.cloudflare.com/status' },
+              state: 'in_progress',
+            }),
+            hasActiveRegistration: async () => false,
+          },
+        }),
+      },
+    }), { isEnabledOnDisk: () => enabledMidApply });
+
+    const midPlan = await planCloudflareDomainRegistration({ environmentSpec: midApplySpec, environment: midApplyEnv });
+    expect(midPlan.action?.type).toBe('create');
+    const midApplyResult = await applyCloudflareDomainRegistration({
+      project,
+      envName: 'mid-apply-remove',
+      environmentSpec: midApplySpec,
+      action: midPlan.action!,
+    });
+    expect(midApplyResult).toMatchObject({
+      success: false,
+      status: 'blocked',
+      error: expect.stringContaining(`hypervibe plugin add ${CLOUDFLARE_PLUGIN_PACKAGE}`),
+    });
+    expect(midApplyCreateSpy).not.toHaveBeenCalled();
+    expect(ctx.repos.environments.findById(midApplyEnv.id)!.platformBindings.domainRegistrations).toBeUndefined();
+
+    // 4. Resolver errors or thrown exceptions containing credentials NEVER leak into plan warnings or apply receipts
+    const SENTINEL = 'cfut_SENSITIVE_LEAK_SENTINEL_4242';
+    for (const mode of ['return', 'throw'] as const) {
+      resetPlugins();
+      registerPlugin(definePlugin({
+        apiVersion: 4,
+        name: CLOUDFLARE_PLUGIN_PACKAGE,
+        version: '0.1.0',
+        description: 'Leaky resolver plugin',
+        providers: [{
+          name: 'cloudflare',
+          displayName: 'Cloudflare',
+          category: 'dns',
+          credentialsSchema: z.object({ apiToken: z.string().min(1) }),
+          factory: () => ({ verify: async () => ({ success: true }) }),
+          guidance: {
+            setupMethod: 'manual',
+            displayName: 'Cloudflare',
+            tokenType: 'API token',
+            setupUrl: 'https://dash.cloudflare.com',
+            permissions: ['Registrar:Edit'],
+            credentialExample: 'hv_connections provider="cloudflare" action="connect"',
+          },
+        }],
+        cloudflareIntegration: {
+          provider: 'cloudflare',
+          providerPin: AUTHORITATIVE_CLOUDFLARE_PROVIDER_PIN,
+          registrar: async () => {
+            if (mode === 'throw') throw new Error(`Auth failed for ${SENTINEL}`);
+            return { error: `Bad credential ${SENTINEL}` };
+          },
+        },
+      }));
+      const leakyPlan = await planCloudflareDomainRegistration({ environmentSpec: midApplySpec, environment: midApplyEnv });
+      expect(leakyPlan.action).toBeUndefined();
+      expect(JSON.stringify(leakyPlan.warnings)).not.toContain(SENTINEL);
+
+      const leakyApply = await applyCloudflareDomainRegistration({
+        project,
+        envName: 'mid-apply-remove',
+        environmentSpec: midApplySpec,
+        action: midPlan.action!,
+      });
+      expect(leakyApply.success).toBe(false);
+      expect(JSON.stringify(leakyApply)).not.toContain(SENTINEL);
+    }
+  });
 });

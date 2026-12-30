@@ -5,11 +5,15 @@ import { ConnectionRepository } from '../../adapters/db/repositories/connection.
 import { getSecretStore } from '../../adapters/secrets/secret-store.js';
 import {
   cloudflareTokenKind,
-  isCloudflareTransportRejection,
+  isDefiniteRegistrarRejection,
+  isPluginInactiveError,
+  missingCloudflarePluginMessage,
 } from '../plan/cloudflare-plugin.contract.js';
 import {
+  hasActiveCloudflareIntegration,
   resolveCloudflareRegistrarTransportThroughRegistry,
   type CloudflareRegistrarDomainCandidate as RegistrarDomainCandidate,
+  type CloudflareRegistrarResolution,
   type CloudflareRegistrarWorkflowStatus as RegistrarWorkflowStatus,
 } from '../registry/cloudflare-integration.registry.js';
 import { cloudflareScopeHintsForDomain } from './domain-scope.js';
@@ -18,7 +22,7 @@ import type { Project } from '../entities/project.entity.js';
 import type { EnvironmentSpec } from '../spec/spec.schema.js';
 import type { PlanAction } from '../plan/plan.types.js';
 import type { ActionResult } from '../plan/converge.executor.js';
-import { cloudflareTokenForm } from './connection-guidance.js';
+import { cloudflareTokenForm, formatConnectionGuidance } from './connection-guidance.js';
 
 const OPERATION = 'cloudflareRegistrarRegistration';
 const timestamp = z.iso.datetime({ offset: true });
@@ -267,6 +271,41 @@ export function addDomainRegistrationDependency(actions: PlanAction[], registrat
   });
 }
 
+/**
+ * Produce a host-owned, credential-free message for any registrar transport
+ * resolution failure so raw plugin errors or secrets never enter plans or receipts.
+ */
+function safeRegistrarResolutionError(
+  resolved: Exclude<CloudflareRegistrarResolution, { transport: unknown }> | null,
+  domain: string
+): { error: string; pluginMissing?: true } {
+  if (resolved?.pluginMissing) {
+    return { error: missingCloudflarePluginMessage('Cloudflare domain registration'), pluginMissing: true };
+  }
+  if (resolved?.connectionMissing) {
+    return { error: `No Cloudflare connection found. ${formatConnectionGuidance('cloudflare', { scope: domain })}` };
+  }
+  if (resolved?.unreadable) {
+    return { error: `Saved Cloudflare connection for ${domain} could not be decrypted. Reconnect it before continuing.` };
+  }
+  return { error: `The Cloudflare registrar integration for ${domain} could not be initialized. Check the verified Cloudflare connection and retry.` };
+}
+
+async function resolveSafeRegistrarTransport(domain: string) {
+  try {
+    const resolved = await resolveCloudflareRegistrarTransportThroughRegistry(domain);
+    if ('error' in resolved) {
+      return safeRegistrarResolutionError(resolved, domain);
+    }
+    return resolved;
+  } catch (error) {
+    if (isPluginInactiveError(error)) {
+      return { error: missingCloudflarePluginMessage('Cloudflare domain registration'), pluginMissing: true as const };
+    }
+    return safeRegistrarResolutionError(null, domain);
+  }
+}
+
 export async function planCloudflareDomainRegistration(params: {
   environmentSpec: EnvironmentSpec;
   environment: Environment | null;
@@ -279,7 +318,7 @@ export async function planCloudflareDomainRegistration(params: {
   }
 
   const domain = normalizeDomain(environmentSpec.domain);
-  const resolved = await resolveCloudflareRegistrarTransportThroughRegistry(domain);
+  const resolved = await resolveSafeRegistrarTransport(domain);
   if ('error' in resolved) {
     warnings.push(resolved.pluginMissing ? resolved.error : `Cannot plan Cloudflare Registrar for ${domain}: ${resolved.error}`);
     return { warnings };
@@ -295,6 +334,11 @@ export async function planCloudflareDomainRegistration(params: {
     accountId = rawAccountId.trim();
   } catch {
     warnings.push(`Cannot resolve the Cloudflare registrar account for ${domain}. Check the verified registrar connection.`);
+    return { warnings };
+  }
+  const requestedAccountId = registrationSpec.accountId?.trim();
+  if (requestedAccountId && accountId !== requestedAccountId) {
+    warnings.push(`Cloudflare registrar resolved account ${accountId}, which does not match the declared accountId ${requestedAccountId} for ${domain}. Check the Cloudflare connection before continuing.`);
     return { warnings };
   }
 
@@ -379,7 +423,7 @@ export async function applyCloudflareDomainRegistration(params: {
     return { success: true, message: `No registration requested for ${domain}` };
   }
 
-  const resolved = await resolveCloudflareRegistrarTransportThroughRegistry(domain);
+  const resolved = await resolveSafeRegistrarTransport(domain);
   if ('error' in resolved) {
     return {
       success: false,
@@ -402,6 +446,15 @@ export async function applyCloudflareDomainRegistration(params: {
       success: false,
       message: 'Cloudflare account could not be resolved',
       error: 'The registrar could not confirm the requested information. Check the connection and retry the status read.',
+    };
+  }
+  const requestedAccountId = registrationSpec.accountId?.trim();
+  if (requestedAccountId && accountId !== requestedAccountId) {
+    return {
+      success: false,
+      status: 'blocked',
+      message: `Cloudflare registration action for ${domain} resolved the wrong account`,
+      error: `The spec requires Cloudflare account ${requestedAccountId}, but the registrar connection resolved ${accountId}. Check the connection and re-run hv_plan.`,
     };
   }
 
@@ -510,6 +563,17 @@ export async function applyCloudflareDomainRegistration(params: {
     };
   }
 
+  // Recheck plugin liveness right before persisting the submitted attempt so a plugin
+  // removed during the availability check never leaves an unsent purchase pending.
+  if (!hasActiveCloudflareIntegration()) {
+    return {
+      success: false,
+      status: 'blocked',
+      message: 'Cloudflare plugin required',
+      error: missingCloudflarePluginMessage('Cloudflare domain registration'),
+    };
+  }
+
   // Save the attempt before the billable POST. A lost acknowledgement must only
   // lead to a status read for this account and domain, even after a restart.
   const target = environment ?? envRepo.create({ projectId: project.id, name: envName });
@@ -537,7 +601,7 @@ export async function applyCloudflareDomainRegistration(params: {
       ? 'The purchase was not sent because the registration record could not be saved. Restore access to repository bindings and review a new plan.'
       : 'The purchase was not sent by this attempt. The registration record changed. Reconcile its current status before continuing.' };
   }
-  const recordPurchaseDeclined = (httpStatus?: number): ActionResult => {
+  const recordPurchaseDeclined = (httpStatus: number): ActionResult => {
     try {
       persistWorkflow(envRepo, project, envName, domain, accountId, attemptId, { state: 'failed', completed: true });
     } catch {
@@ -555,10 +619,10 @@ export async function applyCloudflareDomainRegistration(params: {
       privacyMode: registrationSpec.privacyMode ?? 'redaction',
       years: registrationSpec.years ?? 1,
     });
-    if (isCloudflareTransportRejection(result) && result.kind === 'registrar_purchase_rejected') {
+    if (isDefiniteRegistrarRejection(result)) {
       return recordPurchaseDeclined(result.httpStatus);
     }
-    if (!result || typeof result !== 'object' || isCloudflareTransportRejection(result)) {
+    if (!result || typeof result !== 'object' || '__hypervibeCloudflareRejection' in result) {
       return {
         success: false, status: 'pending',
         message: `The registration outcome for ${domain} is unknown. Run hv_plan and hv_apply to check the existing request.`,
@@ -571,7 +635,23 @@ export async function applyCloudflareDomainRegistration(params: {
       outcome.state !== 'unknown' ? createdAt : undefined);
     return workflowActionResult(domain, outcome, 'started');
   } catch (error) {
-    if (isCloudflareTransportRejection(error) && error.kind === 'registrar_purchase_rejected') {
+    if (isPluginInactiveError(error)) {
+      // The host transport guard rejected the call strictly BEFORE invoking the plugin,
+      // so the purchase POST was never dispatched; safely undo only our exact local write.
+      const restored = envRepo.replacePlatformBindingsIfUnchanged({ ...target, platformBindings: submitted }, target.platformBindings);
+      if (restored) {
+        try { envRepo.syncRepoBindingsForId(target.id); } catch { /* best-effort repo binding sync */ }
+      }
+      return {
+        success: false,
+        status: 'blocked',
+        message: restored
+          ? 'The purchase was not sent because the Cloudflare plugin was removed.'
+          : 'The purchase was not sent by this attempt. The registration record changed. Reconcile its current status before continuing.',
+        error: missingCloudflarePluginMessage('Cloudflare domain registration'),
+      };
+    }
+    if (isDefiniteRegistrarRejection(error)) {
       return recordPurchaseDeclined(error.httpStatus);
     }
     return {

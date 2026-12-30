@@ -150,6 +150,39 @@ export function isCloudflareTransportRejection(value: unknown): value is Cloudfl
     && typeof candidate.message === 'string';
 }
 
+/**
+ * Exact HTTP status codes for which Cloudflare Registrar's purchase POST
+ * definitely declined the attempt without charging (409, 5xx, and missing status
+ * remain ambiguous and MUST be polled rather than retried as a new purchase).
+ */
+export const DEFINITE_REGISTRAR_REJECTION_STATUSES: ReadonlySet<number> = new Set([400, 401, 402, 403, 422]);
+
+export function isDefiniteRegistrarRejection(value: unknown): value is CloudflareTransportRejection & {
+  kind: 'registrar_purchase_rejected';
+  httpStatus: number;
+} {
+  return isCloudflareTransportRejection(value)
+    && value.kind === 'registrar_purchase_rejected'
+    && typeof value.httpStatus === 'number'
+    && DEFINITE_REGISTRAR_REJECTION_STATUSES.has(value.httpStatus);
+}
+
+/**
+ * Tagged error thrown by host transport guards BEFORE invoking a plugin method
+ * when the plugin was removed or replaced on disk. Because the guard fires
+ * strictly pre-dispatch, callers can distinguish a refused call from an
+ * ambiguous in-flight provider failure.
+ */
+export function createPluginInactiveError(pluginName: string): Error & { readonly __hypervibePluginInactive: true } {
+  return Object.assign(new Error(`Plugin "${pluginName}" is no longer active.`), {
+    __hypervibePluginInactive: true as const,
+  });
+}
+
+export function isPluginInactiveError(value: unknown): boolean {
+  return Boolean(value && typeof value === 'object' && (value as Record<string, unknown>).__hypervibePluginInactive === true);
+}
+
 function asRecord(value: unknown): Record<string, unknown> | null {
   return value && typeof value === 'object' && !Array.isArray(value)
     ? value as Record<string, unknown>
