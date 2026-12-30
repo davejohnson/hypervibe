@@ -2,6 +2,7 @@ import { readFileSync } from 'fs';
 import { parseEnvFile } from '../../utils/env-parser.js';
 import { splitFragment } from '../../utils/split-fragment.js';
 import { parseSecretRef } from '../ports/secretmanager.port.js';
+import { missingOptionalSecretRefPlugin } from '../registry/optional-provider-plugins.js';
 import { SecretResolver } from './secret.resolver.js';
 import { HvError } from '../../application/results.js';
 
@@ -54,6 +55,16 @@ export async function resolveSecretValueRef(
 
   const parsed = parseSecretRef(trimmed);
   if (!parsed) {
+    const missingPlugin = missingOptionalSecretRefPlugin(
+      trimmed,
+      (name) => `Resolving ${name} secrets`
+    );
+    if (missingPlugin) {
+      throw new HvError('UNSUPPORTED', missingPlugin.message, {
+        details: { pluginMissing: true, package: missingPlugin.packageName },
+        hint: missingPlugin.message,
+      });
+    }
     throw new HvError('VALIDATION', 'Unsupported secretRef. Use env:NAME, dotenv:/absolute/path/.env#KEY, file:/absolute/path, or a secret-manager ref like aws-secrets://name#key.');
   }
   const resolved = await new SecretResolver().resolveSecret(parsed.raw, context);

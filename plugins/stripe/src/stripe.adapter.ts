@@ -1,64 +1,31 @@
-import { redactExactValues } from '../../../utils/redact-exact-values.js';
-import { z } from 'zod';
-import {
-  stripeApiKeyMode,
-  type StripeMode,
-  type StripePrice,
-  type StripeProduct,
-  type StripeWebhookEndpoint,
-} from '../../../domain/plan/stripe-plugin.contract.js';
-import { providerRegistry } from '../../../domain/registry/provider.registry.js';
-import type { StripeTransport } from '../../../domain/registry/stripe-integration.registry.js';
+import type {
+  HypervibePluginSdk,
+  StripeMode,
+  StripePrice,
+  StripeProduct,
+  StripeRuntimeCredentials,
+  StripeTransport,
+  StripeWebhookCredentialEvidence,
+  StripeWebhookEndpoint,
+} from '@hypervibe/hypervibe/plugin';
 
 const STRIPE_API_URL = 'https://api.stripe.com/v1';
 const STRIPE_REQUEST_TIMEOUT_MS = 20_000;
 
-export {
-  stripeApiKeyMode,
-  type StripeMode,
-  type StripePrice,
-  type StripeProduct,
-  type StripeWebhookEndpoint,
+export type {
+  StripeMode,
+  StripePrice,
+  StripeProduct,
+  StripeRuntimeCredentials,
+  StripeWebhookCredentialEvidence,
+  StripeWebhookEndpoint,
 };
 
-const stripeProductResponseSchema = z.object({
-  id: z.string().min(1),
-  name: z.string(),
-  description: z.string().nullable(),
-  tax_code: z.string().nullable().optional(),
-  active: z.boolean(),
-  metadata: z.record(z.string(), z.string()),
-  default_price: z.string().nullable().optional(),
-  created: z.number(),
-  updated: z.number(),
-}).passthrough();
-
-const stripePriceResponseSchema = z.object({
-  id: z.string().min(1),
-  product: z.string().min(1),
-  active: z.boolean(),
-  currency: z.string().min(1),
-  unit_amount: z.number().nullable(),
-  recurring: z.object({
-    interval: z.enum(['day', 'week', 'month', 'year']),
-    interval_count: z.number().int().positive(),
-  }).passthrough().nullable(),
-  type: z.enum(['one_time', 'recurring']),
-  metadata: z.record(z.string(), z.string()),
-  nickname: z.string().nullable(),
-  lookup_key: z.string().nullable().optional(),
-  created: z.number(),
-}).passthrough();
-
-const stripeProductListResponseSchema = z.object({
-  data: z.array(stripeProductResponseSchema),
-  has_more: z.boolean(),
-}).passthrough();
-
-const stripePriceListResponseSchema = z.object({
-  data: z.array(stripePriceResponseSchema),
-  has_more: z.boolean(),
-}).passthrough();
+export function stripeApiKeyMode(key: string): StripeMode | null {
+  if (key.startsWith('sk_test_') || key.startsWith('rk_test_')) return 'sandbox';
+  if (key.startsWith('sk_live_') || key.startsWith('rk_live_')) return 'live';
+  return null;
+}
 
 export type StripeApiErrorKind = 'http' | 'timeout' | 'network' | 'malformed_response';
 
@@ -73,84 +40,151 @@ export class StripeApiError extends Error {
   }
 }
 
-// Credentials schema for self-registration
-export const StripeCredentialsSchema = z.object({
-  /**
-   * Preferred shape for an environment-scoped Stripe connection
-   * (hv_connections provider="stripe" scope="staging" ...).
-   */
-  secretKey: z.string().optional().refine(
-    (key) => !key || stripeApiKeyMode(key) !== null,
-    'Stripe server API key must start with sk_test_, sk_live_, rk_test_, or rk_live_'
-  ).describe('Server-side key for exactly one Stripe sandbox or live account. Restricted rk_test_/rk_live_ keys are preferred; sk_test_/sk_live_ keys also work.'),
-  publishableKey: z.string().optional().refine(
-    (key) => !key || key.startsWith('pk_test_') || key.startsWith('pk_live_'),
-    'Publishable key must start with pk_test_ or pk_live_'
-  ).describe('Optional publishable key from the same Stripe sandbox or live account as secretKey.'),
-  /** Legacy global connection fields retained for compatibility. */
-  sandboxSecretKey: z.string().optional().refine(
-    (key) => !key || stripeApiKeyMode(key) === 'sandbox',
-    'Sandbox server API key must start with sk_test_ or rk_test_'
-  ),
-  sandboxPublishableKey: z.string().optional().refine(
-    (key) => !key || key.startsWith('pk_test_'),
-    'Sandbox publishable key must start with pk_test_'
-  ),
-  liveSecretKey: z.string().optional().refine(
-    (key) => !key || stripeApiKeyMode(key) === 'live',
-    'Live server API key must start with sk_live_ or rk_live_'
-  ),
-  livePublishableKey: z.string().optional().refine(
-    (key) => !key || key.startsWith('pk_live_'),
-    'Live publishable key must start with pk_live_'
-  ),
-}).superRefine((data, ctx) => {
-  if (!data.secretKey && !data.sandboxSecretKey && !data.liveSecretKey) {
-    ctx.addIssue({
-      code: z.ZodIssueCode.custom,
-      message: 'secretKey, sandboxSecretKey, or liveSecretKey is required',
-    });
-  }
-  if (data.publishableKey && data.secretKey) {
-    const secretIsLive = stripeApiKeyMode(data.secretKey) === 'live';
-    const publishableIsLive = data.publishableKey.startsWith('pk_live_');
-    if (secretIsLive !== publishableIsLive) {
+export interface StripeCredentials {
+  secretKey?: string;
+  publishableKey?: string;
+  sandboxSecretKey?: string;
+  sandboxPublishableKey?: string;
+  liveSecretKey?: string;
+  livePublishableKey?: string;
+}
+
+export function createStripeCredentialsSchema(z: HypervibePluginSdk['z']) {
+  return z.object({
+    secretKey: z.string().optional().refine(
+      (key) => !key || stripeApiKeyMode(key) !== null,
+      'Stripe server API key must start with sk_test_, sk_live_, rk_test_, or rk_live_'
+    ).describe('Server-side key for exactly one Stripe sandbox or live account. Restricted rk_test_/rk_live_ keys are preferred; sk_test_/sk_live_ keys also work.'),
+    publishableKey: z.string().optional().refine(
+      (key) => !key || key.startsWith('pk_test_') || key.startsWith('pk_live_'),
+      'Publishable key must start with pk_test_ or pk_live_'
+    ).describe('Optional publishable key from the same Stripe sandbox or live account as secretKey.'),
+    sandboxSecretKey: z.string().optional().refine(
+      (key) => !key || stripeApiKeyMode(key) === 'sandbox',
+      'Sandbox server API key must start with sk_test_ or rk_test_'
+    ),
+    sandboxPublishableKey: z.string().optional().refine(
+      (key) => !key || key.startsWith('pk_test_'),
+      'Sandbox publishable key must start with pk_test_'
+    ),
+    liveSecretKey: z.string().optional().refine(
+      (key) => !key || stripeApiKeyMode(key) === 'live',
+      'Live server API key must start with sk_live_ or rk_live_'
+    ),
+    livePublishableKey: z.string().optional().refine(
+      (key) => !key || key.startsWith('pk_live_'),
+      'Live publishable key must start with pk_live_'
+    ),
+  }).superRefine((data, ctx) => {
+    if (!data.secretKey && !data.sandboxSecretKey && !data.liveSecretKey) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
-        message: 'secretKey and publishableKey must belong to the same Stripe mode',
+        message: 'secretKey, sandboxSecretKey, or liveSecretKey is required',
+      });
+    }
+    if (data.publishableKey && data.secretKey) {
+      const secretIsLive = stripeApiKeyMode(data.secretKey) === 'live';
+      const publishableIsLive = data.publishableKey.startsWith('pk_live_');
+      if (secretIsLive !== publishableIsLive) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: 'secretKey and publishableKey must belong to the same Stripe mode',
+          path: ['publishableKey'],
+        });
+      }
+    }
+    const hasScopedShape = Boolean(data.secretKey || data.publishableKey);
+    const hasLegacyShape = Boolean(
+      data.sandboxSecretKey
+      || data.sandboxPublishableKey
+      || data.liveSecretKey
+      || data.livePublishableKey
+    );
+    if (hasScopedShape && hasLegacyShape) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'Do not mix environment-scoped secretKey/publishableKey with legacy global sandbox/live fields',
+      });
+    }
+    if (data.publishableKey && !data.secretKey) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'publishableKey requires the matching environment-scoped secretKey',
         path: ['publishableKey'],
       });
     }
-  }
-  const hasScopedShape = Boolean(data.secretKey || data.publishableKey);
-  const hasLegacyShape = Boolean(
-    data.sandboxSecretKey
-    || data.sandboxPublishableKey
-    || data.liveSecretKey
-    || data.livePublishableKey
-  );
-  if (hasScopedShape && hasLegacyShape) {
-    ctx.addIssue({
-      code: z.ZodIssueCode.custom,
-      message: 'Do not mix environment-scoped secretKey/publishableKey with legacy global sandbox/live fields',
-    });
-  }
-  if (data.publishableKey && !data.secretKey) {
-    ctx.addIssue({
-      code: z.ZodIssueCode.custom,
-      message: 'publishableKey requires the matching environment-scoped secretKey',
-      path: ['publishableKey'],
-    });
-  }
-});
+  });
+}
 
-export type StripeCredentials = z.infer<typeof StripeCredentialsSchema>;
+function asObject(value: unknown): Record<string, unknown> | null {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : null;
+}
+
+function isStringRecord(value: unknown): value is Record<string, string> {
+  const obj = asObject(value);
+  return obj !== null && Object.values(obj).every((entry) => typeof entry === 'string');
+}
+
+function isStripeProduct(value: unknown): value is StripeProduct {
+  const obj = asObject(value);
+  if (!obj) return false;
+  return typeof obj.id === 'string' && obj.id.length > 0
+    && typeof obj.name === 'string'
+    && (typeof obj.description === 'string' || obj.description === null)
+    && (obj.tax_code === undefined || obj.tax_code === null || typeof obj.tax_code === 'string')
+    && typeof obj.active === 'boolean'
+    && isStringRecord(obj.metadata)
+    && (obj.default_price === undefined || obj.default_price === null || typeof obj.default_price === 'string')
+    && typeof obj.created === 'number'
+    && typeof obj.updated === 'number';
+}
+
+const VALID_INTERVALS = new Set(['day', 'week', 'month', 'year']);
+
+function isStripePrice(value: unknown): value is StripePrice {
+  const obj = asObject(value);
+  if (!obj) return false;
+  let recurringOk = obj.recurring === null;
+  if (!recurringOk) {
+    const rec = asObject(obj.recurring);
+    recurringOk = rec !== null
+      && typeof rec.interval === 'string' && VALID_INTERVALS.has(rec.interval)
+      && typeof rec.interval_count === 'number' && Number.isInteger(rec.interval_count) && rec.interval_count > 0;
+  }
+  return typeof obj.id === 'string' && obj.id.length > 0
+    && typeof obj.product === 'string' && obj.product.length > 0
+    && typeof obj.active === 'boolean'
+    && typeof obj.currency === 'string' && obj.currency.length > 0
+    && (typeof obj.unit_amount === 'number' || obj.unit_amount === null)
+    && recurringOk
+    && (obj.type === 'one_time' || obj.type === 'recurring')
+    && isStringRecord(obj.metadata)
+    && (typeof obj.nickname === 'string' || obj.nickname === null)
+    && (obj.lookup_key === undefined || obj.lookup_key === null || typeof obj.lookup_key === 'string')
+    && typeof obj.created === 'number';
+}
+
+function fallbackRedactExact(text: string, secrets: Iterable<string>): string {
+  let result = text;
+  for (const secret of secrets) {
+    if (secret) result = result.split(secret).join('[redacted]');
+  }
+  return result;
+}
 
 export class StripeAdapter implements StripeTransport {
   readonly name = 'stripe';
   private credentials: StripeCredentials | null = null;
-
   private onCredentialRejected?: () => boolean;
+  private readonly redactExact: (value: string, secrets: Iterable<string>) => string;
+
+  constructor(options?: { redactExactValues?: <T>(value: T, secrets: Iterable<string>) => T }) {
+    this.redactExact = options?.redactExactValues
+      ? (value, secrets) => options.redactExactValues!(value, secrets)
+      : fallbackRedactExact;
+  }
 
   connect(credentials: unknown, onCredentialRejected?: () => boolean): void {
     this.credentials = credentials as StripeCredentials;
@@ -175,7 +209,7 @@ export class StripeAdapter implements StripeTransport {
    * values inside provider mutation boundaries and never include them in
    * plans, logs, warnings, bindings, or receipts.
    */
-  getRuntimeCredentials(mode: StripeMode): { secretKey: string; publishableKey?: string; mode: StripeMode } {
+  getRuntimeCredentials(mode: StripeMode): StripeRuntimeCredentials {
     if (!this.credentials) {
       throw new Error('Not connected. Call connect() first.');
     }
@@ -263,7 +297,7 @@ export class StripeAdapter implements StripeTransport {
     }
     if (!response.ok) {
       throw new StripeApiError(
-        redactExactValues(payload.error?.message || `Stripe API error: ${response.status}`, [apiKey]),
+        this.redactExact(payload.error?.message || `Stripe API error: ${response.status}`, [apiKey]),
         response.status
       );
     }
@@ -300,7 +334,6 @@ export class StripeAdapter implements StripeTransport {
   }
 
   async verify(_scope?: string): Promise<{ success: boolean; error?: string; accountId?: string }> {
-    // A connection scope identifies the destination. The credentials identify the Stripe modes.
     const modes: StripeMode[] = [];
     if (this.credentials?.secretKey) {
       const mode = stripeApiKeyMode(this.credentials.secretKey);
@@ -332,21 +365,19 @@ export class StripeAdapter implements StripeTransport {
         ? `/products?limit=${pageLimit}${active}&starting_after=${startingAfter}`
         : `/products?limit=${pageLimit}${active}`;
 
-      const raw = await this.request<unknown>(mode, 'GET', endpoint);
-      const parsed = stripeProductListResponseSchema.safeParse(raw);
-      if (!parsed.success) {
+      const raw = asObject(await this.request<unknown>(mode, 'GET', endpoint));
+      if (!raw || !Array.isArray(raw.data) || typeof raw.has_more !== 'boolean' || !raw.data.every(isStripeProduct)) {
         throw new StripeApiError(
           'Stripe returned an invalid product-list response; catalog absence is unknown.',
           200,
           'malformed_response'
         );
       }
-      const response = parsed.data as { data: StripeProduct[]; has_more: boolean };
-      products.push(...response.data);
-      hasMore = response.has_more;
+      products.push(...raw.data);
+      hasMore = raw.has_more;
 
       if (hasMore) {
-        const nextCursor = response.data.at(-1)?.id;
+        const nextCursor = raw.data.at(-1)?.id;
         if (!nextCursor) {
           throw new Error('Stripe product pagination reported more results without a continuation cursor.');
         }
@@ -374,21 +405,19 @@ export class StripeAdapter implements StripeTransport {
         ? `/prices?limit=${pageLimit}${active}&starting_after=${startingAfter}`
         : `/prices?limit=${pageLimit}${active}`;
 
-      const raw = await this.request<unknown>(mode, 'GET', endpoint);
-      const parsed = stripePriceListResponseSchema.safeParse(raw);
-      if (!parsed.success) {
+      const raw = asObject(await this.request<unknown>(mode, 'GET', endpoint));
+      if (!raw || !Array.isArray(raw.data) || typeof raw.has_more !== 'boolean' || !raw.data.every(isStripePrice)) {
         throw new StripeApiError(
           'Stripe returned an invalid price-list response; catalog absence is unknown.',
           200,
           'malformed_response'
         );
       }
-      const response = parsed.data as { data: StripePrice[]; has_more: boolean };
-      prices.push(...response.data);
-      hasMore = response.has_more;
+      prices.push(...raw.data);
+      hasMore = raw.has_more;
 
       if (hasMore) {
-        const nextCursor = response.data.at(-1)?.id;
+        const nextCursor = raw.data.at(-1)?.id;
         if (!nextCursor) {
           throw new Error('Stripe price pagination reported more results without a continuation cursor.');
         }
@@ -431,18 +460,10 @@ export class StripeAdapter implements StripeTransport {
       active: product.active ?? true,
     };
 
-    if (product.id) {
-      body.id = product.id;
-    }
-    if (product.description) {
-      body.description = product.description;
-    }
-    if (product.tax_code !== undefined && product.tax_code !== null) {
-      body.tax_code = product.tax_code;
-    }
-    if (product.metadata && Object.keys(product.metadata).length > 0) {
-      body.metadata = product.metadata;
-    }
+    if (product.id) body.id = product.id;
+    if (product.description) body.description = product.description;
+    if (product.tax_code !== undefined && product.tax_code !== null) body.tax_code = product.tax_code;
+    if (product.metadata && Object.keys(product.metadata).length > 0) body.metadata = product.metadata;
 
     return this.request<StripeProduct>(mode, 'POST', '/products', body, options);
   }
@@ -472,27 +493,16 @@ export class StripeAdapter implements StripeTransport {
       active: price.active ?? true,
     };
 
-    if (price.unit_amount !== null && price.unit_amount !== undefined) {
-      body.unit_amount = price.unit_amount;
-    }
-
+    if (price.unit_amount !== null && price.unit_amount !== undefined) body.unit_amount = price.unit_amount;
     if (price.recurring) {
       body.recurring = {
         interval: price.recurring.interval,
         interval_count: price.recurring.interval_count,
       };
     }
-
-    if (price.nickname) {
-      body.nickname = price.nickname;
-    }
-    if (price.lookup_key) {
-      body.lookup_key = price.lookup_key;
-    }
-
-    if (price.metadata && Object.keys(price.metadata).length > 0) {
-      body.metadata = price.metadata;
-    }
+    if (price.nickname) body.nickname = price.nickname;
+    if (price.lookup_key) body.lookup_key = price.lookup_key;
+    if (price.metadata && Object.keys(price.metadata).length > 0) body.metadata = price.metadata;
 
     return this.request<StripePrice>(mode, 'POST', '/prices', body, options);
   }
@@ -509,10 +519,7 @@ export class StripeAdapter implements StripeTransport {
     });
   }
 
-  // Webhook Management
-
   async listWebhookEndpoints(mode: StripeMode): Promise<StripeWebhookEndpoint[]> {
-    // Stripe pages this list; an endpoint beyond the first page exists and must not look missing.
     const endpoints: StripeWebhookEndpoint[] = [];
     const seen = new Set<string>();
     let startingAfter: string | undefined;
@@ -539,43 +546,60 @@ export class StripeAdapter implements StripeTransport {
     }
   }
 
-  /** Read the actual account and exact endpoint. API-key prefixes do not prove
-   * account/sandbox ownership, and endpoint GET never proves a signing value. */
-  async inspectWebhookCredential(mode: StripeMode, endpointId: string): Promise<{
-    accountId: string; endpointId: string; livemode: boolean; url: string; events: string[]; status: 'enabled' | 'disabled';
-  }> {
+  async inspectWebhookCredential(mode: StripeMode, endpointId: string): Promise<StripeWebhookCredentialEvidence> {
     if (!/^we_[A-Za-z0-9]+$/.test(endpointId)) throw new Error('A valid exact Stripe webhook endpoint ID is required.');
-    const [account, endpoint] = await Promise.all([
+    const [accountRaw, endpointRaw] = await Promise.all([
       this.request<unknown>(mode, 'GET', '/account'),
       this.request<unknown>(mode, 'GET', `/webhook_endpoints/${encodeURIComponent(endpointId)}`),
     ]);
-    const accountResult = z.object({ id: z.string().regex(/^acct_[A-Za-z0-9]+$/), object: z.literal('account') }).safeParse(account);
-    const endpointResult = z.object({ id: z.string().regex(/^we_[A-Za-z0-9]+$/), object: z.literal('webhook_endpoint'),
-      livemode: z.boolean(), url: z.string().url(), enabled_events: z.array(z.string()), status: z.enum(['enabled', 'disabled']) }).safeParse(endpoint);
-    if (!accountResult.success || !endpointResult.success || endpointResult.data.id !== endpointId) {
+    const account = asObject(accountRaw);
+    const endpoint = asObject(endpointRaw);
+    let urlValid = false;
+    if (typeof endpoint?.url === 'string') {
+      try {
+        new URL(endpoint.url);
+        urlValid = true;
+      } catch {
+        urlValid = false;
+      }
+    }
+    const accountValid = account !== null
+      && typeof account.id === 'string' && /^acct_[A-Za-z0-9]+$/.test(account.id)
+      && account.object === 'account';
+    const endpointValid = endpoint !== null
+      && typeof endpoint.id === 'string' && /^we_[A-Za-z0-9]+$/.test(endpoint.id)
+      && endpoint.id === endpointId
+      && endpoint.object === 'webhook_endpoint'
+      && typeof endpoint.livemode === 'boolean'
+      && urlValid
+      && Array.isArray(endpoint.enabled_events) && endpoint.enabled_events.every((entry) => typeof entry === 'string')
+      && (endpoint.status === 'enabled' || endpoint.status === 'disabled');
+    if (!accountValid || !endpointValid) {
       throw new StripeApiError('Stripe webhook account or endpoint identity could not be verified.', 200, 'malformed_response');
     }
-    return { accountId: accountResult.data.id, endpointId: endpointResult.data.id, livemode: endpointResult.data.livemode,
-      url: endpointResult.data.url, events: endpointResult.data.enabled_events, status: endpointResult.data.status };
+    return {
+      accountId: account.id as string,
+      endpointId: endpoint.id as string,
+      livemode: endpoint.livemode as boolean,
+      url: endpoint.url as string,
+      events: endpoint.enabled_events as string[],
+      status: endpoint.status as 'enabled' | 'disabled',
+    };
   }
 
   async createWebhookEndpoint(
     mode: StripeMode,
     url: string,
     events: string[],
-    options?: { description?: string; metadata?: Record<string, string>; /** Stripe replays the first response for a repeated key, so a create whose response was lost is recovered, not doubled. */ idempotencyKey?: string }
+    options?: { description?: string; metadata?: Record<string, string>; idempotencyKey?: string }
   ): Promise<StripeWebhookEndpoint> {
     const body: Record<string, unknown> = {
       url,
       enabled_events: events,
     };
 
-    if (options?.description) {
-      body.description = options.description;
-    }
-    if (options?.metadata) {
-      body.metadata = options.metadata;
-    }
+    if (options?.description) body.description = options.description;
+    if (options?.metadata) body.metadata = options.metadata;
 
     return this.request<StripeWebhookEndpoint>(mode, 'POST', '/webhook_endpoints', body, options?.idempotencyKey ? { idempotencyKey: options.idempotencyKey } : {});
   }
@@ -592,20 +616,3 @@ export class StripeAdapter implements StripeTransport {
     return this.request<{ id: string; deleted: boolean }>(mode, 'DELETE', `/webhook_endpoints/${endpointId}`);
   }
 }
-
-// Self-register with provider registry
-providerRegistry.register({
-  metadata: {
-    name: 'stripe',
-    displayName: 'Stripe',
-    category: 'payment',
-    credentialsSchema: StripeCredentialsSchema,
-  },
-  factory: (credentials, onCredentialRejected) => {
-    const adapter = new StripeAdapter();
-    adapter.connect(credentials, onCredentialRejected);
-    return adapter;
-  },
-});
-
-import './builtin-bridge.js';

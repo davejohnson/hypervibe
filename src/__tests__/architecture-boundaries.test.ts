@@ -112,6 +112,14 @@ const rules: Rule[] = [
       || target.startsWith('plugins/sendgrid')
       || target === '@hypervibe/plugin-sendgrid',
   },
+  {
+    name: 'core-imports-stripe',
+    why: 'Stripe API and Stripe Projects adapters live in the opt-in @hypervibe/plugin-stripe plugin. Core src/ may only keep pure planners, contracts, and the host integration registry.',
+    violates: ({ target }) => target.startsWith('src/adapters/providers/stripe')
+      || target === 'src/adapters/providers/secretmanagers/stripe-projects.adapter'
+      || target.startsWith('plugins/stripe')
+      || target === '@hypervibe/plugin-stripe',
+  },
 ];
 
 function observe(): Record<string, string[]> {

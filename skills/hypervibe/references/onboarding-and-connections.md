@@ -117,11 +117,14 @@ Unknown credential-chain errors do not establish missing authentication.
 - **Optional plugins:** Extra non-core integrations (such as
   `@hypervibe/plugin-cloudflare` for Cloudflare DNS/Registrar/Turnstile/Workers,
   `@hypervibe/plugin-sendgrid` for SendGrid transactional email and Email Logs,
+  `@hypervibe/plugin-stripe` for Stripe catalog/webhook reconciliation and
+  Stripe Projects secret references,
   `@hypervibe/plugin-appstoreconnect` for iOS/App Store Connect,
   `@hypervibe/plugin-gcp-gpu` for Cloud Run GPUs, and
   `@hypervibe/plugin-testmail` for temporary test inboxes) are installed via
   `hypervibe plugin add <package-or-path>` and automatically register their own
-  providers, transports, commands, `hv_logs` sources, and guidance when loaded.
+  providers, secret managers, transports, commands, `hv_logs` sources, and
+  guidance when loaded.
   Core GCP (including Cloud DNS), AWS (including Route 53), and Azure (including
   Azure DNS) deployments need zero plugins.
 - **AWS:** `hv_connections provider="aws" action="connect"` opens an AWS sign-in

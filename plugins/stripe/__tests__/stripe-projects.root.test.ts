@@ -2,7 +2,7 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import { afterAll, describe, expect, it } from 'vitest';
-import { findStripeProjectRoot } from '../stripe-projects.adapter.js';
+import { findStripeProjectRoot } from '../src/stripe-projects.adapter.js';
 
 // #378: a Stripe project belongs to the repository it was initialized in. A checkout
 // with no .projects of its own must not borrow one from a folder above the repository.

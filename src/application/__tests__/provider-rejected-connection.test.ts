@@ -10,6 +10,10 @@ import { SqliteAdapter } from '../../adapters/db/sqlite.adapter.js';
 import { CommandRegistry } from '../commands.js';
 import { registerConnectionsTools } from '../../tools/connections.tools.js';
 import { resolveStripeTransportThroughRegistry } from '../../domain/registry/stripe-integration.registry.js';
+import {
+  registerStripePluginForTest,
+  unregisterStripePluginForTest,
+} from '../../test/stripe-plugin-fixture.js';
 import '../providers.js';
 import { createCommandContext } from '../context.js';
 import { engineGcpAdapter } from '../infrastructure-engine.js';
@@ -17,14 +21,16 @@ import { resolveAwsEngineContext } from '../infrastructure-engine-aws.js';
 import { resolveAzureEngineContext } from '../infrastructure-engine-azure.js';
 
 let directory: string;
-beforeEach(() => {
+beforeEach(async () => {
   directory = mkdtempSync(path.join(tmpdir(), 'hv-rejected-deploy-key-'));
   vi.stubEnv('HYPERVIBE_DATA_DIR', directory);
   SqliteAdapter.resetInstance();
   SqliteAdapter.getInstance(path.join(directory, 'test.db')).migrate();
+  await registerStripePluginForTest();
   vi.stubGlobal('fetch', vi.fn(() => { throw new Error('Unexpected provider call'); }));
 });
 afterEach(() => {
+  unregisterStripePluginForTest();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
   vi.unstubAllEnvs();

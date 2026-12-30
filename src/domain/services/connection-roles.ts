@@ -25,10 +25,6 @@ export const CREDENTIAL_PAGES = {
     setupUrl: 'https://railway.com/account/tokens',
     setupDocsUrl: 'https://docs.railway.com/integrations/api',
   },
-  stripe: {
-    setupUrl: 'https://dashboard.stripe.com/apikeys',
-    setupDocsUrl: 'https://docs.stripe.com/keys',
-  },
   openaiAdmin: {
     setupUrl: 'https://platform.openai.com/settings/organization/admin-keys',
     setupDocsUrl: 'https://developers.openai.com/api/reference/administration/overview',

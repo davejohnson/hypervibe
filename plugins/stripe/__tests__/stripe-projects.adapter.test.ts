@@ -6,7 +6,7 @@ import {
   StripeProjectsAdapter,
   type StripeProjectsCliRunner,
   type StripeProjectsCliResult,
-} from '../stripe-projects.adapter.js';
+} from '../src/stripe-projects.adapter.js';
 
 let tempDirectory: string;
 

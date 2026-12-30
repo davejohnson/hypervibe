@@ -1,16 +1,13 @@
 import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import {
-  type ISecretManagerAdapter,
-  type ResolvedSecret,
-  type SecretListItem,
-  type SecretManagerVerifyResult,
-  StripeProjectsCredentialsSchema,
-} from '../../../domain/ports/secretmanager.port.js';
-import { secretManagerRegistry } from '../../../domain/registry/secretmanager.registry.js';
-import { parseEnvFile } from '../../../utils/env-parser.js';
-import { primaryWorkspaceDirectory } from '../../../lib/workspace-context.js';
+import type {
+  HypervibePluginSdk,
+  ISecretManagerAdapter,
+  ResolvedSecret,
+  SecretListItem,
+  SecretManagerVerifyResult,
+} from '@hypervibe/hypervibe/plugin';
 
 const CLI_TIMEOUT_MS = 30_000;
 const CLI_MAX_BUFFER_BYTES = 1024 * 1024;
@@ -41,6 +38,7 @@ export interface StripeProjectsCliRunner {
 export interface StripeProjectsAdapterOptions {
   cwd?: string;
   runner?: StripeProjectsCliRunner;
+  parseEnvFile?: (filePath: string) => Record<string, string>;
 }
 
 interface EnvironmentSelection {
@@ -53,6 +51,35 @@ interface EnvironmentMetadata {
   name: string;
   output: string;
   active: boolean;
+}
+
+export function createStripeProjectsCredentialsSchema(z: HypervibePluginSdk['z']) {
+  return z.object({
+    authMode: z.literal('default').default('default'),
+  }).strict();
+}
+
+function fallbackParseEnvFile(filePath: string): Record<string, string> {
+  if (!fs.existsSync(filePath)) throw new Error(`File not found: ${filePath}`);
+  const result: Record<string, string> = {};
+  for (const line of fs.readFileSync(filePath, 'utf-8').split('\n')) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    const assignment = trimmed.startsWith('export ') ? trimmed.slice('export '.length).trim() : trimmed;
+    const eqIndex = assignment.indexOf('=');
+    if (eqIndex === -1) continue;
+    const key = assignment.substring(0, eqIndex).trim();
+    const rawValue = assignment.substring(eqIndex + 1).trim();
+    let value = rawValue;
+    if ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'"))) {
+      value = value.slice(1, -1);
+    }
+    if (rawValue.startsWith('"')) {
+      value = value.replace(/\\n/g, '\n').replace(/\\t/g, '\t').replace(/\\\\/g, '\\');
+    }
+    if (key) result[key] = value;
+  }
+  return result;
 }
 
 function defaultCliRunner(): StripeProjectsCliRunner {
@@ -171,7 +198,7 @@ function requireSafeOutputFile(projectRoot: string, output: string): string {
     metadata = fs.lstatSync(candidate);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
-      throw new Error(`Stripe Projects environment output is missing. Run \`stripe projects env --pull\` explicitly, then retry.`);
+      throw new Error('Stripe Projects environment output is missing. Run `stripe projects env --pull` explicitly, then retry.');
     }
     throw error;
   }
@@ -195,23 +222,36 @@ function requireSafeOutputFile(projectRoot: string, output: string): string {
   return realCandidate;
 }
 
+function validateStripeProjectsCredentials(credentials: unknown): void {
+  const obj = record(credentials);
+  if (!obj) {
+    throw new Error('Invalid Stripe Projects credentials: expected an object.');
+  }
+  const keys = Object.keys(obj);
+  if (keys.some((key) => key !== 'authMode')) {
+    throw new Error('Invalid Stripe Projects credentials: unrecognized key(s).');
+  }
+  if (obj.authMode !== undefined && obj.authMode !== 'default') {
+    throw new Error('Invalid Stripe Projects credentials: authMode must be "default".');
+  }
+}
+
 export class StripeProjectsAdapter implements ISecretManagerAdapter {
   readonly name = 'stripe-projects' as const;
 
   private readonly cwd: string;
   private readonly runner: StripeProjectsCliRunner;
+  private readonly parseEnv: (filePath: string) => Record<string, string>;
   private connected = false;
 
   constructor(options: StripeProjectsAdapterOptions = {}) {
-    this.cwd = path.resolve(options.cwd ?? primaryWorkspaceDirectory());
+    this.cwd = path.resolve(options.cwd ?? process.cwd());
     this.runner = options.runner ?? defaultCliRunner();
+    this.parseEnv = options.parseEnvFile ?? fallbackParseEnvFile;
   }
 
   async connect(credentials: unknown): Promise<void> {
-    const parsed = StripeProjectsCredentialsSchema.safeParse(credentials);
-    if (!parsed.success) {
-      throw new Error(`Invalid Stripe Projects credentials: ${parsed.error.message}`);
-    }
+    validateStripeProjectsCredentials(credentials);
     this.connected = true;
   }
 
@@ -246,7 +286,7 @@ export class StripeProjectsAdapter implements ISecretManagerAdapter {
     }
 
     const projectRoot = findStripeProjectRoot(this.cwd);
-    const values = parseEnvFile(requireSafeOutputFile(projectRoot, output));
+    const values = this.parseEnv(requireSafeOutputFile(projectRoot, output));
     const selected: Record<string, string> = {};
     const missing: string[] = [];
     for (const envKey of key ? [key] : keys) {
@@ -352,15 +392,3 @@ export class StripeProjectsAdapter implements ISecretManagerAdapter {
     return { keys, output: environment.output };
   }
 }
-
-secretManagerRegistry.register({
-  metadata: {
-    name: 'stripe-projects',
-    displayName: 'Stripe Projects',
-    credentialsSchema: StripeProjectsCredentialsSchema,
-    credentials: {
-      supportsNativeCliAuth: true,
-    },
-  },
-  factory: () => new StripeProjectsAdapter(),
-});

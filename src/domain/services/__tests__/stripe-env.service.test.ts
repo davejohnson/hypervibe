@@ -2,12 +2,16 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { z } from 'zod';
+import type {
+  StripePrice,
+  StripeProduct,
+} from '../../plan/stripe-plugin.contract.js';
 import {
-  StripeAdapter,
-  StripeCredentialsSchema,
-  type StripePrice,
-  type StripeProduct,
-} from '../../../adapters/providers/stripe/stripe.adapter.js';
+  registerStripePluginForTest,
+  unregisterStripePluginForTest,
+  type StripePluginModule,
+} from '../../../test/stripe-plugin-fixture.js';
 import { ConnectionRepository } from '../../../adapters/db/repositories/connection.repository.js';
 import { EnvironmentRepository } from '../../../adapters/db/repositories/environment.repository.js';
 import { ProjectRepository } from '../../../adapters/db/repositories/project.repository.js';
@@ -25,6 +29,7 @@ import {
   parseStripeBindings,
   resolveStripeEnvironmentValues,
   planStripeEnvironmentSync,
+  stripeWebhookCreationKey,
 } from '../stripe-env.service.js';
 import { resolveStripeTransportThroughRegistry } from '../../registry/stripe-integration.registry.js';
 
@@ -133,11 +138,13 @@ function stripeCatalogBindings() {
 
 describe('Stripe hosting environment sync', () => {
   let tempDir: string;
+  let stripePlugin: StripePluginModule;
 
-  beforeEach(() => {
+  beforeEach(async () => {
     tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hypervibe-stripe-env-'));
     SqliteAdapter.resetInstance();
     initializeDatabase(path.join(tempDir, 'hypervibe.db'));
+    stripePlugin = await registerStripePluginForTest();
     const repo = new ConnectionRepository();
     const connection = repo.create({
       provider: 'stripe',
@@ -153,17 +160,19 @@ describe('Stripe hosting environment sync', () => {
       credentialsEncrypted: getSecretStore().encryptObject({ apiToken: 'railway-test-token' }),
     });
     repo.updateStatus(railway.id, 'verified');
-    vi.spyOn(StripeAdapter.prototype, 'listProducts').mockResolvedValue(products);
-    vi.spyOn(StripeAdapter.prototype, 'listPrices').mockResolvedValue(prices);
+    vi.spyOn(stripePlugin.StripeAdapter.prototype, 'listProducts').mockResolvedValue(products);
+    vi.spyOn(stripePlugin.StripeAdapter.prototype, 'listPrices').mockResolvedValue(prices);
   });
 
   afterEach(() => {
+    unregisterStripePluginForTest();
     vi.restoreAllMocks();
     SqliteAdapter.resetInstance();
     fs.rmSync(tempDir, { recursive: true, force: true });
   });
 
   it('validates scoped key pairs without allowing ambiguous legacy fields', () => {
+    const StripeCredentialsSchema = stripePlugin.createStripeCredentialsSchema(z);
     expect(StripeCredentialsSchema.safeParse({
       secretKey: 'sk_test_staging',
       publishableKey: 'pk_test_staging',
@@ -221,7 +230,7 @@ describe('Stripe hosting environment sync', () => {
       secretKey: 'sk_live_new', publishableKey: 'pk_live_new',
     }) });
     repo.updateStatus(other.id, 'verified');
-    const read = vi.spyOn(StripeAdapter.prototype, 'listProducts');
+    const read = vi.spyOn(stripePlugin.StripeAdapter.prototype, 'listProducts');
     read.mockClear();
     for (const mode of [undefined, 'live'] as const) {
       const redirected = await planStripeEnvironmentSync({ environmentName: 'blue', environment, observed: null,
@@ -235,7 +244,7 @@ describe('Stripe hosting environment sync', () => {
     const plan = await planStripeEnvironmentSync({ environmentName: 'blue', environment, environmentSpec: spec, observed: null });
     const action = plan.actions.find(entry => entry.metadata?.productKey === 'starter')!;
     expect(action.metadata?.stripeMode).toBe('sandbox');
-    const update = vi.spyOn(StripeAdapter.prototype, 'updateProduct');
+    const update = vi.spyOn(stripePlugin.StripeAdapter.prototype, 'updateProduct');
     const stale = await applyStripeCatalogAction({ environment, environmentSpec: spec, action: { ...action, metadata: { ...action.metadata, stripeMode: 'live' } } });
     expect(stale).toMatchObject({ success: false, status: 'blocked' });
     expect(update).not.toHaveBeenCalled();
@@ -342,7 +351,7 @@ describe('Stripe hosting environment sync', () => {
   });
 
   it('plans a product update when its Stripe tax code drifts', async () => {
-    vi.spyOn(StripeAdapter.prototype, 'listProducts').mockResolvedValue([{
+    vi.spyOn(stripePlugin.StripeAdapter.prototype, 'listProducts').mockResolvedValue([{
       ...products[0],
       tax_code: 'txcd_99999999',
     }]);
@@ -534,8 +543,8 @@ describe('Stripe hosting environment sync', () => {
   });
 
   it('reviews explicit catalog recreation when a scoped connection points at a fresh sandbox', async () => {
-    vi.spyOn(StripeAdapter.prototype, 'listProducts').mockResolvedValue([]);
-    vi.spyOn(StripeAdapter.prototype, 'listPrices').mockResolvedValue([]);
+    vi.spyOn(stripePlugin.StripeAdapter.prototype, 'listProducts').mockResolvedValue([]);
+    vi.spyOn(stripePlugin.StripeAdapter.prototype, 'listPrices').mockResolvedValue([]);
     const spec = environmentSpec();
     const observed: ObservedState = {
       provider: 'railway',
@@ -606,7 +615,7 @@ describe('Stripe hosting environment sync', () => {
         },
       },
     });
-    const createProduct = vi.spyOn(StripeAdapter.prototype, 'createProduct').mockResolvedValue({
+    const createProduct = vi.spyOn(stripePlugin.StripeAdapter.prototype, 'createProduct').mockResolvedValue({
       ...products[0],
       metadata: {
         hypervibe_project: 'billing-app',
@@ -614,7 +623,7 @@ describe('Stripe hosting environment sync', () => {
         hypervibe_product: 'starter',
       },
     });
-    const createPrice = vi.spyOn(StripeAdapter.prototype, 'createPrice').mockResolvedValue({
+    const createPrice = vi.spyOn(stripePlugin.StripeAdapter.prototype, 'createPrice').mockResolvedValue({
       ...prices[0],
       metadata: {
         hypervibe_project: 'billing-app',
@@ -720,11 +729,11 @@ describe('Stripe hosting environment sync', () => {
       name: 'staging',
       platformBindings: stripeCatalogBindings(),
     });
-    const getProduct = vi.spyOn(StripeAdapter.prototype, 'getProduct').mockResolvedValue({
+    const getProduct = vi.spyOn(stripePlugin.StripeAdapter.prototype, 'getProduct').mockResolvedValue({
       ...products[0],
       tax_code: 'txcd_99999999',
     });
-    const updateProduct = vi.spyOn(StripeAdapter.prototype, 'updateProduct').mockResolvedValue({
+    const updateProduct = vi.spyOn(stripePlugin.StripeAdapter.prototype, 'updateProduct').mockResolvedValue({
       ...products[0],
       tax_code: 'txcd_10103001',
       updated: 2,
@@ -801,7 +810,7 @@ describe('Stripe hosting environment sync', () => {
       partial: false,
       warnings: [],
     };
-    const list = vi.spyOn(StripeAdapter.prototype, 'listWebhookEndpoints').mockResolvedValue([]);
+    const list = vi.spyOn(stripePlugin.StripeAdapter.prototype, 'listWebhookEndpoints').mockResolvedValue([]);
 
     const createPlan = await planStripeEnvironmentSync({
       environmentName: 'staging',
@@ -882,7 +891,7 @@ describe('Stripe hosting environment sync', () => {
       partial: false,
       warnings: [],
     };
-    const list = vi.spyOn(StripeAdapter.prototype, 'listWebhookEndpoints')
+    const list = vi.spyOn(stripePlugin.StripeAdapter.prototype, 'listWebhookEndpoints')
       .mockRejectedValue(new Error('permission denied'));
     const unknown = await planStripeEnvironmentSync({
       environmentName: 'staging',
@@ -970,7 +979,7 @@ describe('Stripe hosting environment sync', () => {
         },
       },
     };
-    vi.spyOn(StripeAdapter.prototype, 'listWebhookEndpoints').mockResolvedValue([{
+    vi.spyOn(stripePlugin.StripeAdapter.prototype, 'listWebhookEndpoints').mockResolvedValue([{
       id: 'we_bound',
       url: spec.payments!.stripe!.webhooks.billing.url,
       status: 'enabled',
@@ -978,9 +987,9 @@ describe('Stripe hosting environment sync', () => {
       metadata: {},
       created: 1,
     }]);
-    const create = vi.spyOn(StripeAdapter.prototype, 'createWebhookEndpoint');
-    const update = vi.spyOn(StripeAdapter.prototype, 'updateWebhookEndpoint');
-    const destroy = vi.spyOn(StripeAdapter.prototype, 'deleteWebhookEndpoint');
+    const create = vi.spyOn(stripePlugin.StripeAdapter.prototype, 'createWebhookEndpoint');
+    const update = vi.spyOn(stripePlugin.StripeAdapter.prototype, 'updateWebhookEndpoint');
+    const destroy = vi.spyOn(stripePlugin.StripeAdapter.prototype, 'deleteWebhookEndpoint');
     const plan = await planStripeEnvironmentSync({
       environmentName: 'staging',
       environmentSpec: spec,
@@ -1045,7 +1054,7 @@ describe('Stripe hosting environment sync', () => {
         },
       },
     };
-    vi.spyOn(StripeAdapter.prototype, 'createWebhookEndpoint').mockResolvedValue({
+    vi.spyOn(stripePlugin.StripeAdapter.prototype, 'createWebhookEndpoint').mockResolvedValue({
       id: 'we_new',
       url: spec.payments!.stripe!.webhooks.billing.url,
       status: 'enabled',
@@ -1136,11 +1145,11 @@ describe('Stripe hosting environment sync', () => {
       metadata: {},
       created: 1,
     };
-    vi.spyOn(StripeAdapter.prototype, 'createWebhookEndpoint').mockResolvedValue(endpoint);
-    vi.spyOn(StripeAdapter.prototype, 'getWebhookEndpoint')
+    vi.spyOn(stripePlugin.StripeAdapter.prototype, 'createWebhookEndpoint').mockResolvedValue(endpoint);
+    vi.spyOn(stripePlugin.StripeAdapter.prototype, 'getWebhookEndpoint')
       .mockResolvedValueOnce(endpoint)
       .mockResolvedValueOnce(null);
-    const deleted = vi.spyOn(StripeAdapter.prototype, 'deleteWebhookEndpoint')
+    const deleted = vi.spyOn(stripePlugin.StripeAdapter.prototype, 'deleteWebhookEndpoint')
       .mockResolvedValue({ id: endpoint.id, deleted: true });
     vi.spyOn(adapterFactory, 'getProviderAdapter').mockResolvedValue({
       success: true,
@@ -1220,11 +1229,11 @@ describe('Stripe hosting environment sync', () => {
     });
     new ServiceRepository().create({ projectId: project.id, name: 'web' });
     const spec = environmentSpec();
-    const getEndpoint = vi.spyOn(StripeAdapter.prototype, 'getWebhookEndpoint')
+    const getEndpoint = vi.spyOn(stripePlugin.StripeAdapter.prototype, 'getWebhookEndpoint')
       .mockResolvedValueOnce(endpoint)
       .mockResolvedValueOnce(null)
       .mockResolvedValueOnce(null);
-    const deleteEndpoint = vi.spyOn(StripeAdapter.prototype, 'deleteWebhookEndpoint')
+    const deleteEndpoint = vi.spyOn(stripePlugin.StripeAdapter.prototype, 'deleteWebhookEndpoint')
       .mockResolvedValue({ id: endpoint.id, deleted: true });
     const deleteEnvVars = vi.fn(async () => ({ success: true, message: 'removed' }));
     vi.spyOn(adapterFactory, 'getProviderAdapter').mockResolvedValue({
@@ -1277,5 +1286,29 @@ describe('Stripe hosting environment sync', () => {
     });
     expect(getEndpoint).toHaveBeenCalledTimes(3);
     expect(deleteEndpoint).toHaveBeenCalledTimes(1);
+  });
+
+  it('computes deterministic Stripe webhook creation idempotency keys across event orders', () => {
+    const intent = {
+      environmentId: 'env-1',
+      name: 'billing',
+      url: 'https://app.example/hook',
+      events: ['invoice.paid', 'charge.failed'],
+      replaces: undefined as string | undefined,
+    };
+    expect(stripeWebhookCreationKey(intent)).toBe(
+      stripeWebhookCreationKey({ ...intent, events: ['charge.failed', 'invoice.paid'] })
+    );
+    expect(stripeWebhookCreationKey(intent)).toMatch(/^hv-webhook-[0-9a-f]{32}$/);
+    const keys = new Set(
+      [
+        intent,
+        { ...intent, url: 'https://app.example/other' },
+        { ...intent, environmentId: 'env-2' },
+        { ...intent, replaces: 'we_old' },
+        { ...intent, events: ['invoice.paid'] },
+      ].map(stripeWebhookCreationKey)
+    );
+    expect(keys.size).toBe(5);
   });
 });

@@ -1274,6 +1274,9 @@ export class PlanService {
         delegatedSecretValues[key] = value;
       }
     } catch (error) {
+      if (error instanceof Error && (error as { code?: unknown }).code === 'UNSUPPORTED') {
+        throw error;
+      }
       return {
         error: `Failed to resolve delegated secret input: ${error instanceof Error ? error.message : String(error)}`,
       };
@@ -2102,6 +2105,9 @@ export class PlanService {
         delegatedSecretValues[key] = value;
       }
     } catch (error) {
+      if (error instanceof Error && (error as { code?: unknown }).code === 'UNSUPPORTED') {
+        throw error;
+      }
       return {
         error: `Failed to resolve delegated secret input: ${error instanceof Error ? error.message : String(error)}`,
       };

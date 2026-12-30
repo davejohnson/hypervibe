@@ -107,3 +107,16 @@ export function missingOptionalProviderPlugin(
     message: entry.missingMessage(resolvedPurpose),
   };
 }
+
+/**
+ * Returns missing-plugin metadata if `ref` uses `<scheme>://...` for a known
+ * optional secret-manager plugin that is not currently active.
+ */
+export function missingOptionalSecretRefPlugin(
+  ref: string,
+  purpose?: string | ((displayName: string) => string)
+): MissingOptionalPluginInfo | undefined {
+  const match = ref.trim().match(/^([a-z][a-z0-9-]*):\/\//i);
+  if (!match) return undefined;
+  return missingOptionalProviderPlugin(match[1]!, purpose);
+}

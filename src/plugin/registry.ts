@@ -55,7 +55,6 @@ export const BUILTIN_RESERVED_CONNECTION_PROVIDERS = new Set([
   'openai',
   'anthropic',
   'aws-secrets',
-  'stripe-projects',
 ]);
 
 export const BUILTIN_LOG_SOURCES = new Set([

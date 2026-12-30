@@ -178,7 +178,7 @@ it('captures the other answers the companion refresh decodes', async () => {
     captures.sendgridUpgradeNeeds = await commands.execute('hv_connections', { project: sgProject.name, view: 'requirements' });
     ctx.repos.connections.delete(sgConn.id);
     ctx.repos.projects.delete(sgProject.id);
-    // Capture a pre-extraction Stripe project baseline (verified while built-in, flips to plugin_missing in Stripe PR 3).
+    // Capture a Stripe project whose saved connection exists after @hypervibe/plugin-stripe extraction (plugin_missing).
     const stripeProject = ctx.repos.projects.create({ name: 'companion-stripe-upgrade', defaultPlatform: 'cloudrun' });
     new ProjectSpecRepository().insert(stripeProject.id, 1, projectSpecSchema.parse({
       version: 1,

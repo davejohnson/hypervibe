@@ -16,7 +16,6 @@ import { ProjectRepository } from '../../adapters/db/repositories/project.reposi
 import { EnvironmentRepository } from '../../adapters/db/repositories/environment.repository.js';
 import { ServiceRepository } from '../../adapters/db/repositories/service.repository.js';
 import { getSecretStore } from '../../adapters/secrets/secret-store.js';
-import { StripeAdapter } from '../../adapters/providers/stripe/stripe.adapter.js';
 import { createToolContext } from '../../application/context.js';
 import { registerHvObservabilityTools } from '../hv-observability.tools.js';
 import { SpecStore } from '../../domain/spec/spec.store.js';
@@ -31,8 +30,14 @@ import {
   registerSendGridPluginForTest,
   unregisterSendGridPluginForTest,
 } from '../../test/sendgrid-plugin-fixture.js';
+import {
+  registerStripePluginForTest,
+  unregisterStripePluginForTest,
+  type StripePluginModule,
+} from '../../test/stripe-plugin-fixture.js';
 
 let tempDir: string;
+let stripePlugin: StripePluginModule;
 
 beforeEach(async () => {
   vi.stubEnv('HYPERVIBE_DISABLE_REPO_SPEC', '1');
@@ -40,10 +45,12 @@ beforeEach(async () => {
   tempDir = mkdtempSync(path.join(tmpdir(), 'hypervibe-hv-obs-'));
   SqliteAdapter.getInstance(path.join(tempDir, 'test.db')).migrate();
   await registerSendGridPluginForTest();
+  stripePlugin = await registerStripePluginForTest();
 });
 
 afterEach(() => {
   unregisterSendGridPluginForTest();
+  unregisterStripePluginForTest();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
   SqliteAdapter.resetInstance();
@@ -637,7 +644,7 @@ describe('hv_logs', () => {
       credentialsEncrypted: getSecretStore().encryptObject({ secretKey: 'sk_live_production' }),
     });
     connections.updateStatus(production.id, 'verified');
-    const listWebhooks = vi.spyOn(StripeAdapter.prototype, 'listWebhookEndpoints').mockResolvedValue([{
+    const listWebhooks = vi.spyOn(stripePlugin.StripeAdapter.prototype, 'listWebhookEndpoints').mockResolvedValue([{
       id: 'we_live',
       url: 'https://example.com/stripe',
       status: 'enabled',

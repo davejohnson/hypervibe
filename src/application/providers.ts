@@ -20,8 +20,6 @@ import '../adapters/providers/gcp/gcs.adapter.js';
 import '../adapters/providers/azure/azure-blob.adapter.js';
 
 // Product and infrastructure providers
-import '../adapters/providers/stripe/stripe.adapter.js';
-import '../adapters/providers/stripe/builtin-bridge.js';
 import '../adapters/dns-observation/registration.js';
 import '../adapters/providers/github/github.adapter.js';
 import '../adapters/providers/database/database.adapter.js';
@@ -31,7 +29,6 @@ import './devops-providers.js';
 
 // Secret manager providers
 import '../adapters/providers/secretmanagers/aws-secrets.adapter.js';
-import '../adapters/providers/secretmanagers/stripe-projects.adapter.js';
 
 import { registerProviderImport } from './import-provider.js';
 import { importRailwayProvider } from './provider-imports/railway.js';

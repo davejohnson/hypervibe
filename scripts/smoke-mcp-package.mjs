@@ -102,16 +102,25 @@ try {
 
         // A prepared form link must arrive complete, in both structured and human output.
         const response = await client.callTool({ name: 'hv_connections', arguments: {
-          provider: 'stripe', action: 'verify',
+          provider: 'cloudsql', action: 'verify',
         } });
         assert.equal(response.structuredContent?.ok, false);
         const setup = response.structuredContent?.error?.details?.connectionSetup;
         assert(setup, 'Missing connection setup details');
         const form = new URL(setup.recommendedSetupUrl);
-        assert.equal(form.origin, 'https://dashboard.stripe.com');
-        assert.equal(form.pathname, '/apikeys');
+        assert.equal(form.origin, 'https://console.cloud.google.com');
+        assert.equal(form.pathname, '/iam-admin/serviceaccounts');
         assert(setup.setupDocsUrl?.startsWith('https://'), 'Missing setupDocsUrl');
         assert(JSON.stringify(response.content).includes(form.href));
+
+        // Stripe is opt-in via @hypervibe/plugin-stripe; absent plugin fails closed with install guidance.
+        const stripe = await client.callTool({ name: 'hv_connections', arguments: {
+          provider: 'stripe', action: 'verify',
+        } });
+        assert.equal(stripe.structuredContent?.ok, false);
+        assert.equal(stripe.structuredContent?.error?.code, 'UNSUPPORTED');
+        assert.equal(stripe.structuredContent?.error?.details?.pluginMissing, true);
+        assert.equal(stripe.structuredContent?.error?.details?.package, '@hypervibe/plugin-stripe');
 
         // Cloudflare is opt-in via @hypervibe/plugin-cloudflare; absent plugin fails closed with install guidance.
         const cf = await client.callTool({ name: 'hv_connections', arguments: {

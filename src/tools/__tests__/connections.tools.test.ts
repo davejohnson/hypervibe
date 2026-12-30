@@ -28,9 +28,13 @@ import {
   registerSendGridPluginForTest,
   unregisterSendGridPluginForTest,
 } from '../../test/sendgrid-plugin-fixture.js';
+import {
+  registerStripePluginForTest,
+  unregisterStripePluginForTest,
+  type StripePluginModule,
+} from '../../test/stripe-plugin-fixture.js';
 import { S3StorageAdapter } from '../../adapters/providers/aws/s3.adapter.js';
 import '../../adapters/providers/gcp/cloudrun.adapter.js';
-import { StripeProjectsAdapter } from '../../adapters/providers/secretmanagers/stripe-projects.adapter.js';
 
 vi.mock('../../domain/services/gcp-bootstrap.service.js', async (original) => {
   const actual = await original<typeof import('../../domain/services/gcp-bootstrap.service.js')>();
@@ -64,6 +68,7 @@ const originalGitHubTokenEnvironment = Object.fromEntries(
 );
 
 let cloudflarePlugin: CloudflarePluginModule;
+let stripePlugin: StripePluginModule;
 
 beforeEach(async () => {
   for (const name of githubTokenEnvironmentNames) {
@@ -74,11 +79,13 @@ beforeEach(async () => {
   SqliteAdapter.getInstance(path.join(tempDir, 'test.db')).migrate();
   cloudflarePlugin = await registerCloudflarePluginForTest();
   await registerSendGridPluginForTest();
+  stripePlugin = await registerStripePluginForTest();
 });
 
 afterEach(() => {
   unregisterCloudflarePluginForTest();
   unregisterSendGridPluginForTest();
+  unregisterStripePluginForTest();
   vi.restoreAllMocks();
   vi.mocked(runGcpBootstrap).mockReset();
   vi.mocked(runGcpProjectRemoval).mockReset();
@@ -483,7 +490,7 @@ describe('hv_connections', () => {
   });
 
   it('adds a Stripe Projects credential source without storing a credential value', async () => {
-    vi.spyOn(StripeProjectsAdapter.prototype, 'verify').mockResolvedValue({
+    vi.spyOn(stripePlugin.StripeProjectsAdapter.prototype, 'verify').mockResolvedValue({
       success: true,
       identity: 'Stripe Projects environment production',
     });
@@ -503,7 +510,7 @@ describe('hv_connections', () => {
 
   it('maps a Stripe Projects service into provider credentials without a saved source connection', async () => {
     const stripeSecret = 'cfat_from_stripe_projects';
-    vi.spyOn(StripeProjectsAdapter.prototype, 'getSecret').mockResolvedValue({
+    vi.spyOn(stripePlugin.StripeProjectsAdapter.prototype, 'getSecret').mockResolvedValue({
       value: JSON.stringify({
         CLOUDFLARE_API_TOKEN: stripeSecret,
         CLOUDFLARE_WORKERS_ACCOUNT_ID: 'account_from_stripe_projects',

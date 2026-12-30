@@ -3,6 +3,8 @@ import { providerRegistry } from '../domain/registry/provider.registry.js';
 import { secretManagerRegistry } from '../domain/registry/secretmanager.registry.js';
 import { SecretResolver } from '../domain/services/secret.resolver.js';
 import { parseSecretRef } from '../domain/ports/secretmanager.port.js';
+import { missingOptionalSecretRefPlugin } from '../domain/registry/optional-provider-plugins.js';
+import { HvError } from './results.js';
 import { parseEnvFile } from '../utils/env-parser.js';
 import { splitFragment } from '../utils/split-fragment.js';
 
@@ -193,6 +195,17 @@ export async function parseCredentialRef(
     for (const key of Object.keys(output)) context?.onResolved?.(key, { resolvedRef: secretRef.raw,
       ...(credentialsMap ? { sourceField: credentialsMap[key] } : resolved.value.trim().startsWith('{') ? { sourceField: key } : {}) });
     return output;
+  }
+
+  const missingPlugin = missingOptionalSecretRefPlugin(
+    ref,
+    (name) => `Resolving ${name} credentials`
+  );
+  if (missingPlugin) {
+    throw new HvError('UNSUPPORTED', missingPlugin.message, {
+      details: { pluginMissing: true, package: missingPlugin.packageName },
+      hint: missingPlugin.message,
+    });
   }
 
   if (credentialsMap) {

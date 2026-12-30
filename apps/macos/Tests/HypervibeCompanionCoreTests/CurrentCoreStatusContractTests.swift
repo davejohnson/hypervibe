@@ -211,7 +211,8 @@ struct CurrentCoreStatusContractTests {
 
         let stripeUpgradeNeeds = try HypervibeResponseMapper.decodeConnectionNeeds(refreshFixture("stripeUpgradeNeeds"))
         let stripeNeed = try #require(stripeUpgradeNeeds.first { $0.provider == "stripe" })
-        #expect(stripeNeed.status == .verified)
+        #expect(stripeNeed.status == .pluginMissing)
+        #expect(stripeNeed.guidance?.contains("hypervibe plugin add @hypervibe/plugin-stripe") == true)
     }
 
     @Test

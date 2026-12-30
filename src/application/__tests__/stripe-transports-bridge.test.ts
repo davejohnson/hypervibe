@@ -5,8 +5,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import { ProjectSpecRepository } from '../../adapters/db/repositories/spec.repository.js';
 import { SqliteAdapter } from '../../adapters/db/sqlite.adapter.js';
-import { registerBuiltinStripeBridge } from '../../adapters/providers/stripe/builtin-bridge.js';
-import { StripeAdapter } from '../../adapters/providers/stripe/stripe.adapter.js';
 import { PlanService } from '../../domain/plan/plan.service.js';
 import { classifyPlanBlocks } from '../../domain/plan/plan-block.js';
 import {
@@ -14,12 +12,9 @@ import {
   missingStripePluginMessage,
 } from '../../domain/plan/stripe-plugin.contract.js';
 import { missingOptionalProviderPlugin } from '../../domain/registry/optional-provider-plugins.js';
-import { providerRegistry, type RegisteredProvider } from '../../domain/registry/provider.registry.js';
-import { secretManagerRegistry } from '../../domain/registry/secretmanager.registry.js';
 import {
   getActiveStripeIntegration,
   hasActiveStripeIntegration,
-  registerBuiltinStripeIntegration,
   resolveStripeTransportThroughRegistry,
   type StripeTransport,
 } from '../../domain/registry/stripe-integration.registry.js';
@@ -35,6 +30,11 @@ import {
 import { fetchStripeWebhookStatuses } from '../../domain/services/stripe-ops.service.js';
 import { environmentSpecSchema, projectSpecSchema } from '../../domain/spec/spec.schema.js';
 import { definePlugin, registerPlugin, resetPlugins } from '../../plugin/index.js';
+import {
+  loadStripePluginModule,
+  registerStripePluginForTest,
+  unregisterStripePluginForTest,
+} from '../../test/stripe-plugin-fixture.js';
 import { createCommandRegistry } from '../commands.js';
 import { createCommandContext } from '../context.js';
 import { launchEnvironment } from '../launch.js';
@@ -42,8 +42,6 @@ import '../providers.js';
 import { requiredConnectionChecklist } from '../spec-connections.js';
 
 let tempDir: string;
-let savedBuiltinStripe: RegisteredProvider | undefined;
-let savedStripeProjects: ReturnType<typeof secretManagerRegistry.get> | undefined;
 
 beforeEach(() => {
   tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hv-stripe-pr2-'));
@@ -52,26 +50,10 @@ beforeEach(() => {
   SqliteAdapter.resetInstance();
   SqliteAdapter.getInstance(path.join(tempDir, 'state.db')).migrate();
   resetPlugins();
-  if (!savedBuiltinStripe) savedBuiltinStripe = providerRegistry.get('stripe');
-  if (!savedStripeProjects) savedStripeProjects = secretManagerRegistry.get('stripe-projects');
-  if (savedBuiltinStripe && !providerRegistry.has('stripe')) {
-    providerRegistry.register(savedBuiltinStripe);
-  }
-  if (savedStripeProjects && !secretManagerRegistry.has('stripe-projects')) {
-    secretManagerRegistry.register(savedStripeProjects);
-  }
-  registerBuiltinStripeBridge();
 });
 
 afterEach(() => {
   resetPlugins();
-  if (savedBuiltinStripe && !providerRegistry.has('stripe')) {
-    providerRegistry.register(savedBuiltinStripe);
-  }
-  if (savedStripeProjects && !secretManagerRegistry.has('stripe-projects')) {
-    secretManagerRegistry.register(savedStripeProjects);
-  }
-  registerBuiltinStripeBridge();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
   vi.unstubAllEnvs();
@@ -103,9 +85,6 @@ function stripeEnvironmentSpec() {
 
 describe('Stripe PR 2 transports bridge and fail-closed optional-plugin seams', () => {
   it('shared optional-provider plugin map covers all optional plugins and ignores core providers', () => {
-    registerBuiltinStripeIntegration(undefined);
-    secretManagerRegistry.unregister('stripe-projects');
-
     expect(missingOptionalProviderPlugin('cloudflare')).toMatchObject({
       packageName: '@hypervibe/plugin-cloudflare',
       displayName: 'Cloudflare',
@@ -132,7 +111,8 @@ describe('Stripe PR 2 transports bridge and fail-closed optional-plugin seams', 
     expect(missingOptionalProviderPlugin('aws-secrets')).toBeUndefined();
   });
 
-  it('routes Stripe webhook status, env sync, and hv_logs through the registry bridge and lets a plugin override it', async () => {
+  it('routes Stripe webhook status, env sync, and hv_logs through the registered plugin and handles unreadable credentials', async () => {
+    const stripePlugin = await registerStripePluginForTest();
     const ctx = createCommandContext();
     const project = ctx.repos.projects.create({ name: 'shop', defaultPlatform: 'cloudrun' });
     const env = ctx.repos.environments.create({ projectId: project.id, name: 'staging' });
@@ -144,22 +124,22 @@ describe('Stripe PR 2 transports bridge and fail-closed optional-plugin seams', 
     ctx.repos.connections.updateStatus(conn.id, 'verified');
 
     expect(hasActiveStripeIntegration()).toBe(true);
-    expect(getActiveStripeIntegration()?.owner).toBe('builtin:stripe');
+    expect(getActiveStripeIntegration()?.owner).toBe(STRIPE_PLUGIN_PACKAGE);
 
-    vi.spyOn(StripeAdapter.prototype, 'listWebhookEndpoints').mockResolvedValue([
+    vi.spyOn(stripePlugin.StripeAdapter.prototype, 'listWebhookEndpoints').mockResolvedValue([
       {
         id: 'we_builtin_1',
         url: 'https://app.example.com/webhooks/stripe',
         enabled_events: ['checkout.session.completed'],
         status: 'enabled',
-        description: 'Built-in bridge endpoint',
+        description: 'Plugin bridge endpoint',
         metadata: {},
         created: 1,
       },
     ]);
 
-    const builtinStatus = await fetchStripeWebhookStatuses('staging', 'sandbox');
-    expect(builtinStatus).toEqual({
+    const pluginRead = await fetchStripeWebhookStatuses('staging', 'sandbox');
+    expect(pluginRead).toEqual({
       success: true,
       mode: 'sandbox',
       webhooks: [
@@ -168,7 +148,7 @@ describe('Stripe PR 2 transports bridge and fail-closed optional-plugin seams', 
           url: 'https://app.example.com/webhooks/stripe',
           status: 'enabled',
           enabledEvents: 1,
-          description: 'Built-in bridge endpoint',
+          description: 'Plugin bridge endpoint',
         },
       ],
     });
@@ -183,8 +163,9 @@ describe('Stripe PR 2 transports bridge and fail-closed optional-plugin seams', 
       error: expect.stringContaining('could not be decrypted'),
     });
 
-    // Plugin registration takes precedence over the temporary built-in bridge.
-    providerRegistry.unregister('stripe');
+    // Custom plugin transport also resolves through the same registry seam.
+    unregisterStripePluginForTest();
+    const { StripeAdapter } = stripePlugin;
     const pluginTransport: StripeTransport = {
       getRuntimeCredentials: (mode) => ({ mode, secretKey: 'rk_test_plugin_override' }),
       listProducts: vi.fn(async () => []),
@@ -259,9 +240,6 @@ describe('Stripe PR 2 transports bridge and fail-closed optional-plugin seams', 
   });
 
   it('fails closed with plugin_missing across checklist, preflight, plan, apply, launch, connections, inspect, logs, secrets, and SecretResolver when absent', async () => {
-    registerBuiltinStripeIntegration(undefined);
-    secretManagerRegistry.unregister('stripe-projects');
-
     const ctx = createCommandContext();
     const project = ctx.repos.projects.create({ name: 'shop-missing', defaultPlatform: 'cloudrun' });
     const envSpec = stripeEnvironmentSpec();
@@ -433,8 +411,7 @@ describe('Stripe PR 2 transports bridge and fail-closed optional-plugin seams', 
   });
 
   it('redacts sensitive tokens if a plugin Stripe client throws and flips to pluginMissing on mid-call revocation', async () => {
-    registerBuiltinStripeIntegration(undefined);
-    providerRegistry.unregister('stripe');
+    const { StripeAdapter } = await loadStripePluginModule();
     let active = true;
     let revokeDuringCall = false;
     const leaked = ['sk', 'live', '1234567890abcdef123456'].join('_');
@@ -520,8 +497,7 @@ describe('Stripe PR 2 transports bridge and fail-closed optional-plugin seams', 
 
     // 1. Host-owned registry blocks a buggy plugin returning live mode for a sandbox request,
     //    and blocks a plugin returning live keys when claiming sandbox mode, and enforces boundScope.
-    registerBuiltinStripeIntegration(undefined);
-    providerRegistry.unregister('stripe');
+    const { StripeAdapter } = await loadStripePluginModule();
     const createProductSpy = vi.fn();
     const fakeLiveSecret = ['sk', 'live', 'abcdef1234567890abcdef'].join('_');
     const fakeTestSecret = ['sk', 'test', 'abcdef1234567890abcdef'].join('_');
@@ -654,7 +630,6 @@ describe('Stripe PR 2 transports bridge and fail-closed optional-plugin seams', 
 
     // 3. Missing plugin produces only prerequisite Stripe blocks (no connection-recovery block) in full PlanService.plan().
     resetPlugins();
-    registerBuiltinStripeIntegration(undefined);
     const fullSpec = projectSpecSchema.parse({
       version: 1,
       project: project.name,
