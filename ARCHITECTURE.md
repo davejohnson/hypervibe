@@ -514,20 +514,22 @@ it does not authorize infrastructure changes or an automatic fallback.
 Non-core integrations (such as temporary test inboxes like `@hypervibe/plugin-testmail`
 under `plugins/testmail/`, declarative Cloud Run GPU extensions like `@hypervibe/plugin-gcp-gpu`
 under `plugins/gcp-gpu/`, Apple App Store Connect like `@hypervibe/plugin-appstoreconnect`
-under `plugins/appstoreconnect/`, and Cloudflare DNS/Registrar/Turnstile/Email/Redirects/Workers
-like `@hypervibe/plugin-cloudflare` under `plugins/cloudflare/`) belong in optional plugins
-rather than core Hypervibe so GCP, AWS, and Azure deployments run with zero plugins.
+under `plugins/appstoreconnect/`, Cloudflare DNS/Registrar/Turnstile/Email/Redirects/Workers
+like `@hypervibe/plugin-cloudflare` under `plugins/cloudflare/`, and SendGrid transactional email
+and Email Logs like `@hypervibe/plugin-sendgrid` under `plugins/sendgrid/`) belong in optional
+plugins rather than core Hypervibe so GCP, AWS, and Azure deployments run with zero plugins.
 Plugins target the versioned `@hypervibe/hypervibe/plugin` contract (`apiVersion: 1` for
 providers and log sources; `apiVersion: 2` adding declarative `serviceExtensions` whose
 allowlisted OpenTofu patches, IAM review, and cost estimates execute strictly inside core;
 `apiVersion: 3` adding opt-in commands and narrow App Store Connect iOS hooks; `apiVersion: 4`
-adding provider capabilities and narrow Cloudflare transport hooks while core retains all
-planners, OpenTofu execution, Registrar purchase safeguards, and the authoritative
-`cloudflare/cloudflare` `5.19.1` lock pin),
+adding provider capabilities, narrow Cloudflare transport hooks, and narrow SendGrid transport
+hooks while core retains all planners, OpenTofu execution, Registrar purchase safeguards,
+email-log allowlisting/error normalization, and the authoritative `cloudflare/cloudflare`
+`5.19.1` lock pin),
 are installed per-user in `<dataDir>/plugins.json` via `hypervibe plugin add|list|remove`,
 and load fail-soft at CLI/MCP startup (while any spec declaring a `serviceExtensions` key
-or Cloudflare/iOS integration fails closed with `plugin_missing` guidance if its providing
-plugin is absent so infrastructure settings are never silently stripped). Plugins execute
+or Cloudflare/SendGrid/iOS integration fails closed with `plugin_missing` guidance if its
+providing plugin is absent so infrastructure settings are never silently stripped). Plugins execute
 in-process with the local user's Node privileges—users should install only trusted plugins.
 The host provides least-privilege API contexts (`PluginReadContext` for read-only operations
 and `PluginConnectContext` with live-verified atomic persistence and host-owned paste-page

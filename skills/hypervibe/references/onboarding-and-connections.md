@@ -107,14 +107,16 @@ Unknown credential-chain errors do not establish missing authentication.
   share the prefilled link and run
   `hv_connections provider="github" action="connect" role="packageReadToken"`.
 - **SendGrid, Railway, Cloudflare:** `hv_connections` with
-  `action="connect"` (and `scope="<domain>"` for Cloudflare, once
-  `@hypervibe/plugin-cloudflare` is installed) opens a local page
+  `action="connect"` (once `@hypervibe/plugin-sendgrid` is installed for
+  SendGrid, and with `scope="<domain>"` once `@hypervibe/plugin-cloudflare` is
+  installed for Cloudflare) opens a local page
   that links to the provider's key page, validates the pasted credentials, and
   stores them encrypted. Share the link and call again once saved; do not ask
   the user to paste keys into `.env` (existing private files still work via
   `credentialsRef`).
 - **Optional plugins:** Extra non-core integrations (such as
   `@hypervibe/plugin-cloudflare` for Cloudflare DNS/Registrar/Turnstile/Workers,
+  `@hypervibe/plugin-sendgrid` for SendGrid transactional email and Email Logs,
   `@hypervibe/plugin-appstoreconnect` for iOS/App Store Connect,
   `@hypervibe/plugin-gcp-gpu` for Cloud Run GPUs, and
   `@hypervibe/plugin-testmail` for temporary test inboxes) are installed via

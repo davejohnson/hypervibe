@@ -129,6 +129,7 @@
   ],
   "core-imports-appstoreconnect": [],
   "core-imports-cloudflare": [],
+  "core-imports-sendgrid": [],
   "engine-name-branch": [],
   "cloud-api-outside-adapters": [
     "src/domain/services/cloud-prepare.execute.ts -> googleapis.com",

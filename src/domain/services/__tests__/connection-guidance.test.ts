@@ -5,6 +5,10 @@ import {
   registerCloudflarePluginForTest,
   unregisterCloudflarePluginForTest,
 } from '../../../test/cloudflare-plugin-fixture.js';
+import {
+  registerSendGridPluginForTest,
+  unregisterSendGridPluginForTest,
+} from '../../../test/sendgrid-plugin-fixture.js';
 import { providerRegistry } from '../../registry/provider.registry.js';
 import { secretManagerRegistry } from '../../registry/secretmanager.registry.js';
 import { connectionRoles } from '../connection-roles.js';
@@ -18,8 +22,8 @@ import {
 } from '../connection-guidance.js';
 
 describe('connection guidance', () => {
-  beforeEach(async () => { await registerCloudflarePluginForTest(); });
-  afterEach(() => { unregisterCloudflarePluginForTest(); });
+  beforeEach(async () => { await registerCloudflarePluginForTest(); await registerSendGridPluginForTest(); });
+  afterEach(() => { unregisterCloudflarePluginForTest(); unregisterSendGridPluginForTest(); });
   const noSetupUrlExpected = new Set(['database', 'github', 'local', 'xcode']);
 
   it('separates SendGrid setup access from the delegated application sending key', () => {

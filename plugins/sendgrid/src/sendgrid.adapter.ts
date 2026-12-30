@@ -1,27 +1,32 @@
-import { sendGridCapabilityEvidence } from './sendgrid-capability-evidence.js';
-import { localConnectionRoleInputs } from '../../../domain/services/connection-roles.js';
-import { z } from 'zod';
 import { createPublicKey } from 'node:crypto';
+import type {
+  CreateSendGridVerifiedSenderInput,
+  HypervibePluginSdk,
+  SendGridDnsRecord,
+  SendGridDnsRecords,
+  SendGridDomainAuthentication,
+  SendGridEmailLogsInput,
+  SendGridEventWebhookSettings,
+  SendGridInboundParseWebhook,
+  SendGridInboundSecurityPolicy,
+  SendGridPermissionAudit,
+  SendGridScopeCapability,
+  SendGridSenderIdentityEvidence,
+  SendGridTraceLink,
+  SendGridTransport,
+  SendGridValidationResult,
+  SendGridVerifiedSender,
+} from '@hypervibe/hypervibe/plugin';
 import {
   SENDGRID_SCOPE_REQUIREMENTS,
   assessSendGridScopes,
   missingSendGridScopes,
-  type CreateSendGridVerifiedSenderInput,
-  type SendGridDnsRecord,
-  type SendGridDnsRecords,
-  type SendGridDomainAuthentication,
-  type SendGridEventWebhookSettings,
-  type SendGridInboundParseWebhook,
-  type SendGridInboundSecurityPolicy,
-  type SendGridPermissionAudit,
-  type SendGridScopeCapability,
-  type SendGridSenderIdentityEvidence,
-  type SendGridValidationResult,
-  type SendGridVerifiedSender,
-} from '../../../domain/plan/sendgrid-plugin.contract.js';
-import { providerRegistry } from '../../../domain/registry/provider.registry.js';
-import type { SendGridTransport } from '../../../domain/registry/sendgrid-integration.registry.js';
-import { readSendGridEmailLogs, readSendGridTraceReceipt, SendGridLogsError, type SendGridEmailLogsInput, type SendGridTraceLink } from './sendgrid-email-logs.js';
+} from './sendgrid-scopes.js';
+import {
+  SendGridLogsError,
+  readSendGridEmailLogs,
+  readSendGridTraceReceipt,
+} from './sendgrid-email-logs.js';
 
 export {
   SENDGRID_SCOPE_REQUIREMENTS,
@@ -43,42 +48,115 @@ export {
 
 const SENDGRID_API_URL = 'https://api.sendgrid.com/v3';
 
-const sendGridPolicyId = z.string().regex(/^[a-zA-Z0-9_-]+$/);
-const sendGridParseHostname = z.string().max(253).regex(/^(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$/);
-const sendGridParseSettings = z.object({
-  hostname: sendGridParseHostname,
-  url: z.string().url(),
-  spam_check: z.boolean(),
-  send_raw: z.boolean(),
-  security_policy: sendGridPolicyId.optional(),
-});
+const POLICY_ID_REGEX = /^[a-zA-Z0-9_-]+$/;
+const PARSE_HOSTNAME_REGEX = /^(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$/;
+
+function isValidUrl(value: unknown): value is string {
+  if (typeof value !== 'string' || !value) return false;
+  try {
+    new URL(value);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function asObject(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === 'object' && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : null;
+}
+
+function assertParseHostname(hostname: unknown): string {
+  if (typeof hostname !== 'string' || hostname.length > 253 || !PARSE_HOSTNAME_REGEX.test(hostname)) {
+    throw new Error('Invalid SendGrid Inbound Parse hostname.');
+  }
+  return hostname;
+}
+
+function assertPolicyId(id: unknown): string {
+  if (typeof id !== 'string' || !POLICY_ID_REGEX.test(id)) {
+    throw new Error('Invalid SendGrid policy id.');
+  }
+  return id;
+}
+
+function parseInboundParseSettings(value: unknown): SendGridInboundParseWebhook {
+  const obj = asObject(value);
+  if (!obj) throw new Error('Invalid Inbound Parse settings.');
+  const hostname = assertParseHostname(obj.hostname);
+  if (!isValidUrl(obj.url) || typeof obj.spam_check !== 'boolean' || typeof obj.send_raw !== 'boolean') {
+    throw new Error('Invalid Inbound Parse settings.');
+  }
+  if (obj.security_policy !== undefined) {
+    assertPolicyId(obj.security_policy);
+  }
+  return {
+    hostname,
+    url: obj.url,
+    spam_check: obj.spam_check,
+    send_raw: obj.send_raw,
+    ...(obj.security_policy !== undefined ? { security_policy: obj.security_policy as string } : {}),
+  };
+}
 
 function readInboundSecurityPolicy(value: unknown): SendGridInboundSecurityPolicy {
-  const data = z.object({
-    id: sendGridPolicyId,
-    name: z.string().min(1),
-    signature: z.object({ public_key: z.string().min(1).max(2048) }),
-    oauth: z.object({ client_id: z.string().min(1), token_url: z.string().url(), scopes: z.array(z.string()).optional() }).optional(),
-  }).parse(value);
-  const publicKey = data.signature.public_key;
+  const obj = asObject(value);
+  const sig = asObject(obj?.signature);
+  if (
+    !obj
+    || typeof obj.name !== 'string' || obj.name.length < 1
+    || !sig || typeof sig.public_key !== 'string' || sig.public_key.length < 1 || sig.public_key.length > 2048
+  ) {
+    throw new Error();
+  }
+  const id = assertPolicyId(obj.id);
+  if (obj.oauth !== undefined) {
+    const oauth = asObject(obj.oauth);
+    if (
+      !oauth
+      || typeof oauth.client_id !== 'string' || oauth.client_id.length < 1
+      || !isValidUrl(oauth.token_url)
+      || (oauth.scopes !== undefined && (!Array.isArray(oauth.scopes) || !oauth.scopes.every((s) => typeof s === 'string')))
+    ) {
+      throw new Error();
+    }
+  }
+  const publicKey = sig.public_key;
   const bytes = Buffer.from(publicKey, 'base64');
   if (bytes.toString('base64') !== publicKey) throw new Error();
   const key = createPublicKey({ key: bytes, format: 'der', type: 'spki' });
   if (key.asymmetricKeyType !== 'ec' || key.asymmetricKeyDetails?.namedCurve !== 'prime256v1'
     || !key.export({ format: 'der', type: 'spki' }).equals(bytes)) throw new Error();
   // OAuth configuration may contain provider echoes. Only the presence bit crosses this boundary.
-  return { id: data.id, name: data.name, publicKey, hasOAuth: data.oauth !== undefined };
+  return { id, name: obj.name, publicKey, hasOAuth: obj.oauth !== undefined };
 }
 
-// Credentials schema for self-registration
-export const SendGridCredentialsSchema = z.object({
-  apiKey: z.string().min(1, 'API key is required').refine(
-    (key) => key.startsWith('SG.'),
-    'SendGrid API key must start with SG.'
-  ),
-});
+export interface SendGridCredentials {
+  apiKey: string;
+}
 
-export type SendGridCredentials = z.infer<typeof SendGridCredentialsSchema>;
+export function createSendGridCredentialsSchema(z: HypervibePluginSdk['z']) {
+  return z.object({
+    apiKey: z.string().min(1, 'API key is required').refine(
+      (key: string) => key.startsWith('SG.'),
+      'SendGrid API key must start with SG.'
+    ),
+  });
+}
+
+export function parseSendGridCredentials(credentials: unknown):
+  | { success: true; data: SendGridCredentials }
+  | { success: false; error: string } {
+  const obj = asObject(credentials);
+  if (!obj || typeof obj.apiKey !== 'string' || obj.apiKey.length === 0) {
+    return { success: false, error: 'API key is required' };
+  }
+  if (!obj.apiKey.startsWith('SG.')) {
+    return { success: false, error: 'SendGrid API key must start with SG.' };
+  }
+  return { success: true, data: { apiKey: obj.apiKey } };
+}
 
 export class SendGridApiError extends Error {
   constructor(
@@ -139,7 +217,6 @@ export class SendGridAdapter implements SendGridTransport {
     const options: RequestInit = {
       method,
       headers,
-      // No request waits forever on a stalled connection.
       signal: AbortSignal.timeout(60_000),
       ...(expectedStatus && { redirect: 'error' }),
     };
@@ -150,8 +227,9 @@ export class SendGridAdapter implements SendGridTransport {
 
     const response = await fetch(`${SENDGRID_API_URL}${endpoint}`, options);
 
-    if (expectedStatus && response.ok && response.status !== expectedStatus) throw new Error('The expected SendGrid response was not confirmed.');
-    // Handle accepted and no-content responses.
+    if (expectedStatus && response.ok && response.status !== expectedStatus) {
+      throw new Error('The expected SendGrid response was not confirmed.');
+    }
     if (response.status === 202 || response.status === 204) {
       return {} as T;
     }
@@ -227,7 +305,6 @@ export class SendGridAdapter implements SendGridTransport {
   }
 
   async listDomainAuthentications(): Promise<SendGridDomainAuthentication[]> {
-    // SendGrid pages this list; one response is not the whole account.
     const items: SendGridDomainAuthentication[] = [];
     const ids = new Set<unknown>();
     for (let offset = 0; offset <= 3000; offset += 100) {
@@ -261,11 +338,10 @@ export class SendGridAdapter implements SendGridTransport {
   }
 
   async validateDomainAuthentication(domainId: number): Promise<SendGridValidationResult> {
-    const result = await this.request<SendGridValidationResult>(
+    return this.request<SendGridValidationResult>(
       'POST',
       `/whitelabel/domains/${domainId}/validate`
     );
-    return result;
   }
 
   async createDomainAuthentication(
@@ -281,16 +357,14 @@ export class SendGridAdapter implements SendGridTransport {
       body.subdomain = options.subdomain;
     }
 
-    const result = await this.request<SendGridDomainAuthentication>(
+    return this.request<SendGridDomainAuthentication>(
       'POST',
       '/whitelabel/domains',
       body
     );
-    return result;
   }
 
   async listVerifiedSenders(): Promise<SendGridVerifiedSender[]> {
-    // SendGrid pages this list by the last seen ID; one response is not the whole account.
     const items: SendGridVerifiedSender[] = [];
     let lastSeen: number | undefined;
     for (let pageNumber = 0; pageNumber < 100; pageNumber++) {
@@ -310,7 +384,7 @@ export class SendGridAdapter implements SendGridTransport {
 
   /** Read-only authorization evidence for the exact account used to send mail. */
   async checkSenderIdentities(addresses: string[]): Promise<Array<'verified-domain' | 'verified-sender' | 'unverified' | 'unknown'>> {
-    return (await this.inspectSenderIdentities(addresses)).map(item => item.status);
+    return (await this.inspectSenderIdentities(addresses)).map((item) => item.status);
   }
 
   async inspectSenderIdentities(addresses: string[]): Promise<SendGridSenderIdentityEvidence[]> {
@@ -344,18 +418,18 @@ export class SendGridAdapter implements SendGridTransport {
           items.push(item);
         }
         if (page.results.length < 100) return items;
-        lastSeen = Math.max(...page.results.map(item => item.id));
+        lastSeen = Math.max(...page.results.map((item) => item.id));
       }
       throw new Error('Sender observation exceeded its read limit');
     };
     const [domainResult, senderResult] = await Promise.allSettled([domains(), senders()]);
-    return addresses.map(address => {
+    return addresses.map((address) => {
       const normalized = address.toLowerCase();
       const domain = normalized.split('@')[1];
       const domainMatches = domainResult.status === 'fulfilled'
-        ? domainResult.value.filter(item => item.domain.toLowerCase() === domain) : [];
+        ? domainResult.value.filter((item) => item.domain.toLowerCase() === domain) : [];
       const senderMatches = senderResult.status === 'fulfilled'
-        ? senderResult.value.filter(item => item.from_email.toLowerCase() === normalized) : [];
+        ? senderResult.value.filter((item) => item.from_email.toLowerCase() === normalized) : [];
       if (domainMatches.length > 1 || senderMatches.length > 1) return { status: 'unknown' };
       const status = domainMatches[0]?.valid === true ? 'verified-domain'
         : senderMatches[0]?.verified === true ? 'verified-sender'
@@ -383,8 +457,6 @@ export class SendGridAdapter implements SendGridTransport {
     return this.request<SendGridVerifiedSender>('POST', '/verified_senders', body);
   }
 
-  // Event Webhook Management
-
   async getEventWebhookSettings(id?: string): Promise<SendGridEventWebhookSettings> {
     return this.request<SendGridEventWebhookSettings>('GET', `/user/webhooks/event/settings${id ? '/' + encodeURIComponent(id) : ''}`);
   }
@@ -395,11 +467,17 @@ export class SendGridAdapter implements SendGridTransport {
       let id = boundId;
       if (!id) {
         const response = await this.request<unknown>('GET', '/user/webhooks/event/settings/all');
-        // Optional fields in the provider schema still need evidence before we can select a target.
-        const list = z.object({ webhooks: z.array(z.object({ id: z.string().min(1), url: z.string().url() })) }).parse(response);
-        const matches = list.webhooks.filter(item => item.url === url);
+        const obj = asObject(response);
+        if (!obj || !Array.isArray(obj.webhooks)) throw new Error();
+        const webhooks: Array<{ id: string; url: string }> = [];
+        for (const item of obj.webhooks) {
+          const entry = asObject(item);
+          if (!entry || typeof entry.id !== 'string' || entry.id.length < 1 || !isValidUrl(entry.url)) throw new Error();
+          webhooks.push({ id: entry.id, url: entry.url });
+        }
+        const matches = webhooks.filter((item) => item.url === url);
         if (matches.length !== 1) throw new Error();
-        id = matches[0].id;
+        id = matches[0]!.id;
       }
       const result = await this.getEventWebhookSigning(id);
       if (result.url !== url) throw new Error();
@@ -412,15 +490,30 @@ export class SendGridAdapter implements SendGridTransport {
   /** Exact-ID reads only. Omitted optional public_key means signing is disabled. */
   async getEventWebhookSigning(id: string): Promise<{ id: string; url: string; enabled: boolean; signing: boolean; publicKey?: string }> {
     try {
-      if (!id || !/^[a-zA-Z0-9_-]+$/.test(id)) throw new Error();
+      if (!id || !POLICY_ID_REGEX.test(id)) throw new Error();
       const response = await this.request<unknown>('GET', `/user/webhooks/event/settings/${encodeURIComponent(id)}`);
-      const data = z.object({ id: z.string().optional(), url: z.string().url(), enabled: z.boolean(), public_key: z.string().optional() }).parse(response);
+      const data = asObject(response);
+      if (
+        !data
+        || (data.id !== undefined && typeof data.id !== 'string')
+        || !isValidUrl(data.url)
+        || typeof data.enabled !== 'boolean'
+        || (data.public_key !== undefined && typeof data.public_key !== 'string')
+      ) {
+        throw new Error();
+      }
       if (data.id !== undefined && data.id !== id) throw new Error();
       if (data.public_key) {
         const key = createPublicKey({ key: Buffer.from(data.public_key, 'base64'), format: 'der', type: 'spki' });
         if (key.asymmetricKeyType !== 'ec' || key.asymmetricKeyDetails?.namedCurve !== 'prime256v1') throw new Error();
       }
-      return { id, url: data.url, enabled: data.enabled, signing: Boolean(data.public_key), ...(data.public_key ? { publicKey: data.public_key } : {}) };
+      return {
+        id,
+        url: data.url,
+        enabled: data.enabled,
+        signing: Boolean(data.public_key),
+        ...(data.public_key ? { publicKey: data.public_key } : {}),
+      };
     } catch {
       throw new Error('SendGrid webhook signing observation is unavailable or invalid. Check the exact endpoint and API-key read permissions.');
     }
@@ -428,10 +521,9 @@ export class SendGridAdapter implements SendGridTransport {
 
   async setEventWebhookSigning(id: string, enabled: boolean): Promise<void> {
     try {
-      if (!id || !/^[a-zA-Z0-9_-]+$/.test(id)) throw new Error();
+      if (!id || !POLICY_ID_REGEX.test(id)) throw new Error();
       await this.request('PATCH', `/user/webhooks/event/settings/signed/${encodeURIComponent(id)}`, { enabled });
     } catch {
-      // Writes may be acknowledged ambiguously. Re-observe before any retry.
       throw new Error('SendGrid webhook signing write was not confirmed. Re-plan to observe its state; check API-key signing permissions.');
     }
   }
@@ -447,13 +539,11 @@ export class SendGridAdapter implements SendGridTransport {
     );
   }
 
-  // Inbound Parse Webhook (for receiving emails)
-
   async getInboundParseWebhook(hostname: string): Promise<SendGridInboundParseWebhook> {
     try {
-      sendGridParseHostname.parse(hostname);
+      assertParseHostname(hostname);
       const response = await this.request<unknown>('GET', `/user/webhooks/parse/settings/${encodeURIComponent(hostname)}`);
-      const data = sendGridParseSettings.parse(response);
+      const data = parseInboundParseSettings(response);
       if (data.hostname.toLowerCase() !== hostname.toLowerCase()) throw new Error();
       return data;
     } catch {
@@ -463,9 +553,11 @@ export class SendGridAdapter implements SendGridTransport {
 
   async getInboundParseSecurityPolicy(id: string): Promise<SendGridInboundSecurityPolicy> {
     try {
-      sendGridPolicyId.parse(id);
+      assertPolicyId(id);
       const response = await this.request<unknown>('GET', `/user/webhooks/security/policies/${encodeURIComponent(id)}`);
-      const policy = readInboundSecurityPolicy(z.object({ policy: z.unknown() }).parse(response).policy);
+      const container = asObject(response);
+      if (!container) throw new Error();
+      const policy = readInboundSecurityPolicy(container.policy);
       if (policy.id !== id) throw new Error();
       return policy;
     } catch {
@@ -479,12 +571,18 @@ export class SendGridAdapter implements SendGridTransport {
     current: Pick<SendGridInboundParseWebhook, 'url' | 'spam_check' | 'send_raw'>,
   ): Promise<void> {
     try {
-      sendGridParseHostname.parse(hostname);
-      sendGridPolicyId.parse(policyId);
-      const route = sendGridParseSettings.omit({ hostname: true, security_policy: true }).parse(current);
-      // The official guide supplies the complete route settings when associating a
-      // policy. Null/empty detach and omitted-field preservation are undocumented.
-      await this.request('PATCH', `/user/webhooks/parse/settings/${encodeURIComponent(hostname)}`, { ...route, security_policy: policyId });
+      assertParseHostname(hostname);
+      assertPolicyId(policyId);
+      const obj = asObject(current);
+      if (!obj || !isValidUrl(obj.url) || typeof obj.spam_check !== 'boolean' || typeof obj.send_raw !== 'boolean') {
+        throw new Error();
+      }
+      await this.request('PATCH', `/user/webhooks/parse/settings/${encodeURIComponent(hostname)}`, {
+        url: obj.url,
+        spam_check: obj.spam_check,
+        send_raw: obj.send_raw,
+        security_policy: policyId,
+      });
     } catch {
       throw new Error('SendGrid Inbound Parse security-policy association write was not confirmed. Re-plan to observe the exact hostname before retrying.');
     }
@@ -518,25 +616,3 @@ export class SendGridAdapter implements SendGridTransport {
     );
   }
 }
-
-// Self-register with provider registry
-providerRegistry.register({
-  metadata: {
-    name: 'sendgrid',
-    maturity: {integration: sendGridCapabilityEvidence},
-    displayName: 'SendGrid',
-    category: 'email',
-    credentialsSchema: SendGridCredentialsSchema,
-    credentials: {
-      defaultScalarKey: 'apiKey',
-      localEnvInputs: localConnectionRoleInputs('sendgrid'),
-    },
-  },
-  factory: (credentials) => {
-    const adapter = new SendGridAdapter();
-    adapter.connect(credentials);
-    return adapter;
-  },
-});
-
-import './builtin-bridge.js';

@@ -20,6 +20,10 @@ import {
   registerCloudflarePluginForTest,
   unregisterCloudflarePluginForTest,
 } from '../../test/cloudflare-plugin-fixture.js';
+import {
+  registerSendGridPluginForTest,
+  unregisterSendGridPluginForTest,
+} from '../../test/sendgrid-plugin-fixture.js';
 
 let directory: string;
 beforeEach(async () => {
@@ -27,9 +31,11 @@ beforeEach(async () => {
   SqliteAdapter.resetInstance();
   SqliteAdapter.getInstance(path.join(directory, 'state.db')).migrate();
   await registerCloudflarePluginForTest();
+  await registerSendGridPluginForTest();
 });
 afterEach(() => {
   unregisterCloudflarePluginForTest();
+  unregisterSendGridPluginForTest();
   vi.restoreAllMocks();
   SqliteAdapter.resetInstance();
   rmSync(directory, { recursive: true, force: true });

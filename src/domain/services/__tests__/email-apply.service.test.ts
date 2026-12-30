@@ -8,7 +8,11 @@ import { EnvironmentRepository } from '../../../adapters/db/repositories/environ
 import { ProjectRepository } from '../../../adapters/db/repositories/project.repository.js';
 import { ServiceRepository } from '../../../adapters/db/repositories/service.repository.js';
 import { initializeDatabase, SqliteAdapter } from '../../../adapters/db/sqlite.adapter.js';
-import { SendGridAdapter } from '../../../adapters/providers/sendgrid/sendgrid.adapter.js';
+import {
+  registerSendGridPluginForTest,
+  unregisterSendGridPluginForTest,
+  type SendGridPluginModule,
+} from '../../../test/sendgrid-plugin-fixture.js';
 import {
   registerCloudflarePluginForTest,
   unregisterCloudflarePluginForTest,
@@ -83,12 +87,14 @@ describe('declarative email apply', () => {
   let tempDir: string;
   let project: ReturnType<ProjectRepository['create']>;
   let cloudflarePlugin: CloudflarePluginModule;
+  let sendgridPlugin: SendGridPluginModule;
 
   beforeEach(async () => {
     tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hypervibe-email-apply-'));
     SqliteAdapter.resetInstance();
     initializeDatabase(path.join(tempDir, 'hypervibe.db'));
     cloudflarePlugin = await registerCloudflarePluginForTest();
+    sendgridPlugin = await registerSendGridPluginForTest();
     project = new ProjectRepository().create({ name: 'email-app', defaultPlatform: 'railway' });
     new ServiceRepository().create({ projectId: project.id, name: 'api' });
     new EnvironmentRepository().create({
@@ -107,11 +113,12 @@ describe('declarative email apply', () => {
       credentialsEncrypted: getSecretStore().encryptObject({ apiKey: 'SG.secret-runtime-value' }),
     });
     new ConnectionRepository().updateStatus(connection.id, 'verified');
-    vi.spyOn(SendGridAdapter.prototype, 'getScopes').mockResolvedValue(fullScopes);
+    vi.spyOn(sendgridPlugin.SendGridAdapter.prototype, 'getScopes').mockResolvedValue(fullScopes);
   });
 
   afterEach(() => {
     unregisterCloudflarePluginForTest();
+    unregisterSendGridPluginForTest();
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
     SqliteAdapter.resetInstance();
@@ -153,7 +160,7 @@ describe('declarative email apply', () => {
     });
     expect(JSON.stringify(wire.mutations)).not.toContain('SG.secret-runtime-value');
     expect(wire.mutations.some(mutation => mutation.field === 'variableDelete')).toBe(false);
-    expect(SendGridAdapter.prototype.getScopes).not.toHaveBeenCalled();
+    expect(sendgridPlugin.SendGridAdapter.prototype.getScopes).not.toHaveBeenCalled();
     const binding = new EnvironmentRepository().findById(environment.id)!.platformBindings.email as Record<string, unknown>;
     expect(binding.runtime).not.toHaveProperty('credentialHash');
     expect(binding.runtime).toMatchObject({ perServiceKeys: { api: expect.not.arrayContaining(['SENDGRID_API_KEY']) } });
@@ -310,10 +317,10 @@ describe('declarative email apply', () => {
       spam_check: true,
       send_raw: false,
     };
-    vi.spyOn(SendGridAdapter.prototype, 'listInboundParseWebhooks')
+    vi.spyOn(sendgridPlugin.SendGridAdapter.prototype, 'listInboundParseWebhooks')
       .mockResolvedValueOnce([])
       .mockResolvedValueOnce([route]);
-    const create = vi.spyOn(SendGridAdapter.prototype, 'createInboundParseWebhook')
+    const create = vi.spyOn(sendgridPlugin.SendGridAdapter.prototype, 'createInboundParseWebhook')
       .mockResolvedValue(route);
     const spec = ciInboxSpec();
     const action: PlanAction = {
@@ -387,7 +394,7 @@ describe('declarative email apply', () => {
         },
       },
     });
-    vi.spyOn(SendGridAdapter.prototype, 'listDomainAuthentications').mockResolvedValue([{
+    vi.spyOn(sendgridPlugin.SendGridAdapter.prototype, 'listDomainAuthentications').mockResolvedValue([{
       id: 42,
       domain: 'staging.invoiceperfect.com',
       subdomain: 'em',
@@ -459,10 +466,10 @@ describe('declarative email apply', () => {
       spam_check: true,
       send_raw: false,
     };
-    vi.spyOn(SendGridAdapter.prototype, 'listInboundParseWebhooks')
+    vi.spyOn(sendgridPlugin.SendGridAdapter.prototype, 'listInboundParseWebhooks')
       .mockResolvedValueOnce([])
       .mockResolvedValueOnce([route]);
-    const create = vi.spyOn(SendGridAdapter.prototype, 'createInboundParseWebhook')
+    const create = vi.spyOn(sendgridPlugin.SendGridAdapter.prototype, 'createInboundParseWebhook')
       .mockResolvedValue(route);
     const spec = emailSpec();
     const action: PlanAction = {
@@ -509,7 +516,7 @@ describe('declarative email apply', () => {
 
   it('refuses an inbound action whose reviewed service path changed', async () => {
     const spec = emailSpec();
-    const listInbound = vi.spyOn(SendGridAdapter.prototype, 'listInboundParseWebhooks');
+    const listInbound = vi.spyOn(sendgridPlugin.SendGridAdapter.prototype, 'listInboundParseWebhooks');
     const result = await applyEmailAction({
       project,
       environmentName: 'production',
@@ -563,10 +570,10 @@ describe('declarative email apply', () => {
       dropped: false,
     };
     const enabled = { ...disabled, enabled: true, url: 'https://example.com/webhooks/sendgrid/events', bounce: true, delivered: true };
-    vi.spyOn(SendGridAdapter.prototype, 'getEventWebhookSettings')
+    vi.spyOn(sendgridPlugin.SendGridAdapter.prototype, 'getEventWebhookSettings')
       .mockResolvedValueOnce(disabled)
       .mockResolvedValueOnce(enabled);
-    const update = vi.spyOn(SendGridAdapter.prototype, 'updateEventWebhookSettings').mockResolvedValue(enabled);
+    const update = vi.spyOn(sendgridPlugin.SendGridAdapter.prototype, 'updateEventWebhookSettings').mockResolvedValue(enabled);
     const result = await applyEmailAction({
       project,
       environmentName: 'production',
@@ -624,9 +631,9 @@ describe('declarative email apply', () => {
       dropped: false,
     };
     const enabled = { ...disabled, enabled: true, url: 'https://example.com/webhooks/sendgrid/events', bounce: true, delivered: true };
-    vi.spyOn(SendGridAdapter.prototype, 'getEventWebhookSettings')
+    vi.spyOn(sendgridPlugin.SendGridAdapter.prototype, 'getEventWebhookSettings')
       .mockResolvedValue({ ...enabled, id: 'wh-someone-else', url: 'https://other-app.example/hooks/sendgrid' } as never);
-    const update = vi.spyOn(SendGridAdapter.prototype, 'updateEventWebhookSettings').mockResolvedValue(enabled);
+    const update = vi.spyOn(sendgridPlugin.SendGridAdapter.prototype, 'updateEventWebhookSettings').mockResolvedValue(enabled);
     const result = await applyEmailAction({
       project,
       environmentName: 'production',
@@ -677,10 +684,10 @@ describe('declarative email apply', () => {
       dropped: false,
     };
     const enabled = { ...disabled, enabled: true, url: 'https://example.com/webhooks/sendgrid/events', bounce: true, delivered: true };
-    vi.spyOn(SendGridAdapter.prototype, 'getEventWebhookSettings')
+    vi.spyOn(sendgridPlugin.SendGridAdapter.prototype, 'getEventWebhookSettings')
       .mockResolvedValueOnce({ ...disabled, id: 'wh-1' } as never)
       .mockResolvedValueOnce({ ...enabled, id: 'wh-1' } as never);
-    const update = vi.spyOn(SendGridAdapter.prototype, 'updateEventWebhookSettings').mockResolvedValue(enabled);
+    const update = vi.spyOn(sendgridPlugin.SendGridAdapter.prototype, 'updateEventWebhookSettings').mockResolvedValue(enabled);
     const result = await applyEmailAction({
       project,
       environmentName: 'production',

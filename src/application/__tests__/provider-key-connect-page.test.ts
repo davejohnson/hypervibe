@@ -9,17 +9,25 @@ import { SecretStore, getSecretStore } from '../../adapters/secrets/secret-store
 import { ConnectionRepository } from '../../adapters/db/repositories/connection.repository.js';
 import { AuditRepository } from '../../adapters/db/repositories/audit.repository.js';
 import { RailwayAdapter } from '../../adapters/providers/railway/railway.adapter.js';
-import { SendGridAdapter } from '../../adapters/providers/sendgrid/sendgrid.adapter.js';
 import { GitHubAdapter } from '../../adapters/providers/github/github.adapter.js';
+import { createCommandContext } from '../context.js';
+import { createPluginConnectContext, getPluginConnectHandler } from '../../plugin/index.js';
+import {
+  registerSendGridPluginForTest,
+  unregisterSendGridPluginForTest,
+  type SendGridPluginModule,
+} from '../../test/sendgrid-plugin-fixture.js';
 import { connectProviderKeyInBrowser } from '../local-connect-page.js';
 
 let directory: string;
-beforeEach(() => {
+let sendgridPlugin: SendGridPluginModule;
+beforeEach(async () => {
   directory = mkdtempSync(join(tmpdir(), 'hv-key-page-'));
   vi.stubEnv('HYPERVIBE_DATA_DIR', directory);
   SqliteAdapter.resetInstance(); SecretStore.resetInstance(); SqliteAdapter.getInstance(join(directory, 'data.sqlite')).migrate();
+  sendgridPlugin = await registerSendGridPluginForTest();
 });
-afterEach(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); SqliteAdapter.resetInstance(); SecretStore.resetInstance(); rmSync(directory, { recursive: true, force: true }); });
+afterEach(() => { unregisterSendGridPluginForTest(); vi.restoreAllMocks(); vi.unstubAllEnvs(); SqliteAdapter.resetInstance(); SecretStore.resetInstance(); rmSync(directory, { recursive: true, force: true }); });
 
 function request(url: string, body?: string): Promise<{ status: number; body: string }> {
   return new Promise((resolve, reject) => {
@@ -39,7 +47,18 @@ function request(url: string, body?: string): Promise<{ status: number; body: st
 /** Opens the page, reads it, pastes each value in turn, and returns what the page and the command answered. */
 async function paste(params: { provider: string; credentialKey: string; scope?: string }, values: string[], reuse?: { url: string; waitMs?: number }) {
   let opened = reuse?.url ?? '';
-  const pending = connectProviderKeyInBrowser({ ...params, waitMs: reuse?.waitMs ?? 10_000, openBrowser: (url) => { opened = url; }, context: { agent: 'Claude Code', project: 'shop' } });
+  const pluginConnect = getPluginConnectHandler(params.provider);
+  const pending = pluginConnect?.provider.connect
+    ? pluginConnect.provider.connect(
+      createPluginConnectContext(createCommandContext(), pluginConnect.pluginName, pluginConnect.allowedProviders),
+      {
+        ...(params.scope ? { scope: params.scope } : {}),
+        waitMs: reuse?.waitMs ?? 10_000,
+        openBrowser: (url) => { opened = url; },
+        context: { agent: 'Claude Code', project: 'shop' },
+      }
+    )
+    : connectProviderKeyInBrowser({ ...params, waitMs: reuse?.waitMs ?? 10_000, openBrowser: (url) => { opened = url; }, context: { agent: 'Claude Code', project: 'shop' } });
   await new Promise((resolve) => setTimeout(resolve, 50));
   const page = await request(opened);
   const nonce = new URL(opened).pathname.split('/').pop()!;
@@ -55,7 +74,7 @@ const stored = (provider: string, scope: string | null = null) => {
 
 describe('paste page for a provider key', () => {
   it('saves and verifies a SendGrid management key without putting it in the result', async () => {
-    vi.spyOn(SendGridAdapter.prototype, 'verify').mockResolvedValue({ success: true });
+    vi.spyOn(sendgridPlugin.SendGridAdapter.prototype, 'verify').mockResolvedValue({ success: true });
     const { page, responses, result } = await paste({ provider: 'sendgrid', credentialKey: 'apiKey', scope: 'dave/shop' }, ['SG.private-management-key']);
 
     expect(page.body).toContain('Connect SendGrid');
@@ -65,7 +84,7 @@ describe('paste page for a provider key', () => {
     expect(result).toMatchObject({ status: 'connected', provider: 'sendgrid', scope: 'dave/shop' });
     expect(JSON.stringify([result, responses])).not.toContain('SG.private-management-key');
     expect(stored('sendgrid', 'dave/shop')).toEqual({ status: 'verified', credentials: { apiKey: 'SG.private-management-key' } });
-    const audit = new AuditRepository().findByAction('connection.created')[0]?.details;
+    const audit = new AuditRepository().findByAction('connection.verified')[0]?.details;
     expect(audit).toMatchObject({ credentialsSource: 'local-connect-page' });
     expect(JSON.stringify(audit)).not.toContain('SG.private-management-key');
   });
@@ -99,7 +118,7 @@ describe('paste page for a provider key', () => {
   it('shows a plain error for a rejected key, keeps the working connection, and accepts a corrected one', async () => {
     new ConnectionRepository().upsertVerifiedBatch([{ provider: 'sendgrid', scope: null,
       credentialsEncrypted: getSecretStore().encryptObject({ apiKey: 'SG.working-key' }) }]);
-    const verify = vi.spyOn(SendGridAdapter.prototype, 'verify').mockResolvedValue({ success: false, error: 'bad SG.rejected-key' });
+    const verify = vi.spyOn(sendgridPlugin.SendGridAdapter.prototype, 'verify').mockResolvedValue({ success: false, error: 'bad SG.rejected-key' });
     const rejected = await paste({ provider: 'sendgrid', credentialKey: 'apiKey' }, ['SG.rejected-key'], { url: '', waitMs: 400 });
 
     expect(rejected.responses[0].status).toBe(400);

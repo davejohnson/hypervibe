@@ -122,7 +122,11 @@ export type {
   CloudflareTurnstileTransport,
   CloudflareWebDomainPostureResult,
 } from '../domain/registry/cloudflare-integration.registry.js';
-export type { ProviderInspectionRequest } from '../domain/registry/provider.registry.js';
+export type {
+  ProviderInspectionRequest,
+  ProviderIntegrationEvidence,
+} from '../domain/registry/provider.registry.js';
+export type { CredentialRole } from '../domain/services/connection-roles.js';
 export type {
   SendGridClientResolution,
   SendGridTransport,

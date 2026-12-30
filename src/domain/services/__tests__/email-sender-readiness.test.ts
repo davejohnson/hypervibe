@@ -7,13 +7,19 @@ import type { ObservedService, ObservedState } from '../../ports/observe.port.js
 import { environmentSpecSchema } from '../../spec/spec.schema.js';
 import { planEmail } from '../email-plan.service.js';
 import { inspectEmailSenderReadiness } from '../email-sender-readiness.service.js';
-import { SendGridAdapter } from '../../../adapters/providers/sendgrid/sendgrid.adapter.js';
+import {
+  registerSendGridPluginForTest,
+  unregisterSendGridPluginForTest,
+  type SendGridPluginModule,
+} from '../../../test/sendgrid-plugin-fixture.js';
 
 const project = { id: 'sender-check', name: 'sender-check', defaultPlatform: 'railway', policies: {}, createdAt: new Date(), updatedAt: new Date() };
 const response = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
 
-afterEach(() => vi.restoreAllMocks());
-beforeEach(() => {
+let sendgridPlugin: SendGridPluginModule;
+afterEach(() => { unregisterSendGridPluginForTest(); vi.restoreAllMocks(); });
+beforeEach(async () => {
+  sendgridPlugin = await registerSendGridPluginForTest();
   vi.spyOn(Resolver.prototype, 'resolveTxt').mockRejectedValue(Object.assign(new Error('synthetic absence'), { code: 'ENODATA' }));
   vi.spyOn(Resolver.prototype, 'resolveCname').mockRejectedValue(Object.assign(new Error('synthetic absence'), { code: 'ENODATA' }));
 });
@@ -134,7 +140,7 @@ describe('SendGrid readiness credential identity', () => {
 
 describe('SendGrid sender authorization transport contract (reconstructed official examples)', () => {
   async function check(addresses: string[]) {
-    const adapter = new SendGridAdapter();
+    const adapter = new sendgridPlugin.SendGridAdapter();
     adapter.connect({ apiKey: 'SG.synthetic-key' });
     return adapter.checkSenderIdentities(addresses);
   }

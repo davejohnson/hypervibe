@@ -179,7 +179,7 @@ describe('Hypervibe plugin system', () => {
     expect(() => registerPlugin({ ...makeDummyPlugin(), apiVersion: 99 as never })).toThrow('Unsupported plugin apiVersion');
 
     // Built-in provider, secret manager, and connect-only reserved names
-    for (const reserved of ['sendgrid', 'aws-secrets', 'stripe-projects', 'openai', 'anthropic']) {
+    for (const reserved of ['stripe', 'aws-secrets', 'stripe-projects', 'openai', 'anthropic']) {
       expect(() => registerPlugin(makeDummyPlugin({
         name: `collide-${reserved}`,
         providers: [{ ...makeDummyPlugin().providers![0]!, name: reserved }],

@@ -74,7 +74,6 @@ export interface SendGridIntegrationHandler {
 }
 
 let pluginSendGridIntegration: SendGridIntegrationHandler | undefined;
-let builtinSendGridIntegration: SendGridIntegrationHandler | undefined;
 
 export function registerPluginSendGridIntegration(handler: SendGridIntegrationHandler): void {
   if (pluginSendGridIntegration) {
@@ -91,11 +90,6 @@ export function unregisterPluginSendGridIntegration(owner: string): void {
   }
 }
 
-/** Temporary built-in fallback slot used during PR 2 until PR 3 cutover removes it. */
-export function registerBuiltinSendGridIntegration(handler: SendGridIntegrationHandler | undefined): void {
-  builtinSendGridIntegration = handler;
-}
-
 export function getActiveSendGridIntegration(): SendGridIntegrationHandler | undefined {
   if (pluginSendGridIntegration) {
     if (pluginSendGridIntegration.isActive && !pluginSendGridIntegration.isActive()) {
@@ -104,7 +98,7 @@ export function getActiveSendGridIntegration(): SendGridIntegrationHandler | und
       return pluginSendGridIntegration;
     }
   }
-  return builtinSendGridIntegration;
+  return undefined;
 }
 
 export function hasActiveSendGridIntegration(): boolean {

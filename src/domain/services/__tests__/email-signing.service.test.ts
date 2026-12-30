@@ -11,7 +11,12 @@ import { resolvePlanActionAuthority } from '../../plan/action-authority.js';
 import { EnvironmentRepository } from '../../../adapters/db/repositories/environment.repository.js';
 import { ProjectRepository } from '../../../adapters/db/repositories/project.repository.js';
 import { ServiceRepository } from '../../../adapters/db/repositories/service.repository.js';
-import { SendGridAdapter } from '../../../adapters/providers/sendgrid/sendgrid.adapter.js';
+import {
+  registerSendGridPluginForTest,
+  unregisterSendGridPluginForTest,
+  type SendGridPluginModule,
+} from '../../../test/sendgrid-plugin-fixture.js';
+import type { SendGridTransport } from '../../registry/sendgrid-integration.registry.js';
 import { environmentSpecSchema, SENDGRID_DELIVERY_EVENTS, SENDGRID_EVENT_PUBLIC_KEY as KEY } from '../../spec/spec.schema.js';
 import { hashEnvValue, type ObservedState } from '../../ports/observe.port.js';
 import { adapterFactory } from '../adapter.factory.js';
@@ -36,7 +41,8 @@ describe('SendGrid signing lifecycle through real HTTP client and shared hosting
   let runtimeValue: string | undefined;
   let ambiguous: boolean;
   let partial: boolean;
-  let adapter: SendGridAdapter;
+  let adapter: SendGridTransport;
+  let sendgridPlugin: SendGridPluginModule;
   let writes: Array<{method: string; path: string; body: unknown}>;
   let setEnv: ReturnType<typeof vi.fn>;
   let removeEnv: ReturnType<typeof vi.fn>;
@@ -46,14 +52,15 @@ describe('SendGrid signing lifecycle through real HTTP client and shared hosting
   });
   const plan = async (spec = desired()) => planEventSigning({spec, environment: environment(), observed: observe(), state: {status: 'known', value: await adapter.getEventWebhookSigning(endpointId)}, deliveryReady: true});
   const apply = async (action: ReturnType<typeof planEventSigning>['actions'][number], spec = desired(), confirm = true) => applyEventSigning({project, environment: environment(), spec, action, adapter, confirmedActionIds: confirm ? new Set([action.id]) : undefined});
-  beforeEach(() => {
+  beforeEach(async () => {
     dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hv-signing-'));
     SqliteAdapter.resetInstance(); initializeDatabase(path.join(dir, 'test.db'));
+    sendgridPlugin = await registerSendGridPluginForTest();
     project = new ProjectRepository().create({name: 'signing', defaultPlatform: 'railway'});
     new ServiceRepository().create({projectId: project.id, name: 'api'});
     envId = new EnvironmentRepository().create({projectId: project.id, name: 'production', platformBindings: {provider: 'railway', projectId: 'project-id', environmentId: 'prod-id', services: {api: {serviceId: 'api-id', url: 'https://api.example.com'}}, email: {deliveryEvents: {endpointId}}}}).id;
     signing = false; runtimeValue = undefined; ambiguous = false; partial = false; writes = [];
-    adapter = new SendGridAdapter(); adapter.connect({apiKey: 'test-private-key'});
+    const sgAdapter = new sendgridPlugin.SendGridAdapter(); sgAdapter.connect({apiKey: 'test-private-key'}); adapter = sgAdapter;
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
       const pathname = new URL(String(input)).pathname;
       if (init?.method === 'PATCH') {
@@ -70,7 +77,7 @@ describe('SendGrid signing lifecycle through real HTTP client and shared hosting
     removeEnv = vi.fn(async () => { runtimeValue = undefined; return {success: true, message: 'removed'}; });
     vi.spyOn(adapterFactory, 'getProviderAdapter').mockResolvedValue({success: true, adapter: {observe: vi.fn(async () => observe()), setEnvVars: setEnv, deleteEnvVars: removeEnv} as never});
   });
-  afterEach(() => { vi.restoreAllMocks(); SqliteAdapter.resetInstance(); fs.rmSync(dir, {recursive: true, force: true}); });
+  afterEach(() => { unregisterSendGridPluginForTest(); vi.restoreAllMocks(); SqliteAdapter.resetInstance(); fs.rmSync(dir, {recursive: true, force: true}); });
 
   it('signs the managed public endpoint even when the provider URL differs', async () => {
     const spec = environmentSpecSchema.parse({...desired(), domain: 'api.example.com'});

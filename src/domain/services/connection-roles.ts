@@ -25,10 +25,6 @@ export const CREDENTIAL_PAGES = {
     setupUrl: 'https://railway.com/account/tokens',
     setupDocsUrl: 'https://docs.railway.com/integrations/api',
   },
-  sendgrid: {
-    setupUrl: 'https://app.sendgrid.com/settings/api_keys',
-    setupDocsUrl: 'https://www.twilio.com/docs/sendgrid/ui/account-and-settings/api-keys',
-  },
   stripe: {
     setupUrl: 'https://dashboard.stripe.com/apikeys',
     setupDocsUrl: 'https://docs.stripe.com/keys',
@@ -67,15 +63,6 @@ const roles: Record<string, RegisteredRole[]> = {
       page: { purpose: "let Railway pull your app's private image from GitHub" },
       description: 'Key that lets Railway pull the app\'s private image from GitHub. Needed only for apps hosted on Railway: the GitHub sign-in cannot read GitHub Packages',
       permissions: ['read:packages'], creationUrl: CREDENTIAL_PAGES.githubPackages.setupUrl },
-  ],
-  sendgrid: [
-    { issuer: 'SendGrid', sourceVariable: 'HYPERVIBE_SENDGRID_API_KEY', credentialKey: 'apiKey', destinationRole: 'provider-management',
-      page: { purpose: 'set up email sending for your app in SendGrid',
-        hint: 'Give it the permissions your agent listed for this setup. This is not the key your app sends email with.' },
-      description: 'Manage the selected sender, domain or webhook through the Hypervibe connection. Select the permissions for that operation.',
-      permissions: [], creationUrl: CREDENTIAL_PAGES.sendgrid.setupUrl },
-    { issuer: 'SendGrid', sourceVariable: 'SENDGRID_API_KEY', destinationRole: 'application-runtime',
-      description: 'Send email from the declared application runtime.', permissions: ['mail.send'], creationUrl: CREDENTIAL_PAGES.sendgrid.setupUrl },
   ],
   railway: [
     { issuer: 'Railway', sourceVariable: 'HYPERVIBE_RAILWAY_TOKEN', credentialKey: 'apiToken', destinationRole: 'provider-management',

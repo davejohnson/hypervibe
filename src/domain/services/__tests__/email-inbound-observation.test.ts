@@ -9,6 +9,10 @@ import type { Environment } from '../../entities/environment.entity.js';
 import type { Project } from '../../entities/project.entity.js';
 import { environmentSpecSchema } from '../../spec/spec.schema.js';
 import { planEmail, resolveEmailIntegrationState } from '../email-plan.service.js';
+import {
+  registerSendGridPluginForTest,
+  unregisterSendGridPluginForTest,
+} from '../../../test/sendgrid-plugin-fixture.js';
 
 // Reconstructed responses exercise the real SendGrid HTTP client. The exact
 // hostname GET is documented by retrieve-a-specific-parse-setting; the security
@@ -36,17 +40,18 @@ const spec = (signed = false) => environmentSpecSchema.parse({ hosting: { provid
 describe('ordinary inbound exact-host observation through SendGrid HTTP', () => {
   let dir: string;
   let requests: Array<{ method: string; pathname: string }>;
-  beforeEach(() => {
+  beforeEach(async () => {
     dir = mkdtempSync(path.join(tmpdir(), 'hv-exact-parse-'));
     SqliteAdapter.resetInstance();
     initializeDatabase(path.join(dir, 'test.db'));
+    await registerSendGridPluginForTest();
     const connections = new ConnectionRepository();
     const connection = connections.create({ provider: 'sendgrid',
       credentialsEncrypted: getSecretStore().encryptObject({ apiKey: 'synthetic-private-key' }) });
     connections.updateStatus(connection.id, 'verified');
     requests = [];
   });
-  afterEach(() => { vi.restoreAllMocks(); SqliteAdapter.resetInstance(); rmSync(dir, { recursive: true, force: true }); });
+  afterEach(() => { unregisterSendGridPluginForTest(); vi.restoreAllMocks(); SqliteAdapter.resetInstance(); rmSync(dir, { recursive: true, force: true }); });
 
   function transport(exact: unknown, options: { list?: unknown[]; exactStatus?: number; listStatus?: number; policyStatus?: number; policy?: unknown } = {}) {
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {

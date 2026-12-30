@@ -13,7 +13,11 @@ import { ProjectRepository } from '../../adapters/db/repositories/project.reposi
 import { ServiceRepository } from '../../adapters/db/repositories/service.repository.js';
 import { getSecretStore } from '../../adapters/secrets/secret-store.js';
 import { GitHubAdapter } from '../../adapters/providers/github/github.adapter.js';
-import { SendGridAdapter } from '../../adapters/providers/sendgrid/sendgrid.adapter.js';
+import {
+  registerSendGridPluginForTest,
+  unregisterSendGridPluginForTest,
+  type SendGridPluginModule,
+} from '../../test/sendgrid-plugin-fixture.js';
 import {
   registerCloudflarePluginForTest,
   unregisterCloudflarePluginForTest,
@@ -37,6 +41,7 @@ function sha256(value: string): string {
 
 let tempDir: string;
 let cloudflarePlugin: CloudflarePluginModule;
+let sendgridPlugin: SendGridPluginModule;
 
 beforeEach(async () => {
   SqliteAdapter.resetInstance();
@@ -44,10 +49,12 @@ beforeEach(async () => {
   SqliteAdapter.getInstance(path.join(tempDir, 'test.db')).migrate();
   vi.stubEnv('HYPERVIBE_DISABLE_REPO_SPEC', '1');
   cloudflarePlugin = await registerCloudflarePluginForTest();
+  sendgridPlugin = await registerSendGridPluginForTest();
 });
 
 afterEach(() => {
   unregisterCloudflarePluginForTest();
+  unregisterSendGridPluginForTest();
   vi.restoreAllMocks();
   vi.unstubAllEnvs();
   SqliteAdapter.resetInstance();
@@ -247,7 +254,7 @@ function mockHealthyLegacyIntegrations(
   vi.spyOn(GitHubAdapter.prototype, 'verify').mockResolvedValue({
     success: true, login: 'acme', scopes: ['repo', 'workflow'],
   });
-  vi.spyOn(SendGridAdapter.prototype, 'listDomainAuthentications').mockResolvedValue([
+  vi.spyOn(sendgridPlugin.SendGridAdapter.prototype, 'listDomainAuthentications').mockResolvedValue([
     {
       id: 32041235,
       domain: 'staging.legacy-app.example.com',

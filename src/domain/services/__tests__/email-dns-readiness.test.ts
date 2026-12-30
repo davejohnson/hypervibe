@@ -1,8 +1,12 @@
 import { Resolver } from 'node:dns/promises';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { environmentSpecSchema } from '../../spec/spec.schema.js';
 import { planEmail } from '../email-plan.service.js';
 import { inspectEmailDnsReadiness } from '../email-dns-readiness.service.js';
+import {
+  registerSendGridPluginForTest,
+  unregisterSendGridPluginForTest,
+} from '../../../test/sendgrid-plugin-fixture.js';
 
 // Reconstructed from official SendGrid automated-security DNS examples:
 // https://www.twilio.com/docs/sendgrid/api-reference/domain-authentication/authenticate-a-domain
@@ -15,7 +19,8 @@ const response = (body: unknown) => new Response(JSON.stringify(body), { headers
 const absent = () => Object.assign(new Error('synthetic DNS absence'), { code: 'ENODATA' });
 const project = { id: 'dns-app', name: 'dns-app', defaultPlatform: 'railway', policies: {}, createdAt: new Date(), updatedAt: new Date() };
 
-afterEach(() => vi.restoreAllMocks());
+beforeEach(async () => { await registerSendGridPluginForTest(); });
+afterEach(() => { unregisterSendGridPluginForTest(); vi.restoreAllMocks(); });
 
 function provider() {
   return vi.spyOn(globalThis, 'fetch').mockImplementation(async url => String(url).includes('whitelabel')

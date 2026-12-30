@@ -12,7 +12,11 @@ import {
   unregisterCloudflarePluginForTest,
   type CloudflarePluginModule,
 } from '../../test/cloudflare-plugin-fixture.js';
-import { SendGridAdapter } from '../../adapters/providers/sendgrid/sendgrid.adapter.js';
+import {
+  registerSendGridPluginForTest,
+  unregisterSendGridPluginForTest,
+  type SendGridPluginModule,
+} from '../../test/sendgrid-plugin-fixture.js';
 import {
   domainRedirectsConfiguration,
   domainRedirectsEngineBackend,
@@ -86,6 +90,7 @@ const FROZEN_ADDRESSES = {
 
 let tempDir: string;
 let cloudflarePlugin: CloudflarePluginModule;
+let sendgridPlugin: SendGridPluginModule;
 
 beforeEach(async () => {
   tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hv-cf-upgrade-char-'));
@@ -94,10 +99,12 @@ beforeEach(async () => {
   SqliteAdapter.resetInstance();
   SqliteAdapter.getInstance(path.join(tempDir, 'state.db')).migrate();
   cloudflarePlugin = await registerCloudflarePluginForTest();
+  sendgridPlugin = await registerSendGridPluginForTest();
 });
 
 afterEach(() => {
   unregisterCloudflarePluginForTest();
+  unregisterSendGridPluginForTest();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
   vi.unstubAllEnvs();
@@ -541,7 +548,7 @@ describe('Cloudflare pre-extraction upgrade characterization', () => {
     }));
 
     // 1. Exercise legacy email.dns binding (cf-zone-1 / cf-rec-2) through real planEmail reconciliation
-    vi.spyOn(SendGridAdapter.prototype, 'listDomainAuthentications').mockResolvedValue([
+    vi.spyOn(sendgridPlugin.SendGridAdapter.prototype, 'listDomainAuthentications').mockResolvedValue([
       {
         id: 32041236,
         domain: 'legacy-app.example.com',

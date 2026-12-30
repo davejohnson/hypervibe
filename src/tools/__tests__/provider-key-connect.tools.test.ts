@@ -19,6 +19,10 @@ import {
   registerCloudflarePluginForTest,
   unregisterCloudflarePluginForTest,
 } from '../../test/cloudflare-plugin-fixture.js';
+import {
+  registerSendGridPluginForTest,
+  unregisterSendGridPluginForTest,
+} from '../../test/sendgrid-plugin-fixture.js';
 
 let directory: string;
 beforeEach(async () => {
@@ -26,8 +30,9 @@ beforeEach(async () => {
   vi.stubEnv('HYPERVIBE_DATA_DIR', directory);
   SqliteAdapter.resetInstance(); SecretStore.resetInstance(); SqliteAdapter.getInstance(join(directory, 'data.sqlite')).migrate();
   await registerCloudflarePluginForTest();
+  await registerSendGridPluginForTest();
 });
-afterEach(() => { unregisterCloudflarePluginForTest(); vi.restoreAllMocks(); vi.unstubAllEnvs(); SqliteAdapter.resetInstance(); SecretStore.resetInstance(); rmSync(directory, { recursive: true, force: true }); });
+afterEach(() => { unregisterCloudflarePluginForTest(); unregisterSendGridPluginForTest(); vi.restoreAllMocks(); vi.unstubAllEnvs(); SqliteAdapter.resetInstance(); SecretStore.resetInstance(); rmSync(directory, { recursive: true, force: true }); });
 
 const connect = (input: Record<string, unknown>) => createCommandRegistry(createCommandContext())
   .execute('hv_connections', { action: 'connect', ...input }) as Promise<Record<string, any>>;
@@ -36,12 +41,18 @@ const signedIn = (scope: string | null = null) => new ConnectionRepository().ups
 
 it('opens the key page for SendGrid and Railway and reports the result without a value', async () => {
   const open = vi.spyOn(page, 'connectProviderKeyInBrowser');
-  open.mockResolvedValueOnce({ status: 'connected', provider: 'sendgrid', scope: 'dave/shop', message: 'Hypervibe can now use SendGrid for you.' });
+  const serve = vi.spyOn(paste, 'servePastePage').mockResolvedValueOnce({ status: 'connected', provider: 'sendgrid', scope: 'dave/shop', message: 'Hypervibe can now use SendGrid for you.' });
   const sendgrid = await connect({ provider: 'sendgrid', scope: 'dave/shop', environment: 'production', purpose: 'verify the sender' });
-  expect(open).toHaveBeenLastCalledWith({ provider: 'sendgrid', scope: 'dave/shop', context: { environment: 'production', purpose: 'verify the sender' } });
+  expect(serve).toHaveBeenCalledWith(expect.objectContaining({
+    provider: 'sendgrid',
+    scope: 'dave/shop',
+    spec: expect.objectContaining({
+      tabTitle: 'Connect SendGrid',
+    }),
+  }));
   expect(sendgrid).toMatchObject({ ok: true, data: { status: 'connected', provider: 'sendgrid' }, next: ['hv_launch', 'hv_plan'] });
 
-  vi.spyOn(paste, 'servePastePage').mockResolvedValueOnce({ status: 'waiting', provider: 'railway', scope: 'global', url: 'http://127.0.0.1:1/connect/x', message: 'A Railway page is open in your browser.' });
+  serve.mockResolvedValueOnce({ status: 'waiting', provider: 'railway', scope: 'global', url: 'http://127.0.0.1:1/connect/x', message: 'A Railway page is open in your browser.' });
   const railway = await connect({ provider: 'railway' });
   expect(open).toHaveBeenLastCalledWith({ provider: 'railway', context: {} });
   expect(railway).toMatchObject({ ok: true, data: { status: 'waiting' }, next: ['hv_connections'], agentInstruction: { action: 'ask_user' } });

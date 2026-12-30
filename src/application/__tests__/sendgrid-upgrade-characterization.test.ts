@@ -4,9 +4,12 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import { SqliteAdapter } from '../../adapters/db/sqlite.adapter.js';
-import { SendGridAdapter } from '../../adapters/providers/sendgrid/sendgrid.adapter.js';
-import { registerBuiltinSendGridBridge } from '../../adapters/providers/sendgrid/builtin-bridge.js';
-import { SendGridLogsError } from '../../adapters/providers/sendgrid/sendgrid-email-logs.js';
+import {
+  loadSendGridPluginModule,
+  registerSendGridPluginForTest,
+  unregisterSendGridPluginForTest,
+  type SendGridPluginModule,
+} from '../../test/sendgrid-plugin-fixture.js';
 import {
   SENDGRID_LOGS_SAFE_MESSAGES,
   SENDGRID_PLUGIN_PACKAGE,
@@ -22,11 +25,9 @@ import {
   createSendGridTransportForApiKeyThroughRegistry,
   getActiveSendGridIntegration,
   hasActiveSendGridIntegration,
-  registerBuiltinSendGridIntegration,
   resolveSendGridTransportThroughRegistry,
   type SendGridTransport,
 } from '../../domain/registry/sendgrid-integration.registry.js';
-import { providerRegistry, type RegisteredProvider } from '../../domain/registry/provider.registry.js';
 import { environmentSpecSchema, projectSpecSchema } from '../../domain/spec/spec.schema.js';
 import { definePlugin, registerPlugin, resetPlugins, unregisterPlugin } from '../../plugin/index.js';
 import { createCommandContext } from '../context.js';
@@ -34,28 +35,21 @@ import '../providers.js';
 import { requiredConnectionChecklist } from '../spec-connections.js';
 
 let tempDir: string;
-let savedBuiltinSendGrid: RegisteredProvider | undefined;
+let sendgridPlugin: SendGridPluginModule;
 
-beforeEach(() => {
+beforeEach(async () => {
   tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hv-sg-contract-'));
   vi.stubEnv('HYPERVIBE_DATA_DIR', tempDir);
   vi.stubEnv('HYPERVIBE_DISABLE_REPO_SPEC', '1');
   SqliteAdapter.resetInstance();
   SqliteAdapter.getInstance(path.join(tempDir, 'state.db')).migrate();
   resetPlugins();
-  registerBuiltinSendGridIntegration(undefined);
-  if (!savedBuiltinSendGrid) savedBuiltinSendGrid = providerRegistry.get('sendgrid');
-  if (savedBuiltinSendGrid && !providerRegistry.has('sendgrid')) {
-    providerRegistry.register(savedBuiltinSendGrid);
-  }
+  sendgridPlugin = await loadSendGridPluginModule();
 });
 
 afterEach(() => {
+  unregisterSendGridPluginForTest();
   resetPlugins();
-  registerBuiltinSendGridBridge();
-  if (savedBuiltinSendGrid && !providerRegistry.has('sendgrid')) {
-    providerRegistry.register(savedBuiltinSendGrid);
-  }
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
   vi.unstubAllEnvs();
@@ -145,7 +139,6 @@ describe('SendGrid PR 1 plugin contract, capability detector, and Plugin API v4 
     });
 
     // Rejects sendgridIntegration on apiVersion < 4.
-    if (providerRegistry.has('sendgrid')) providerRegistry.unregister('sendgrid');
     expect(() => registerPlugin(definePlugin({
       apiVersion: 3,
       name: '@test/sendgrid-v3',
@@ -177,7 +170,7 @@ describe('SendGrid PR 1 plugin contract, capability detector, and Plugin API v4 
     // Registers cleanly on apiVersion 4 with a real SendGridAdapter implementing SendGridTransport
     // and revokes immediately when disk-liveness flips false.
     let enabledOnDisk = true;
-    const realAdapter: SendGridTransport = new SendGridAdapter();
+    const realAdapter: SendGridTransport = new sendgridPlugin.SendGridAdapter();
     vi.spyOn(realAdapter, 'getScopes').mockResolvedValue(['whitelabel.read', 'whitelabel.create', 'whitelabel.update']);
     registerPlugin(definePlugin({
       apiVersion: 4,
@@ -189,7 +182,7 @@ describe('SendGrid PR 1 plugin contract, capability detector, and Plugin API v4 
         displayName: 'SendGrid',
         category: 'email',
         credentialsSchema: z.object({ apiKey: z.string().min(1) }),
-        factory: () => new SendGridAdapter(),
+        factory: () => new sendgridPlugin.SendGridAdapter(),
         guidance: {
           setupMethod: 'manual',
           displayName: 'SendGrid',
@@ -223,8 +216,8 @@ describe('SendGrid PR 1 plugin contract, capability detector, and Plugin API v4 
     expect(unregisterPlugin(SENDGRID_PLUGIN_PACKAGE)).toBe(false);
   });
 
-  it('preserves duck-typed SendGridLogsError classification, scope assessment, and pre-extraction checklist baseline', () => {
-    const err = new SendGridLogsError('rate_limited', 429);
+  it('preserves duck-typed SendGridLogsError classification, scope assessment, and opt-in checklist contract', async () => {
+    const err = new sendgridPlugin.SendGridLogsError('rate_limited', 429);
     expect(isSendGridLogsError(err)).toBe(true);
     expect(isSendGridLogsError({ name: 'SendGridLogsError', message: 'safe', category: 'not_found', status: 404 })).toBe(true);
     expect(isSendGridLogsError({ name: 'SendGridLogsError', message: 'bad', category: 'bogus_category' })).toBe(false);
@@ -271,9 +264,9 @@ describe('SendGrid PR 1 plugin contract, capability detector, and Plugin API v4 
       guidance: missingSendGridPluginMessage(),
     });
 
-    registerBuiltinSendGridBridge();
-    const checklistWithBridge = requiredConnectionChecklist(ctx, spec);
-    expect(checklistWithBridge.required.find((entry) => entry.provider === 'sendgrid')).toMatchObject({
+    await registerSendGridPluginForTest();
+    const checklistWithPlugin = requiredConnectionChecklist(ctx, spec);
+    expect(checklistWithPlugin.required.find((entry) => entry.provider === 'sendgrid')).toMatchObject({
       provider: 'sendgrid',
       status: 'missing',
     });

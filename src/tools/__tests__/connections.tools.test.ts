@@ -24,6 +24,10 @@ import {
   unregisterCloudflarePluginForTest,
   type CloudflarePluginModule,
 } from '../../test/cloudflare-plugin-fixture.js';
+import {
+  registerSendGridPluginForTest,
+  unregisterSendGridPluginForTest,
+} from '../../test/sendgrid-plugin-fixture.js';
 import { S3StorageAdapter } from '../../adapters/providers/aws/s3.adapter.js';
 import '../../adapters/providers/gcp/cloudrun.adapter.js';
 import { StripeProjectsAdapter } from '../../adapters/providers/secretmanagers/stripe-projects.adapter.js';
@@ -69,10 +73,12 @@ beforeEach(async () => {
   tempDir = mkdtempSync(path.join(tmpdir(), 'hypervibe-connections-tools-'));
   SqliteAdapter.getInstance(path.join(tempDir, 'test.db')).migrate();
   cloudflarePlugin = await registerCloudflarePluginForTest();
+  await registerSendGridPluginForTest();
 });
 
 afterEach(() => {
   unregisterCloudflarePluginForTest();
+  unregisterSendGridPluginForTest();
   vi.restoreAllMocks();
   vi.mocked(runGcpBootstrap).mockReset();
   vi.mocked(runGcpProjectRemoval).mockReset();

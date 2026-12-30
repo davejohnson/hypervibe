@@ -73,7 +73,9 @@ export const KNOWN_SECRETS: Record<string, KnownSecret> = {
     },
   },
   SENDGRID_API_KEY: {
-    service: 'SendGrid', ...CREDENTIAL_PAGES.sendgrid,
+    service: 'SendGrid',
+    setupUrl: 'https://app.sendgrid.com/settings/api_keys',
+    setupDocsUrl: 'https://www.twilio.com/docs/sendgrid/ui/account-and-settings/api-keys',
     hintHtml: 'Click <em>Create API Key</em> and copy it.',
     permissionsHtml: '<em>Restricted Access</em>: <em>Mail Send</em> → Full Access, everything else off.',
     // The key lists its own scopes; sending mail is the only one the app needs.

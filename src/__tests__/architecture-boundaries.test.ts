@@ -105,6 +105,13 @@ const rules: Rule[] = [
       || target.startsWith('plugins/cloudflare')
       || target === '@hypervibe/plugin-cloudflare',
   },
+  {
+    name: 'core-imports-sendgrid',
+    why: 'SendGrid API adapters and email-logs transports live in the opt-in @hypervibe/plugin-sendgrid plugin. Core src/ may only keep pure planners, contracts, and the host integration registry.',
+    violates: ({ target }) => target.startsWith('src/adapters/providers/sendgrid')
+      || target.startsWith('plugins/sendgrid')
+      || target === '@hypervibe/plugin-sendgrid',
+  },
 ];
 
 function observe(): Record<string, string[]> {

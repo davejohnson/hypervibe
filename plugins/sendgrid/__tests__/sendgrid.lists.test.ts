@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { SendGridAdapter } from '../sendgrid.adapter.js';
+import { SendGridAdapter } from '../src/sendgrid.adapter.js';
 
 // #373: SendGrid pages these lists (domains: limit/offset; verified senders: limit/lastSeenID).
 // One response is not the whole account. #293: every request has a deadline.

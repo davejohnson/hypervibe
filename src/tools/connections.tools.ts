@@ -141,12 +141,12 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
 
   commands.register(
     'hv_connections',
-    'Manage encrypted provider connections. {} lists every connection/provider; {project} lists saved connections with contextual setup links (use repositoryContext for the current repo, view="requirements" for needed connections). When a form is needed, call hv_connections with action="describe", provider and the known non-secret scope before presenting a credential form (Do not supply credentials, credentialsRef or confirmation to describe; Do not initialize a project solely to obtain setup guidance). Copy the returned recommendedSetupUrl verbatim and share setupDocsUrl when present. Prefer action="connect" for browser sign-in or local key pages (GitHub, AWS, Azure, Cloudflare, ' + keyPages.map((page) => page.issuer).join(', ') + ', GitHub packageReadToken) and action="bootstrap" with provider="cloudrun" for opinionated GCP setup; otherwise prefer credentialsRef. Credentials are never returned.',
+    'Manage encrypted provider connections. {} lists every connection/provider; {project} lists saved connections with contextual setup links (use repositoryContext for the current repo, view="requirements" for needed connections). When a form is needed, call hv_connections with action="describe", provider and the known non-secret scope before presenting a credential form (Do not supply credentials, credentialsRef or confirmation to describe; Do not initialize a project solely to obtain setup guidance). Copy the returned recommendedSetupUrl verbatim and share setupDocsUrl when present. Prefer action="connect" for browser sign-in or local key pages (GitHub, AWS, Azure, Cloudflare, SendGrid, ' + keyPages.map((page) => page.issuer).join(', ') + ', GitHub packageReadToken) and action="bootstrap" with provider="cloudrun" for opinionated GCP setup; otherwise prefer credentialsRef. Credentials are never returned.',
     {
       view: z.enum(['catalog', 'requirements', 'cloud-accounts', 'sign-ins', 'google-project-access', 'google-dns-zone']).optional().describe('Read-only view: catalog (default), requirements (needs project/repo, optional environment), cloud-accounts (local AWS/Azure/GCP sign-ins), sign-ins (project cloud sign-ins), google-project-access (project and environment only, checks whether the selected Google account can manage access), or google-dns-zone (project, environment and exact domain in scope, including before delegation).'),
       role: z.union([z.string(), z.array(z.string()).min(1)]).optional().describe('Credential field selector for describe or connect (e.g. GitHub packageReadToken).'),
       provider: z.string().optional().describe(`Provider name (omit to list; available: ${providerNames.join(', ')}). remove also accepts unregistered providers.`),
-      action: z.enum(['add', 'describe', 'verify', 'remove', 'prepare', 'bootstrap', 'connect', 'login', 'logout', 'remove-project']).optional().describe('With provider (default "add"): "describe" (read-only setup guidance), "connect" (browser sign-in or local key page for GitHub/AWS/Azure/Cloudflare/' + keyPageNames + '; role="packageReadToken" for GitHub image-pull key), "bootstrap" (one-time GCP setup), "prepare" (explicit GCP IAM/API grants), "verify", "remove", "login"/"logout" (with project + cloudrun/aws/azure to manage local browser sign-in), or "remove-project" (delete GCP project or remove AWS/Azure setup after all environments are torn down; preview then confirm with previewId).'),
+      action: z.enum(['add', 'describe', 'verify', 'remove', 'prepare', 'bootstrap', 'connect', 'login', 'logout', 'remove-project']).optional().describe('With provider (default "add"): "describe" (read-only setup guidance), "connect" (browser sign-in or local key page for GitHub/AWS/Azure/Cloudflare/SendGrid/' + keyPageNames + '; role="packageReadToken" for GitHub image-pull key), "bootstrap" (one-time GCP setup), "prepare" (explicit GCP IAM/API grants), "verify", "remove", "login"/"logout" (with project + cloudrun/aws/azure to manage local browser sign-in), or "remove-project" (delete GCP project or remove AWS/Azure setup after all environments are torn down; preview then confirm with previewId).'),
       credentials: z.record(z.string(), z.unknown()).optional().describe('action="add": provider credentials object (omit for native CLI auth; prefer connect or credentialsRef).'),
       credentialsRef: z.string().optional().describe('action="add": credential reference (env:NAME, dotenv:/abs/.env#KEY, file:/abs/path, aws-secrets://name#key, or stripe-projects://<env>/<provider>/<service>).'),
       credentialsKey: z.string().optional().describe('action="add": wrap scalar credentialsRef under this key (e.g. apiToken, packageReadToken). With action="connect" on github, opens the local key page.'),
@@ -376,6 +376,22 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
         return commandError('VALIDATION', 'Use recoverProjectState only for a Cloud Run bootstrap preview with its exact project ID and billing account. Omit confirm.');
       }
       if (view && provider) return commandError('VALIDATION', 'view is only available when listing connections. Omit provider.');
+      if (provider && action !== 'remove') {
+        if (provider === 'sendgrid' && !hasActiveSendGridIntegration()) {
+          const msg = missingSendGridPluginMessage(action === 'connect' ? 'Connecting SendGrid' : 'Managing SendGrid connections');
+          return commandError('UNSUPPORTED', msg, {
+            details: { pluginMissing: true, package: SENDGRID_PLUGIN_PACKAGE },
+            hint: msg,
+          });
+        }
+        if (provider === 'cloudflare' && !hasActiveCloudflareIntegration()) {
+          const msg = missingCloudflarePluginMessage(action === 'connect' ? 'Connecting Cloudflare' : 'Managing Cloudflare connections');
+          return commandError('UNSUPPORTED', msg, {
+            details: { pluginMissing: true, package: CLOUDFLARE_PLUGIN_PACKAGE },
+            hint: msg,
+          });
+        }
+      }
       const selectedRoles = role === undefined ? undefined : [...new Set(Array.isArray(role) ? role : [role])];
       // A provider's main credential is a valid selection even when nothing is pasted for it (GitHub's is the browser
       // sign-in): earlier setup actions named it, and the answer is then the sign-in guidance.
@@ -494,6 +510,13 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
       }
       const pluginConnect = requestedAction === 'connect' ? getPluginConnectHandler(provider) : undefined;
       if (pluginConnect?.provider.connect) {
+        const requestedPluginKey = credentialsKey?.trim() || (typeof role === 'string' ? role : role?.length === 1 ? role[0] : undefined);
+        if (requestedPluginKey) {
+          const validKeys = (pluginConnect.provider.roles ?? []).map((entry) => entry.credentialKey).filter(Boolean);
+          if (validKeys.length > 0 && !validKeys.includes(requestedPluginKey)) {
+            return commandError('VALIDATION', `action="connect" for provider="${provider}" does not accept key "${requestedPluginKey}". Supported keys: ${validKeys.join(', ')}.`, { next: ['hv_connections'] });
+          }
+        }
         const { project: contextProject } = await resolveGuidanceContext().catch(() => ({ project: undefined }));
         const repository = contextProject?.gitRemoteUrl ? parseGitHubRepoFromRemote(contextProject.gitRemoteUrl) : undefined;
         const result = await pluginConnect.provider.connect(
@@ -613,7 +636,7 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
             hint: msg,
           });
         }
-        return commandError('VALIDATION', `action="connect" supports provider="github" (browser sign-in, or role="packageReadToken" for the package key page), ${keyPages.map((page) => `provider="${page.provider}"`).join(' or ')} (a page that takes the key), provider="openai" or provider="anthropic" (one-click keyless OIDC setup), provider="aws" or provider="azure", and installed plugin providers with a connect flow (such as provider="cloudflare" with scope set to the domain).`, { next: ['hv_connections'] });
+        return commandError('VALIDATION', `action="connect" supports provider="github" (browser sign-in, or role="packageReadToken" for the package key page), ${keyPages.map((page) => `provider="${page.provider}"`).join(' or ')} (a page that takes the key), provider="openai" or provider="anthropic" (one-click keyless OIDC setup), provider="aws" or provider="azure", and installed plugin providers with a connect flow (such as provider="cloudflare" with scope set to the domain, or provider="sendgrid").`, { next: ['hv_connections'] });
       }
       // Re-read live provider registrations so removing a plugin while the server is
       // running immediately fails closed instead of hitting stale metadata.
