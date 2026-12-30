@@ -248,8 +248,12 @@ shipping configuration builder, recorder and browser approval code. Most
 use synthetic service generations and the value-free recording. The
 [native test](../../go/internal/state/cloud_run_native_integration_test.go)
 uses a disposable key and the shipping encryption settings to save the
-pinned engine's binary plan. It checks the original approval, a different
-operation, a different target project and the wrong key.
+pinned engine's binary plan. It removes the planning workspace and initializes
+a fresh directory with the pinned provider. After the planning process exits,
+Go inspects the encrypted plan without the old workspace or its state file.
+The approval check still needs the saved configuration and the key. It checks
+the original approval, a different operation, a different target project and
+the wrong key.
 
 ### Inspecting the private binary plan
 
