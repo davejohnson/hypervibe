@@ -92,6 +92,11 @@ import {
   cloudflareConnectionRequirementsForEnvironment,
   missingCloudflarePluginMessage,
 } from './cloudflare-plugin.contract.js';
+import { hasActiveSendGridIntegration } from '../registry/sendgrid-integration.registry.js';
+import {
+  missingSendGridPluginMessage,
+  sendgridUsageReasonsForEnvironment,
+} from './sendgrid-plugin.contract.js';
 import { hasActiveIosIntegration, planIosThroughRegistry } from '../registry/ios-integration.registry.js';
 import { missingAppStorePluginMessage } from './ios-action.contract.js';
 import { planQueues } from '../services/queue-plan.service.js';
@@ -945,7 +950,20 @@ export class PlanService {
         }
       }
     }
-    if (hasSendGridEmail(environmentSpec.email)) required.push({ provider: 'sendgrid' });
+    const sendgridReasons = sendgridUsageReasonsForEnvironment(environmentSpec, environment);
+    const needsSendGridManagement = sendgridReasons.some((reason) => reason !== 'runtime_api_key');
+    if (needsSendGridManagement) {
+      if (!hasActiveSendGridIntegration()) {
+        blocked.push({
+          category: 'prerequisite',
+          provider: 'sendgrid',
+          policy: 'hard',
+          reason: missingSendGridPluginMessage(),
+        });
+      } else if (hasSendGridEmail(environmentSpec.email)) {
+        required.push({ provider: 'sendgrid' });
+      }
+    }
     if (environmentSpec.deploy?.strategy === 'branch' && environmentSpec.deploy.trigger !== 'native') {
       const selection = projectSpec ? resolveDevOpsSelection(projectSpec) : null;
       if (selection?.ci) {

@@ -1,25 +1,126 @@
-import { ConnectionRepository } from '../../adapters/db/repositories/connection.repository.js';
-import { getSecretStore } from '../../adapters/secrets/secret-store.js';
 import {
-  SendGridAdapter,
+  SENDGRID_LOGS_SAFE_MESSAGES,
+  SENDGRID_PLUGIN_PACKAGE,
   SENDGRID_SCOPE_REQUIREMENTS,
-} from '../../adapters/providers/sendgrid/sendgrid.adapter.js';
-import type { SendGridCredentials } from '../../adapters/providers/sendgrid/sendgrid.adapter.js';
-import type { SendGridPermissionAudit } from '../../adapters/providers/sendgrid/sendgrid.adapter.js';
+  missingSendGridPluginMessage,
+  normalizeSendGridLogsError,
+  type SendGridEmailLogEvent,
+  type SendGridEmailLogMessage,
+  type SendGridEmailLogStatus,
+  type SendGridEmailLogs,
+  type SendGridEmailLogsInput,
+  type SendGridPermissionAudit,
+} from '../plan/sendgrid-plugin.contract.js';
+import { resolveSendGridTransportThroughRegistry } from '../registry/sendgrid-integration.registry.js';
 import { formatConnectionGuidance } from './connection-guidance.js';
-import { SendGridLogsError, type SendGridEmailLogsInput } from '../../adapters/providers/sendgrid/sendgrid-email-logs.js';
 import type { Project } from '../entities/project.entity.js';
 import type { Environment } from '../entities/environment.entity.js';
 import { getProjectScopeHints } from './project-scope.js';
 
-export async function fetchSendGridTraceReceipt(project: Project, environment: Environment, reference: string, messageId: string, nonce: string) {
-  try {
-    const resolved = getSendGridAdapter(getProjectScopeHints(project));
-    if ('adapter' in resolved) return await resolved.adapter.readTraceReceipt({ project: project.name, environment: environment.name, reference, messageId, nonce });
-  } catch { /* Missing access and incomplete reads leave delivery unknown. */ }
+const ALLOWED_LOG_STATUSES = new Set<SendGridEmailLogStatus>([
+  'processed', 'delivered', 'deferred', 'dropped', 'bounced', 'blocked', 'unknown',
+]);
+const ALLOWED_EVENTS_COVERAGE = new Set<'returned' | 'limited' | 'unknown'>([
+  'returned', 'limited', 'unknown',
+]);
+
+function sanitizeSendGridEmailLogs(value: unknown): SendGridEmailLogs | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const raw = value as Record<string, unknown>;
+  if (
+    typeof raw.observedAt !== 'string'
+    || typeof raw.recipientFiltered !== 'boolean'
+    || typeof raw.errorsOnly !== 'boolean'
+    || typeof raw.truncated !== 'boolean'
+    || !Array.isArray(raw.messages)
+  ) {
+    return null;
+  }
+
+  let window: SendGridEmailLogs['window'] = null;
+  if (raw.window !== null) {
+    if (!raw.window || typeof raw.window !== 'object' || Array.isArray(raw.window)) return null;
+    const rawWindow = raw.window as Record<string, unknown>;
+    if (
+      typeof rawWindow.since !== 'string'
+      || typeof rawWindow.until !== 'string'
+      || rawWindow.field !== 'message-created-at'
+    ) {
+      return null;
+    }
+    window = { since: rawWindow.since, until: rawWindow.until, field: 'message-created-at' };
+  }
+
+  const messages: SendGridEmailLogMessage[] = [];
+  for (const item of raw.messages) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) return null;
+    const rawMsg = item as Record<string, unknown>;
+    if (
+      typeof rawMsg.messageId !== 'string'
+      || typeof rawMsg.status !== 'string'
+      || !ALLOWED_LOG_STATUSES.has(rawMsg.status as SendGridEmailLogStatus)
+      || (rawMsg.createdAt !== null && typeof rawMsg.createdAt !== 'string')
+    ) {
+      return null;
+    }
+
+    let events: SendGridEmailLogEvent[] | undefined;
+    if (rawMsg.events !== undefined) {
+      if (!Array.isArray(rawMsg.events)) return null;
+      events = [];
+      for (const rawEv of rawMsg.events) {
+        if (!rawEv || typeof rawEv !== 'object' || Array.isArray(rawEv)) return null;
+        const ev = rawEv as Record<string, unknown>;
+        if (
+          typeof ev.event !== 'string'
+          || (ev.occurredAt !== null && typeof ev.occurredAt !== 'string')
+          || (ev.smtpStatus !== undefined && typeof ev.smtpStatus !== 'string')
+          || (ev.bounceClassification !== undefined && typeof ev.bounceClassification !== 'string')
+        ) {
+          return null;
+        }
+        events.push({
+          event: ev.event,
+          occurredAt: ev.occurredAt as string | null,
+          ...(ev.smtpStatus !== undefined ? { smtpStatus: ev.smtpStatus } : {}),
+          ...(ev.bounceClassification !== undefined ? { bounceClassification: ev.bounceClassification } : {}),
+        });
+      }
+    }
+
+    let eventsCoverage: 'returned' | 'limited' | 'unknown' | undefined;
+    if (rawMsg.eventsCoverage !== undefined) {
+      if (typeof rawMsg.eventsCoverage !== 'string' || !ALLOWED_EVENTS_COVERAGE.has(rawMsg.eventsCoverage as 'returned' | 'limited' | 'unknown')) {
+        return null;
+      }
+      eventsCoverage = rawMsg.eventsCoverage as 'returned' | 'limited' | 'unknown';
+    }
+
+    messages.push({
+      messageId: rawMsg.messageId,
+      status: rawMsg.status as SendGridEmailLogStatus,
+      createdAt: rawMsg.createdAt as string | null,
+      ...(events !== undefined ? { events } : {}),
+      ...(eventsCoverage !== undefined ? { eventsCoverage } : {}),
+    });
+  }
+
+  return {
+    observedAt: raw.observedAt,
+    window,
+    recipientFiltered: raw.recipientFiltered,
+    errorsOnly: raw.errorsOnly,
+    messages,
+    truncated: raw.truncated,
+  };
 }
 
-const connectionRepo = new ConnectionRepository();
+export async function fetchSendGridTraceReceipt(project: Project, environment: Environment, reference: string, messageId: string, nonce: string) {
+  try {
+    const resolved = await resolveSendGridTransportThroughRegistry(getProjectScopeHints(project));
+    if ('transport' in resolved) return await resolved.transport.readTraceReceipt({ project: project.name, environment: environment.name, reference, messageId, nonce });
+  } catch { /* Missing access and incomplete reads leave delivery unknown. */ }
+}
 
 function missingScopeGroups(permissions: SendGridPermissionAudit, requireWebhook = false): Record<string, string[]> {
   const missing: Record<string, string[]> = {};
@@ -70,26 +171,45 @@ export function sendGridPermissionError(permissions: SendGridPermissionAudit, re
   return `SendGrid API key is valid but cannot complete Hypervibe email setup. Missing ${groups}. ${permissions.recommendation} ${formatConnectionGuidance('sendgrid', { intro: 'Confirm the SendGrid API key type and permissions.' })}`;
 }
 
-export function getSendGridAdapter(scopeHints?: string[]): { adapter: SendGridAdapter } | { error: string } {
-  const connection = connectionRepo.findBestMatchFromHints('sendgrid', scopeHints);
-  if (!connection) {
-    return { error: `No SendGrid connection found. ${formatConnectionGuidance('sendgrid')}` };
-  }
-
-  const secretStore = getSecretStore();
-  const credentials = secretStore.decryptObject<SendGridCredentials>(connection.credentialsEncrypted);
-  const adapter = new SendGridAdapter();
-  adapter.connect(credentials);
-
-  return { adapter };
-}
-
 /** Read provider history through the existing scoped connection boundary; never persist email evidence. */
 export async function fetchSendGridEmailLogs(project: Project, environment: Environment, input: SendGridEmailLogsInput) {
   try {
-    const resolved = getSendGridAdapter(getProjectScopeHints(project));
-    if ('error' in resolved) return { success: false as const, code: 'MISSING_CONNECTION' as const, error: resolved.error };
-    const logs = await resolved.adapter.readEmailLogs(input);
+    const resolved = await resolveSendGridTransportThroughRegistry(getProjectScopeHints(project), {
+      purpose: 'SendGrid Email Logs',
+    });
+    if ('error' in resolved) {
+      if (resolved.pluginMissing) {
+        return {
+          success: false as const,
+          code: 'UNSUPPORTED' as const,
+          error: missingSendGridPluginMessage('SendGrid Email Logs'),
+          details: { pluginMissing: true, package: SENDGRID_PLUGIN_PACKAGE },
+        };
+      }
+      if (resolved.unreadable) {
+        return {
+          success: false as const,
+          code: 'PROVIDER_ERROR' as const,
+          error: 'Saved SendGrid connection could not be decrypted. Reconnect it before continuing.',
+          details: { provider: 'sendgrid', operation: 'email-log-read', category: 'unavailable' },
+        };
+      }
+      return {
+        success: false as const,
+        code: 'MISSING_CONNECTION' as const,
+        error: `No SendGrid connection found. ${formatConnectionGuidance('sendgrid')}`,
+      };
+    }
+    const rawLogs = await resolved.transport.readEmailLogs(input);
+    const logs = sanitizeSendGridEmailLogs(rawLogs);
+    if (!logs) {
+      return {
+        success: false as const,
+        code: 'PROVIDER_ERROR' as const,
+        error: SENDGRID_LOGS_SAFE_MESSAGES.invalid_response,
+        details: { provider: 'sendgrid', operation: 'email-log-read', category: 'invalid_response' },
+      };
+    }
     return {
       success: true as const,
       data: {
@@ -106,7 +226,7 @@ export async function fetchSendGridEmailLogs(project: Project, environment: Envi
       ],
     };
   } catch (error) {
-    const safe = error instanceof SendGridLogsError ? error : new SendGridLogsError('unavailable');
+    const safe = normalizeSendGridLogsError(error);
     return {
       success: false as const,
       code: safe.category === 'invalid_input' ? 'VALIDATION' as const : safe.category === 'not_found' ? 'NOT_FOUND' as const : 'PROVIDER_ERROR' as const,

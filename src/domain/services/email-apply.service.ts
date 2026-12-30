@@ -1,18 +1,19 @@
 import { applyInboundSigningKey, inboundSigningTargetBlock, INBOUND_SIGNING_KEY_OPERATION } from './email-inbound-signing.service.js';
 import { applyEventSigning, EMAIL_SIGNING_OPERATIONS, observeHosting } from './email-signing.service.js';
 import { resolveInboundCallback } from './email-inbound-url.service.js';
-import { ConnectionRepository } from '../../adapters/db/repositories/connection.repository.js';
 import { EnvironmentRepository } from '../../adapters/db/repositories/environment.repository.js';
 import { ServiceRepository } from '../../adapters/db/repositories/service.repository.js';
 import {
-  SendGridAdapter,
   assessSendGridScopes,
   missingSendGridScopes,
   SENDGRID_SCOPE_REQUIREMENTS,
-  type SendGridCredentials,
   type SendGridDomainAuthentication,
-} from '../../adapters/providers/sendgrid/sendgrid.adapter.js';
-import { getSecretStore } from '../../adapters/secrets/secret-store.js';
+  type SendGridEventWebhookSettings,
+} from '../plan/sendgrid-plugin.contract.js';
+import {
+  resolveSendGridTransportThroughRegistry,
+  type SendGridTransport,
+} from '../registry/sendgrid-integration.registry.js';
 import type { Environment } from '../entities/environment.entity.js';
 import type { Project } from '../entities/project.entity.js';
 import type { ActionResult } from '../plan/converge.executor.js';
@@ -32,7 +33,6 @@ import {
 import { removeHostingEnvVars, syncHostingEnvVars } from './hosting-env.service.js';
 import { getProjectScopeHints } from './project-scope.js';
 
-const connectionRepo = new ConnectionRepository();
 const environmentRepo = new EnvironmentRepository();
 const serviceRepo = new ServiceRepository();
 
@@ -79,21 +79,22 @@ function updateEmailBinding(
   });
 }
 
-function verifiedSendGridAdapter(project: Project, environmentSpec: EnvironmentSpec):
-  | { adapter: SendGridAdapter; credentials: SendGridCredentials }
-  | { error: string } {
+async function verifiedSendGridAdapter(project: Project, environmentSpec: EnvironmentSpec): Promise<
+  | { adapter: SendGridTransport }
+  | { error: string }
+> {
   const scopeHints = [
     ...(environmentSpec.domain ? [environmentSpec.domain] : []),
     ...getProjectScopeHints(project),
   ];
-  const connection = connectionRepo.findBestVerifiedMatchFromHints('sendgrid', scopeHints);
-  if (!connection) {
-    return { error: 'No verified SendGrid connection matches this project and email domain.' };
+  const resolved = await resolveSendGridTransportThroughRegistry(scopeHints, {
+    verifiedOnly: true,
+    purpose: 'SendGrid email changes',
+  });
+  if ('error' in resolved) {
+    return { error: resolved.error };
   }
-  const credentials = getSecretStore().decryptObject<SendGridCredentials>(connection.credentialsEncrypted);
-  const adapter = new SendGridAdapter();
-  adapter.connect(credentials);
-  return { adapter, credentials };
+  return { adapter: resolved.transport };
 }
 
 function sameStrings(left: string[], right: string[]): boolean {
@@ -257,7 +258,7 @@ async function applyAuthorization(params: {
   if (!expectedHash || stringValue(metadata, 'configHash') !== expectedHash) {
     return staleAction('Sender authorization configuration changed.');
   }
-  const sendgrid = verifiedSendGridAdapter(params.project, params.environmentSpec);
+  const sendgrid = await verifiedSendGridAdapter(params.project, params.environmentSpec);
   if ('error' in sendgrid) {
     return { success: false, status: 'blocked', message: 'SendGrid connection unavailable', error: sendgrid.error };
   }
@@ -453,7 +454,7 @@ async function applyInbound(params: {
     return staleAction('The target service URL changed.');
   }
 
-  const sendgrid = verifiedSendGridAdapter(params.project, params.environmentSpec);
+  const sendgrid = await verifiedSendGridAdapter(params.project, params.environmentSpec);
   if ('error' in sendgrid) {
     return { success: false, status: 'blocked', message: 'SendGrid connection unavailable', error: sendgrid.error };
   }
@@ -549,7 +550,7 @@ async function applyInbound(params: {
 }
 
 function eventSettingsMatch(
-  settings: Awaited<ReturnType<SendGridAdapter['getEventWebhookSettings']>>,
+  settings: SendGridEventWebhookSettings,
   url: string,
   events: string[]
 ): boolean {
@@ -581,7 +582,7 @@ async function applyDeliveryEvents(params: {
     || !sameStrings(stringArray(metadata, 'events'), desired.events)
   ) return staleAction('Delivery-event target or settings changed.');
 
-  const sendgrid = verifiedSendGridAdapter(params.project, params.environmentSpec);
+  const sendgrid = await verifiedSendGridAdapter(params.project, params.environmentSpec);
   if ('error' in sendgrid) {
     return { success: false, status: 'blocked', message: 'SendGrid connection unavailable', error: sendgrid.error };
   }
@@ -664,7 +665,7 @@ async function applyVerification(params: {
   ) {
     return staleAction('Domain-verification target changed.');
   }
-  const sendgrid = verifiedSendGridAdapter(params.project, params.environmentSpec);
+  const sendgrid = await verifiedSendGridAdapter(params.project, params.environmentSpec);
   if ('error' in sendgrid) {
     return { success: false, status: 'blocked', message: 'SendGrid connection unavailable', error: sendgrid.error };
   }
@@ -712,13 +713,13 @@ export async function applyEmailAction(params: {
   const operation = stringValue(asRecord(params.action.metadata), 'operation');
   if (operation === INBOUND_SIGNING_KEY_OPERATION) {
     if (params.action.type === 'noop') return {success: true, message: 'No inbound signing mutation requested'};
-    const sendgrid = verifiedSendGridAdapter(params.project, params.environmentSpec);
+    const sendgrid = await verifiedSendGridAdapter(params.project, params.environmentSpec);
     if ('error' in sendgrid) return {success: false, status: 'blocked', message: sendgrid.error};
     return applyInboundSigningKey({...params, environment, spec: params.environmentSpec, adapter: sendgrid.adapter});
   }
   if (operation === EMAIL_SIGNING_OPERATIONS.signing || operation === EMAIL_SIGNING_OPERATIONS.key) {
     if (params.action.type === 'noop') return { success: true, message: 'No signing mutation requested' };
-    const sendgrid = verifiedSendGridAdapter(params.project, params.environmentSpec);
+    const sendgrid = await verifiedSendGridAdapter(params.project, params.environmentSpec);
     if ('error' in sendgrid) return { success: false, status: 'blocked', message: sendgrid.error };
     return applyEventSigning({ ...params, environment, spec: params.environmentSpec, adapter: sendgrid.adapter });
   }

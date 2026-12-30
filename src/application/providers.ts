@@ -23,6 +23,7 @@ import '../adapters/providers/azure/azure-blob.adapter.js';
 import '../adapters/providers/stripe/stripe.adapter.js';
 import '../adapters/dns-observation/registration.js';
 import '../adapters/providers/sendgrid/sendgrid.adapter.js';
+import '../adapters/providers/sendgrid/builtin-bridge.js';
 import '../adapters/providers/github/github.adapter.js';
 import '../adapters/providers/database/database.adapter.js';
 

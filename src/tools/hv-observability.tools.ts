@@ -209,7 +209,11 @@ export function registerHvObservabilityTools(commands: CommandRegistrar, ctx: Co
         const result = await fetchSendGridEmailLogs(project, environment, { messageId, recipient, since, until, limit, errorsOnly });
         if (!result.success) {
           throw new HvError(result.code, result.error, {
-            ...(result.code === 'MISSING_CONNECTION' ? connectionSetupOptions('sendgrid', { project: project.name }) : { details: result.details }),
+            ...(result.code === 'MISSING_CONNECTION'
+              ? connectionSetupOptions('sendgrid', { project: project.name })
+              : result.code === 'UNSUPPORTED'
+                ? { details: result.details, hint: result.error }
+                : { details: result.details }),
           });
         }
         return commandSuccess({ source, ...result.data }, { warnings: [

@@ -4,6 +4,11 @@ import {
   CLOUDFLARE_PLUGIN_PACKAGE,
   missingCloudflarePluginMessage,
 } from '../domain/plan/cloudflare-plugin.contract.js';
+import {
+  SENDGRID_PLUGIN_PACKAGE,
+  missingSendGridPluginMessage,
+} from '../domain/plan/sendgrid-plugin.contract.js';
+import { hasActiveSendGridIntegration } from '../domain/registry/sendgrid-integration.registry.js';
 import type { CommandContext } from './context.js';
 import { HvError } from './results.js';
 import {
@@ -472,6 +477,13 @@ export async function inspectProvider(
   }
 
   const providerName = input.provider.trim().toLowerCase();
+  if (providerName === 'sendgrid' && !hasActiveSendGridIntegration()) {
+    const msg = missingSendGridPluginMessage('Inspecting SendGrid resources');
+    throw new HvError('UNSUPPORTED', msg, {
+      details: { pluginMissing: true, package: SENDGRID_PLUGIN_PACKAGE, providers: providerRegistry.names() },
+      hint: msg,
+    });
+  }
   const registered = providerRegistry.get(providerName);
   if (!registered) {
     if (providerName === 'cloudflare') {

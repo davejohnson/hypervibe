@@ -1,6 +1,6 @@
 import { parseHostingBindings } from '../ports/hosting.port.js';
 import { redactExactValues } from '../../utils/redact-exact-values.js';
-import type { SendGridAdapter } from '../../adapters/providers/sendgrid/sendgrid.adapter.js';
+import type { SendGridTransport } from '../registry/sendgrid-integration.registry.js';
 import { EnvironmentRepository } from '../../adapters/db/repositories/environment.repository.js';
 import { ServiceRepository } from '../../adapters/db/repositories/service.repository.js';
 import type { Environment } from '../entities/environment.entity.js';
@@ -14,7 +14,7 @@ import { syncHostingEnvVars, removeHostingEnvVars, hasServiceOrJobBinding } from
 import { resolveEmailCallbackTarget } from './email-callback-target.js';
 
 export const EMAIL_SIGNING_OPERATIONS = { signing: 'emailEventSigning', key: 'emailEventVerificationKey' } as const;
-export type EventSigningState = { status: 'known'; value: Awaited<ReturnType<SendGridAdapter['getEventWebhookSigning']>> } | { status: 'unknown' };
+export type EventSigningState = { status: 'known'; value: Awaited<ReturnType<SendGridTransport['getEventWebhookSigning']>> } | { status: 'unknown' };
 export interface EventSigningReadiness { status: 'configured' | 'needs_attention' | 'unknown'; providerSigning: 'enabled' | 'disabled' | 'unknown'; keyWiring: 'matching' | 'missing' | 'drifted' | 'unknown' | 'not_required' }
 const record = (value: unknown): Record<string, unknown> => value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
 const actionId = (kind: 'signing' | 'key') => `email:sendgrid:delivery-${kind}`;
@@ -96,7 +96,7 @@ export async function observeHosting(project: Project, environment: Environment,
   return adapter.observe(environment);
 }
 
-export async function applyEventSigning(params: { project: Project; environment: Environment; spec: EnvironmentSpec; action: PlanAction; adapter: SendGridAdapter; confirmedActionIds?: ReadonlySet<string> }): Promise<ActionResult> {
+export async function applyEventSigning(params: { project: Project; environment: Environment; spec: EnvironmentSpec; action: PlanAction; adapter: SendGridTransport; confirmedActionIds?: ReadonlySet<string> }): Promise<ActionResult> {
   if (params.action.type === 'noop') return { success: true, message: 'No signing mutation requested' };
   const fail = (message: string): ActionResult => ({ success: false, status: 'blocked', message });
   const target = params.spec.email.deliveryEvents;

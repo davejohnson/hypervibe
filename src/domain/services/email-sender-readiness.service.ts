@@ -1,6 +1,6 @@
 import { createHash } from 'crypto';
 import { z } from 'zod';
-import { SendGridAdapter } from '../../adapters/providers/sendgrid/sendgrid.adapter.js';
+import { createSendGridTransportForApiKeyThroughRegistry } from '../registry/sendgrid-integration.registry.js';
 import { ConnectionRepository } from '../../adapters/db/repositories/connection.repository.js';
 import { getSecretStore } from '../../adapters/secrets/secret-store.js';
 import type { Project } from '../entities/project.entity.js';
@@ -74,30 +74,65 @@ export async function inspectEmailSenderReadiness(params: {
       // Local credential reads can fail too. Never expose decrypted inputs or errors.
     }
   }
+  let pluginGuidance: string | undefined;
   if (apiKey?.trim()) {
-    const adapter = new SendGridAdapter();
-    adapter.connect({ apiKey });
-    const all = [...from, ...replies];
-    const readable = all.flatMap((item, index) => address(item.value) ? [{ index, address: address(item.value)! }] : []);
-    const checks = readable.length ? await adapter.inspectSenderIdentities(readable.map(item => item.address)) : [];
-    const sending = readable.flatMap((item, index) => item.index < from.length
-      ? [{ key: all[item.index].key, address: item.address, evidence: checks[index] }] : []);
-    if (sending.length) result.dns = await inspectEmailDnsReadiness(sending);
-    readable.forEach((item, index) => {
-      const check = checks[index].status;
-      const entry: EmailSenderReadiness['senders'][number] = { key: all[item.index].key,
-        status: check === 'verified-domain' || check === 'verified-sender' ? 'verified' : check,
-        ...(check === 'verified-domain' ? { method: 'domain' as const } : check === 'verified-sender' ? { method: 'single-sender' as const } : {}),
-      };
-      if (item.index < from.length) result.senders[item.index] = entry;
-      else result.replyTo[item.index - from.length] = entry;
-    });
+    const resolved = createSendGridTransportForApiKeyThroughRegistry(apiKey, 'SendGrid sender verification');
+    if ('error' in resolved) {
+      pluginGuidance = resolved.error;
+    } else {
+      const adapter = resolved.transport;
+      const all = [...from, ...replies];
+      const readable = all.flatMap((item, index) => address(item.value) ? [{ index, address: address(item.value)! }] : []);
+      let rawChecks: unknown = [];
+      if (readable.length) {
+        try {
+          rawChecks = await adapter.inspectSenderIdentities(readable.map(item => item.address));
+        } catch {
+          rawChecks = [];
+        }
+      }
+      const validStatuses = new Set(['verified-domain', 'verified-sender', 'unverified', 'unknown']);
+      const normalizedChecks = readable.map((_, index) => {
+        const candidate = Array.isArray(rawChecks) ? rawChecks[index] : undefined;
+        if (
+          candidate
+          && typeof candidate === 'object'
+          && typeof (candidate as { status?: unknown }).status === 'string'
+          && validStatuses.has((candidate as { status: string }).status)
+        ) {
+          return candidate as { status: 'verified-domain' | 'verified-sender' | 'unverified' | 'unknown'; automaticSecurity?: boolean; dns?: unknown };
+        }
+        return { status: 'unknown' as const };
+      });
+      const sending = readable.flatMap((item, index) => item.index < from.length
+        ? [{ key: all[item.index].key, address: item.address, evidence: normalizedChecks[index] }] : []);
+      if (sending.length) result.dns = await inspectEmailDnsReadiness(sending);
+      readable.forEach((item, index) => {
+        const check = normalizedChecks[index].status;
+        const status: SenderStatus = check === 'verified-domain' || check === 'verified-sender'
+          ? 'verified'
+          : check === 'unverified'
+            ? 'unverified'
+            : 'unknown';
+        const entry: EmailSenderReadiness['senders'][number] = {
+          key: all[item.index].key,
+          status,
+          ...(check === 'verified-domain' ? { method: 'domain' as const } : check === 'verified-sender' ? { method: 'single-sender' as const } : {}),
+        };
+        if (item.index < from.length) result.senders[item.index] = entry;
+        else result.replyTo[item.index - from.length] = entry;
+      });
+    }
   }
-  result.status = [...result.senders, ...result.replyTo].some(item => item.status === 'unverified')
-    ? 'unverified' : result.senders.some(item => item.status === 'unknown') || result.replyTo.some(item => item.status === 'unknown') ? 'unknown' : 'verified';
-  if (result.status !== 'verified') result.guidance = !apiKey
+  const allStatuses = [...result.senders, ...result.replyTo];
+  result.status = allStatuses.some(item => item.status === 'unverified')
+    ? 'unverified'
+    : allStatuses.every(item => item.status === 'verified')
+      ? 'verified'
+      : 'unknown';
+  if (result.status !== 'verified') result.guidance = pluginGuidance ?? (!apiKey
     ? 'Sender verification needs the application’s exact SendGrid credential through its private deploy inputs, or a verified connection whose key matches the observed runtime. Do not paste the key into chat.'
-    : 'Hypervibe requires both From and Reply-To to match an exact authenticated domain or verified single sender in the application’s SendGrid account. Unknown means values or read permissions were insufficient; it is not verification. A sending-only key may be valid while identity reads remain unknown; do not widen its permissions for this check. Configure sender authorization through reviewed email desired state before treating app email as ready.';
+    : 'Hypervibe requires both From and Reply-To to match an exact authenticated domain or verified single sender in the application’s SendGrid account. Unknown means values or read permissions were insufficient; it is not verification. A sending-only key may be valid while identity reads remain unknown; do not widen its permissions for this check. Configure sender authorization through reviewed email desired state before treating app email as ready.');
   if (result.dns && result.dns.status !== 'configured') {
     result.guidance = [result.guidance, result.dns.guidance].filter(Boolean).join(' ');
   }

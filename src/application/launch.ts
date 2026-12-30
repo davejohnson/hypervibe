@@ -29,6 +29,8 @@ import { getPluginConnectHandler } from '../plugin/registry.js';
 import { createPluginConnectContext } from '../plugin/runtime-context.js';
 import { environmentUsesCloudflare, missingCloudflarePluginMessage } from '../domain/plan/cloudflare-plugin.contract.js';
 import { hasActiveCloudflareIntegration } from '../domain/registry/cloudflare-integration.registry.js';
+import { missingSendGridPluginMessage, sendgridUsageReasonsForEnvironment } from '../domain/plan/sendgrid-plugin.contract.js';
+import { hasActiveSendGridIntegration } from '../domain/registry/sendgrid-integration.registry.js';
 import { firstProviderSpecValidationFailure } from '../domain/services/provider-spec-validation.js';
 import type { CommandContext } from './context.js';
 import { buildTokenKey, collectOutsideKeys, type CollectResult } from './engine-secrets.js';
@@ -262,6 +264,10 @@ async function runLaunch(ctx: CommandContext, params: {
   if (validation) return { status: 'blocked', message: validation.message, details: validation.details };
   if (environmentUsesCloudflare(environmentSpec, existing) && !hasActiveCloudflareIntegration()) {
     return { status: 'blocked', message: missingCloudflarePluginMessage('Launching an environment with Cloudflare') };
+  }
+  const sendgridReasons = sendgridUsageReasonsForEnvironment(environmentSpec, existing);
+  if (sendgridReasons.some((reason) => reason !== 'runtime_api_key') && !hasActiveSendGridIntegration()) {
+    return { status: 'blocked', message: missingSendGridPluginMessage('Launching an environment with SendGrid') };
   }
 
   if (params.confirmActions?.length && !params.planId) {

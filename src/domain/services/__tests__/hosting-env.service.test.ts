@@ -9,12 +9,14 @@ import { ServiceRepository } from '../../../adapters/db/repositories/service.rep
 import { ConnectionRepository } from '../../../adapters/db/repositories/connection.repository.js';
 import { getSecretStore } from '../../../adapters/secrets/secret-store.js';
 import { adapterFactory } from '../../../domain/services/adapter.factory.js';
-import { assessSendGridScopes } from '../../../adapters/providers/sendgrid/sendgrid.adapter.js';
+import { assessSendGridScopes } from '../../plan/sendgrid-plugin.contract.js';
+import { resolveSendGridTransportThroughRegistry } from '../../registry/sendgrid-integration.registry.js';
+import '../../../adapters/providers/sendgrid/builtin-bridge.js';
 import type { Environment } from '../../../domain/entities/environment.entity.js';
 import type { Service } from '../../../domain/entities/service.entity.js';
 import type { IHostingAdapter } from '../../../domain/ports/hosting.port.js';
 import type { IProviderEnvironmentVariablesAdapter } from '../../../domain/ports/provider-env-vars.port.js';
-import { getSendGridAdapter, sendGridSetupReady, sendGridPermissionPayload } from '../sendgrid-ops.service.js';
+import { sendGridSetupReady, sendGridPermissionPayload } from '../sendgrid-ops.service.js';
 import { getProjectScopeHints } from '../project-scope.js';
 import {
   readHostingEnvVars,
@@ -181,9 +183,9 @@ describe('hosting env var tools', () => {
     const { setEnvCalls } = stubCloudRunHostingAdapter();
     stubSendGridScopes(sendGridSetupScopes);
 
-    const sg = getSendGridAdapter(getProjectScopeHints(project));
+    const sg = await resolveSendGridTransportThroughRegistry(getProjectScopeHints(project));
     if ('error' in sg) throw new Error(sg.error);
-    const permissions = assessSendGridScopes(await sg.adapter.getScopes());
+    const permissions = assessSendGridScopes(await sg.transport.getScopes());
     expect(sendGridSetupReady(permissions)).toBe(true);
 
     const connection = new ConnectionRepository().findByProvider('sendgrid')!;
@@ -251,9 +253,9 @@ describe('hosting env var tools', () => {
     const { setEnvCalls } = stubCloudRunHostingAdapter();
     stubSendGridScopes(sendGridSetupScopes);
 
-    const sg = getSendGridAdapter(getProjectScopeHints(project));
+    const sg = await resolveSendGridTransportThroughRegistry(getProjectScopeHints(project));
     if ('error' in sg) throw new Error(sg.error);
-    const permissions = assessSendGridScopes(await sg.adapter.getScopes());
+    const permissions = assessSendGridScopes(await sg.transport.getScopes());
     expect(sendGridSetupReady(permissions)).toBe(true);
 
     const updatedEnvironment = new EnvironmentRepository().findByProjectAndName(project.id, 'production')!;
@@ -299,9 +301,9 @@ describe('hosting env var tools', () => {
     const { setEnvCalls } = stubCloudRunHostingAdapter();
     stubSendGridScopes(['mail.send']);
 
-    const sg = getSendGridAdapter(getProjectScopeHints(project));
+    const sg = await resolveSendGridTransportThroughRegistry(getProjectScopeHints(project));
     if ('error' in sg) throw new Error(sg.error);
-    const permissions = assessSendGridScopes(await sg.adapter.getScopes());
+    const permissions = assessSendGridScopes(await sg.transport.getScopes());
     const payload = sendGridPermissionPayload(permissions);
 
     expect(sendGridSetupReady(permissions)).toBe(false);
@@ -320,9 +322,9 @@ describe('hosting env var tools', () => {
     stubCloudRunHostingAdapter();
     stubSendGridScopes(['mail.send', 'user.email.read', 'user.email.create', 'user.email.update']);
 
-    const sg = getSendGridAdapter(getProjectScopeHints(project));
+    const sg = await resolveSendGridTransportThroughRegistry(getProjectScopeHints(project));
     if ('error' in sg) throw new Error(sg.error);
-    const permissions = assessSendGridScopes(await sg.adapter.getScopes());
+    const permissions = assessSendGridScopes(await sg.transport.getScopes());
     const payload = sendGridPermissionPayload(permissions);
 
     expect(sendGridSetupReady(permissions)).toBe(true);
@@ -337,9 +339,9 @@ describe('hosting env var tools', () => {
     // Twilio documents domain-authentication scopes independently of mail.send.
     stubSendGridScopes(['whitelabel.read', 'whitelabel.create', 'whitelabel.update']);
 
-    const sg = getSendGridAdapter(getProjectScopeHints(project));
+    const sg = await resolveSendGridTransportThroughRegistry(getProjectScopeHints(project));
     if ('error' in sg) throw new Error(sg.error);
-    const permissions = assessSendGridScopes(await sg.adapter.getScopes());
+    const permissions = assessSendGridScopes(await sg.transport.getScopes());
     const payload = sendGridPermissionPayload(permissions, requireWebhook);
 
     expect(payload).toMatchObject({ setupReady: !requireWebhook, hasMailSend: false });

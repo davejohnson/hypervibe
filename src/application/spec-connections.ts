@@ -11,6 +11,11 @@ import {
   cloudflareConnectionRequirementsForEnvironment,
   missingCloudflarePluginMessage,
 } from '../domain/plan/cloudflare-plugin.contract.js';
+import { hasActiveSendGridIntegration } from '../domain/registry/sendgrid-integration.registry.js';
+import {
+  missingSendGridPluginMessage,
+  sendgridUsageReasonsForEnvironment,
+} from '../domain/plan/sendgrid-plugin.contract.js';
 import { hasActiveIosIntegration } from '../domain/registry/ios-integration.registry.js';
 import { missingAppStorePluginMessage } from '../domain/plan/ios-action.contract.js';
 import { providerRegistry } from '../domain/registry/provider.registry.js';
@@ -94,7 +99,13 @@ export function requiredConnectionChecklist(ctx: CommandContext, spec: ProjectSp
     for (const req of cloudflareConnectionRequirementsForEnvironment(envSpec, trackedEnv)) {
       add('cloudflare', envName, req.reason, req.scopeHints, false, req.exactScope);
     }
-    if (hasSendGridEmail(envSpec.email)) add('sendgrid', envName, 'transactional email');
+    const sendgridReasons = sendgridUsageReasonsForEnvironment(envSpec, trackedEnv);
+    if (
+      hasSendGridEmail(envSpec.email)
+      || (sendgridReasons.includes('persisted_email_binding') && !hasActiveSendGridIntegration())
+    ) {
+      add('sendgrid', envName, 'transactional email');
+    }
     if (envSpec.deploy?.strategy === 'branch' && envSpec.deploy.trigger !== 'native' && devops?.ci) {
       const registration = devOpsProviderRegistry.ciProvider(devops.ci.provider);
       const packagePull = needsGitHubImageKey(envSpec, devops.ci.provider);
@@ -135,6 +146,15 @@ export function requiredConnectionChecklist(ctx: CommandContext, spec: ProjectSp
           ...(entry.scopeHints[0] ? { scope: entry.scopeHints[0] } : {}),
           ...summarizeUses(entry.uses),
           guidance: missingCloudflarePluginMessage(),
+        }];
+      }
+      if (entry.provider === 'sendgrid' && !hasActiveSendGridIntegration()) {
+        return [{
+          provider: entry.provider,
+          status: 'plugin_missing',
+          ...(entry.scopeHints[0] ? { scope: entry.scopeHints[0] } : {}),
+          ...summarizeUses(entry.uses),
+          guidance: missingSendGridPluginMessage(),
         }];
       }
       const connectionProviders = providerRegistry.connectionProviders(entry.provider);

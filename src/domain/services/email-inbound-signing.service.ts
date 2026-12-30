@@ -1,4 +1,5 @@
-import type { SendGridAdapter, SendGridInboundParseWebhook, SendGridInboundSecurityPolicy } from '../../adapters/providers/sendgrid/sendgrid.adapter.js';
+import type { SendGridInboundParseWebhook, SendGridInboundSecurityPolicy } from '../plan/sendgrid-plugin.contract.js';
+import type { SendGridTransport } from '../registry/sendgrid-integration.registry.js';
 import { EnvironmentRepository } from '../../adapters/db/repositories/environment.repository.js';
 import { ServiceRepository } from '../../adapters/db/repositories/service.repository.js';
 import type { Environment } from '../entities/environment.entity.js';
@@ -32,7 +33,7 @@ function hostingIdentity(environment: Environment | null, service: string | unde
     service, serviceId: target?.serviceId, jobName: target?.jobName, url: target?.url}));
 }
 /** Missing association/signature fields are unknown, never evidence of an unsigned route. */
-export async function observeInboundSigning(adapter: SendGridAdapter, hostname: string, observedRoute?: SendGridInboundParseWebhook): Promise<InboundSigningState> {
+export async function observeInboundSigning(adapter: SendGridTransport, hostname: string, observedRoute?: SendGridInboundParseWebhook): Promise<InboundSigningState> {
   try {
     const route = observedRoute ?? await adapter.getInboundParseWebhook(hostname);
     if (route.hostname.toLowerCase() !== hostname.toLowerCase()) return { status: 'unknown' };
@@ -129,7 +130,7 @@ function rolloutEvidence(data: Record<string, unknown>, service: string): Record
 
 export async function applyInboundSigningKey(params: {
   project: Project; environment: Environment; spec: EnvironmentSpec; action: PlanAction;
-  adapter: SendGridAdapter; confirmedActionIds?: ReadonlySet<string>;
+  adapter: SendGridTransport; confirmedActionIds?: ReadonlySet<string>;
 }): Promise<ActionResult> {
   if (params.action.type === 'noop') return {success: true, message: 'No inbound signing mutation requested'};
   const blocked = (message: string): ActionResult => ({success: false, status: 'blocked', message});

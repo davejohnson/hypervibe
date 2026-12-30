@@ -6,7 +6,8 @@ import { dnsHostnameSchema } from '../domain/spec/dns.schema.js';
 import { desiredDomainServiceName } from '../domain/services/domain-attach-policy.js';
 import { observeEngineDomainOrigin } from '../domain/services/domain-target.service.js';
 import { getProjectScopeHints } from '../domain/services/project-scope.js';
-import { getSendGridAdapter } from '../domain/services/sendgrid-ops.service.js';
+import { missingSendGridPluginMessage } from '../domain/plan/sendgrid-plugin.contract.js';
+import { resolveSendGridTransportThroughRegistry } from '../domain/registry/sendgrid-integration.registry.js';
 import { serviceBindingFor } from '../domain/services/spec.service.js';
 
 const receiver = z.object({ hostname: dnsHostnameSchema, service: z.string().min(1),
@@ -33,9 +34,17 @@ export async function migrationInboundHandoff(project: Project, source: Environm
   const hostname = inbox.hostname.toLowerCase();
   let actual: URL;
   try {
-    const sendgrid = getSendGridAdapter([sourceSpec.domain ?? domain, ...getProjectScopeHints(project)]);
-    if ('error' in sendgrid) throw new Error();
-    actual = new URL((await sendgrid.adapter.getInboundParseWebhook(hostname)).url);
+    const sendgrid = await resolveSendGridTransportThroughRegistry(
+      [sourceSpec.domain ?? domain, ...getProjectScopeHints(project)],
+      { purpose: 'Inspecting SendGrid Inbound Parse routes' }
+    );
+    if ('error' in sendgrid) {
+      if (sendgrid.pluginMissing) {
+        return { state: 'blocked', problem: missingSendGridPluginMessage('Inspecting SendGrid Inbound Parse routes') };
+      }
+      return { state: 'blocked', problem: `Verify SendGrid read access and the current Inbound Parse destination for @${hostname} before cutover.` };
+    }
+    actual = new URL((await sendgrid.transport.getInboundParseWebhook(hostname)).url);
   } catch {
     return { state: 'blocked', problem: `Verify SendGrid read access and the current Inbound Parse destination for @${hostname} before cutover.` };
   }
