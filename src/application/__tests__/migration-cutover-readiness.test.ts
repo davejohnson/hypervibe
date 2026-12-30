@@ -16,14 +16,20 @@ import * as domainTarget from '../../domain/services/domain-target.service.js';
 import * as transfer from '../migration-transfer-gcp.js';
 import * as bucketEvidence from '../cloud-bucket-backups.js';
 import { selectMigrationBuckets } from '../migration-storage.js';
+import {
+  registerCloudflarePluginForTest,
+  unregisterCloudflarePluginForTest,
+} from '../../test/cloudflare-plugin-fixture.js';
 
 let directory: string;
-beforeEach(() => {
+beforeEach(async () => {
   directory = mkdtempSync(path.join(tmpdir(), 'hv-cutover-readiness-'));
   SqliteAdapter.resetInstance();
   SqliteAdapter.getInstance(path.join(directory, 'state.db')).migrate();
+  await registerCloudflarePluginForTest();
 });
 afterEach(() => {
+  unregisterCloudflarePluginForTest();
   vi.restoreAllMocks();
   SqliteAdapter.resetInstance();
   rmSync(directory, { recursive: true, force: true });

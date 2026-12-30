@@ -5,7 +5,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import { SqliteAdapter } from '../../adapters/db/sqlite.adapter.js';
 import { resolveDnsConnection } from '../../adapters/dns-observation/connections.js';
-import { registerBuiltinCloudflareBridge } from '../../adapters/providers/cloudflare/builtin-bridge.js';
+import {
+  registerCloudflarePluginForTest,
+  unregisterCloudflarePluginForTest,
+} from '../../test/cloudflare-plugin-fixture.js';
 import {
   AUTHORITATIVE_CLOUDFLARE_PROVIDER_PIN,
   CLOUDFLARE_PLUGIN_PACKAGE,
@@ -17,7 +20,7 @@ import {
   resolveCloudflareEmailSessionThroughRegistry,
   type CloudflareEdgeTransport,
 } from '../../domain/registry/cloudflare-integration.registry.js';
-import { providerRegistry, type RegisteredProvider } from '../../domain/registry/provider.registry.js';
+import { providerRegistry } from '../../domain/registry/provider.registry.js';
 import { resolveCloudflareEmailContext } from '../../domain/services/email-routing.service.js';
 import { observeEnvironmentMaintenance } from '../../domain/services/environment-maintenance.service.js';
 import { MAINTENANCE_OPERATIONS } from '../../domain/services/maintenance-plan.service.js';
@@ -38,28 +41,21 @@ const ZONE_ID = 'a'.repeat(32);
 const ACCOUNT_ID = 'b'.repeat(32);
 
 let directory: string;
-let savedBuiltinProvider: RegisteredProvider | undefined;
 
-beforeEach(() => {
+beforeEach(async () => {
   directory = fs.mkdtempSync(path.join(os.tmpdir(), 'hv-cf-transports-bridge-'));
   vi.stubEnv('HYPERVIBE_DATA_DIR', directory);
   vi.stubEnv('HYPERVIBE_DISABLE_REPO_SPEC', '1');
   SqliteAdapter.resetInstance();
   SqliteAdapter.getInstance(path.join(directory, 'state.db')).migrate();
   resetPlugins();
-  if (!savedBuiltinProvider) savedBuiltinProvider = providerRegistry.get('cloudflare');
-  if (savedBuiltinProvider && !providerRegistry.has('cloudflare')) {
-    providerRegistry.register(savedBuiltinProvider);
-  }
-  registerBuiltinCloudflareBridge();
+  registerBuiltinCloudflareIntegration(undefined);
+  await registerCloudflarePluginForTest();
 });
 
 afterEach(() => {
   resetPlugins();
-  if (savedBuiltinProvider && !providerRegistry.has('cloudflare')) {
-    providerRegistry.register(savedBuiltinProvider);
-  }
-  registerBuiltinCloudflareBridge();
+  registerBuiltinCloudflareIntegration(undefined);
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
   vi.unstubAllEnvs();
@@ -68,6 +64,7 @@ afterEach(() => {
 });
 
 function suspendBuiltinCloudflare(): void {
+  unregisterCloudflarePluginForTest();
   registerBuiltinCloudflareIntegration(undefined);
   if (providerRegistry.has('cloudflare')) providerRegistry.unregister('cloudflare');
 }

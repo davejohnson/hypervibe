@@ -200,8 +200,9 @@ struct CurrentCoreStatusContractTests {
 
         let cloudflareUpgradeNeeds = try HypervibeResponseMapper.decodeConnectionNeeds(refreshFixture("cloudflareUpgradeNeeds"))
         let cloudflareNeed = try #require(cloudflareUpgradeNeeds.first { $0.provider == "cloudflare" })
-        #expect(cloudflareNeed.status == .verified)
+        #expect(cloudflareNeed.status == .pluginMissing)
         #expect(cloudflareNeed.scope == "example.com")
+        #expect(cloudflareNeed.guidance?.contains("hypervibe plugin add @hypervibe/plugin-cloudflare") == true)
     }
 
     @Test

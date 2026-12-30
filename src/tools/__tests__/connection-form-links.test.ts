@@ -1,6 +1,10 @@
-import { beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { ProjectRepository } from '../../adapters/db/repositories/project.repository.js';
 import { createServer } from '../../server.js';
+import {
+  registerCloudflarePluginForTest,
+  unregisterCloudflarePluginForTest,
+} from '../../test/cloudflare-plugin-fixture.js';
 import { connectionSetupUrl, CLOUDFLARE_TOKEN_URLS } from '../../domain/services/connection-guidance.js';
 import { connectToolClient, setupToolDatabase } from './tool-client.js';
 import { parseToolEnvelope } from './tool-result.js';
@@ -11,7 +15,13 @@ import { cloudflareRegistrarCredentialRequirement } from '../../domain/services/
 import { ConnectionRepository } from '../../adapters/db/repositories/connection.repository.js';
 import { getSecretStore } from '../../adapters/secrets/secret-store.js';
 
-beforeEach(setupToolDatabase);
+beforeEach(async () => {
+  setupToolDatabase();
+  await registerCloudflarePluginForTest();
+});
+afterEach(() => {
+  unregisterCloudflarePluginForTest();
+});
 
 async function withClient(run: (tools: Awaited<ReturnType<typeof connectToolClient>>) => Promise<void>) {
   const tools = await connectToolClient(createServer(), 'form-link-contract');

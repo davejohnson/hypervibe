@@ -41,6 +41,7 @@ export interface HypervibePluginSdk {
   definePlugin: (plugin: HypervibePlugin) => HypervibePlugin;
   escapeHtml: (value: string) => string;
   contextRows: (context: ConnectContext) => Array<[string, string]>;
+  dnsZoneScopeForDomain?: (domain: string) => string;
 }
 
 export type HypervibePluginExport = HypervibePlugin | ((sdk: HypervibePluginSdk) => HypervibePlugin);
@@ -124,6 +125,7 @@ export interface PluginConnectContext extends PluginReadContext {
   servePastePage(params: {
     provider: string;
     scope: string;
+    setupScope?: string;
     context?: Partial<ConnectContext>;
     requiredCredentialKeys?: string[];
     spec: PastePageSpec;

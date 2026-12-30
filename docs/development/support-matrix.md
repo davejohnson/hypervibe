@@ -16,8 +16,10 @@ Update this page in the same change that adds, removes or newly blocks a capabil
 Hypervibe takes an app from prompt to a running website and mobile app on Google
 Cloud, AWS or Azure through the managed OpenTofu engine, and then operates it:
 runtime secrets, backups and tested restores, CI, promotion and
-rollback, domains, and the common outside services an app needs (Stripe,
-SendGrid, Cloudflare, GitHub, App Store Connect).
+rollback, native DNS (Cloud DNS, Route 53, Azure DNS), and common outside
+services (Stripe, SendGrid, GitHub built in; Cloudflare and App Store Connect
+via opt-in plugins `@hypervibe/plugin-cloudflare` and
+`@hypervibe/plugin-appstoreconnect`).
 
 SendGrid Email Logs has a dated read-only receipt for one account search and
 one exact-message timeline. Environment attribution and other account scopes

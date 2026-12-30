@@ -27,9 +27,6 @@
     "src/domain/services/cloud-prepare.execute.ts -> src/adapters/providers/gcp/google-browser-signin",
     "src/domain/services/cloud-prepare.execute.ts -> src/adapters/providers/gcp/tofu/gcp-setup.backend",
     "src/domain/services/cloud-prepare.execute.ts -> src/adapters/secrets/secret-store",
-    "src/domain/services/cloudflare-ops.service.ts -> src/adapters/db/repositories/connection.repository",
-    "src/domain/services/cloudflare-ops.service.ts -> src/adapters/providers/cloudflare/cloudflare.adapter",
-    "src/domain/services/cloudflare-ops.service.ts -> src/adapters/secrets/secret-store",
     "src/domain/services/connection-ops.service.ts -> src/adapters/db/repositories/audit.repository",
     "src/domain/services/connection-ops.service.ts -> src/adapters/db/repositories/connection.repository",
     "src/domain/services/connection-ops.service.ts -> src/adapters/secrets/secret-store",
@@ -143,6 +140,7 @@
     "src/domain/services/import.service.ts -> src/adapters/providers/railway/railway.adapter"
   ],
   "core-imports-appstoreconnect": [],
+  "core-imports-cloudflare": [],
   "engine-name-branch": [],
   "cloud-api-outside-adapters": [
     "src/domain/services/cloud-prepare.execute.ts -> googleapis.com",

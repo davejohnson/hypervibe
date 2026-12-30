@@ -14,7 +14,11 @@ import { ServiceRepository } from '../../adapters/db/repositories/service.reposi
 import { getSecretStore } from '../../adapters/secrets/secret-store.js';
 import { GitHubAdapter } from '../../adapters/providers/github/github.adapter.js';
 import { SendGridAdapter } from '../../adapters/providers/sendgrid/sendgrid.adapter.js';
-import { CloudflareAdapter } from '../../adapters/providers/cloudflare/cloudflare.adapter.js';
+import {
+  registerCloudflarePluginForTest,
+  unregisterCloudflarePluginForTest,
+  type CloudflarePluginModule,
+} from '../../test/cloudflare-plugin-fixture.js';
 import { PlanService } from '../../domain/plan/plan.service.js';
 import { hashEnvValue, type ObservedState } from '../../domain/ports/observe.port.js';
 import { SpecStore } from '../../domain/spec/spec.store.js';
@@ -32,15 +36,18 @@ function sha256(value: string): string {
 }
 
 let tempDir: string;
+let cloudflarePlugin: CloudflarePluginModule;
 
-beforeEach(() => {
+beforeEach(async () => {
   SqliteAdapter.resetInstance();
   tempDir = mkdtempSync(path.join(tmpdir(), 'hv-legacy-railway-upgrade-'));
   SqliteAdapter.getInstance(path.join(tempDir, 'test.db')).migrate();
   vi.stubEnv('HYPERVIBE_DISABLE_REPO_SPEC', '1');
+  cloudflarePlugin = await registerCloudflarePluginForTest();
 });
 
 afterEach(() => {
+  unregisterCloudflarePluginForTest();
   vi.restoreAllMocks();
   vi.unstubAllEnvs();
   SqliteAdapter.resetInstance();
@@ -262,10 +269,10 @@ function mockHealthyLegacyIntegrations(
       dns: { dkim1: { host: 's1._domainkey.legacy-app.example.com', type: 'cname', data: 's1.domainkey.u2.wl.sendgrid.net', valid: true } },
     },
   ]);
-  vi.spyOn(CloudflareAdapter.prototype, 'listZones').mockResolvedValue([
+  vi.spyOn(cloudflarePlugin.CloudflareAdapter.prototype, 'listZones').mockResolvedValue([
     { id: 'cf-zone-1', name: 'legacy-app.example.com', status: 'active', paused: false, type: 'full', name_servers: ['ns1.cloudflare.com'] },
   ]);
-  vi.spyOn(CloudflareAdapter.prototype, 'listDnsRecords').mockResolvedValue([
+  vi.spyOn(cloudflarePlugin.CloudflareAdapter.prototype, 'listDnsRecords').mockResolvedValue([
     { id: 'cf-rec-1', zone_id: 'cf-zone-1', type: 'CNAME', name: 's1._domainkey.staging.legacy-app.example.com', content: 's1.domainkey.u1.wl.sendgrid.net', proxied: false, proxiable: false, ttl: 1, created_on: '2026-08-05T23:00:00Z', modified_on: '2026-08-05T23:00:00Z' },
     { id: 'cf-rec-2', zone_id: 'cf-zone-1', type: 'CNAME', name: 's1._domainkey.legacy-app.example.com', content: 's1.domainkey.u2.wl.sendgrid.net', proxied: false, proxiable: false, ttl: 1, created_on: '2026-08-05T23:00:00Z', modified_on: '2026-08-05T23:00:00Z' },
   ]);

@@ -4,11 +4,11 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import { SqliteAdapter } from '../../../adapters/db/sqlite.adapter.js';
-import { registerBuiltinCloudflareBridge } from '../../../adapters/providers/cloudflare/builtin-bridge.js';
 import {
-  CloudflareAdapter,
-  RegistrarPurchaseRejected,
-} from '../../../adapters/providers/cloudflare/cloudflare.adapter.js';
+  registerCloudflarePluginForTest,
+  unregisterCloudflarePluginForTest,
+  type CloudflarePluginModule,
+} from '../../../test/cloudflare-plugin-fixture.js';
 import { createCommandContext } from '../../../application/context.js';
 import '../../../application/providers.js';
 import {
@@ -20,7 +20,7 @@ import {
   registerBuiltinCloudflareIntegration,
   type CloudflareRegistrarTransport,
 } from '../../registry/cloudflare-integration.registry.js';
-import { providerRegistry, type RegisteredProvider } from '../../registry/provider.registry.js';
+import { providerRegistry } from '../../registry/provider.registry.js';
 import { environmentSpecSchema } from '../../spec/spec.schema.js';
 import { definePlugin, registerPlugin, resetPlugins } from '../../../plugin/index.js';
 import {
@@ -31,28 +31,22 @@ import {
 const ACCOUNT_ID = 'b'.repeat(32);
 
 let directory: string;
-let savedBuiltinProvider: RegisteredProvider | undefined;
+let cloudflarePlugin: CloudflarePluginModule;
 
-beforeEach(() => {
+beforeEach(async () => {
   directory = fs.mkdtempSync(path.join(os.tmpdir(), 'hv-cf-registrar-bridge-'));
   vi.stubEnv('HYPERVIBE_DATA_DIR', directory);
   vi.stubEnv('HYPERVIBE_DISABLE_REPO_SPEC', '1');
   SqliteAdapter.resetInstance();
   SqliteAdapter.getInstance(path.join(directory, 'state.db')).migrate();
   resetPlugins();
-  if (!savedBuiltinProvider) savedBuiltinProvider = providerRegistry.get('cloudflare');
-  if (savedBuiltinProvider && !providerRegistry.has('cloudflare')) {
-    providerRegistry.register(savedBuiltinProvider);
-  }
-  registerBuiltinCloudflareBridge();
+  registerBuiltinCloudflareIntegration(undefined);
+  cloudflarePlugin = await registerCloudflarePluginForTest();
 });
 
 afterEach(() => {
   resetPlugins();
-  if (savedBuiltinProvider && !providerRegistry.has('cloudflare')) {
-    providerRegistry.register(savedBuiltinProvider);
-  }
-  registerBuiltinCloudflareBridge();
+  registerBuiltinCloudflareIntegration(undefined);
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
   vi.unstubAllEnvs();
@@ -61,6 +55,7 @@ afterEach(() => {
 });
 
 function suspendBuiltinCloudflare(): void {
+  unregisterCloudflarePluginForTest();
   registerBuiltinCloudflareIntegration(undefined);
   if (providerRegistry.has('cloudflare')) providerRegistry.unregister('cloudflare');
 }
@@ -93,6 +88,7 @@ describe('Cloudflare PR 4 Registrar bridge and purchase safeguards', () => {
     });
     ctx.repos.connections.updateStatus(conn.id, 'verified');
 
+    const { CloudflareAdapter, RegistrarPurchaseRejected } = cloudflarePlugin;
     vi.spyOn(CloudflareAdapter.prototype, 'resolveAccountId').mockResolvedValue(ACCOUNT_ID);
     vi.spyOn(CloudflareAdapter.prototype, 'checkRegistrarDomains').mockResolvedValue([standardCandidate]);
     const createSpy = vi.spyOn(CloudflareAdapter.prototype, 'createRegistrarRegistration')

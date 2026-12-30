@@ -2,8 +2,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { environmentSpecSchema } from '../../domain/spec/spec.schema.js';
 import { resolveDnsPolicy } from '../../domain/services/dns-policy.service.js';
 import { providerDnsRecordShouldBeProxied } from '../../domain/services/domain-dns-records.js';
-import { CloudflareAdapter } from '../../adapters/providers/cloudflare/cloudflare.adapter.js';
-import * as cloudflareOps from '../../domain/services/cloudflare-ops.service.js';
+import { loadCloudflarePluginModule } from '../../test/cloudflare-plugin-fixture.js';
+import { registerBuiltinCloudflareIntegration } from '../../domain/registry/cloudflare-integration.registry.js';
 import { observeCloudflareWebDomainDrift } from '../cloudflare-domain-drift.js';
 import type { Environment } from '../../domain/entities/environment.entity.js';
 
@@ -13,6 +13,7 @@ const cloudflareDns = {
 };
 
 afterEach(() => {
+  registerBuiltinCloudflareIntegration(undefined);
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
@@ -59,6 +60,7 @@ describe('Cloudflare managed web domain proxy defaults and drift checks (#1222)'
   });
 
   it('inspects live Cloudflare proxy status and zone SSL/TLS mode via CloudflareAdapter', async () => {
+    const { CloudflareAdapter } = await loadCloudflarePluginModule();
     const adapter = new CloudflareAdapter();
     adapter.connect({ apiToken: 'cf-test-token' });
 
@@ -112,20 +114,18 @@ describe('Cloudflare managed web domain proxy defaults and drift checks (#1222)'
   });
 
   it('surfaces actionable unproxied and SSL/TLS drift warnings for managed Cloudflare domains across clouds', async () => {
-    const inspectWebDomainProxyAndSsl = vi.fn().mockResolvedValue({
+    const observeWebDomainPosture = vi.fn().mockResolvedValue({
       hostname: 'app.example.com',
       zoneId: 'a'.repeat(32),
       zoneName: 'example.com',
-      accountId: 'b'.repeat(32),
       dnsUrl: 'https://dash.cloudflare.com/b/example.com/dns/records',
       sslUrl: 'https://dash.cloudflare.com/b/example.com/ssl-tls',
-      trafficRecords: [{ id: 'rec-1', name: 'app.example.com', type: 'CNAME', content: 'd123.cloudfront.net', proxied: false }],
       proxied: false,
       sslMode: 'flexible' as const,
     });
-    vi.spyOn(cloudflareOps, 'getCloudflareAdapter').mockReturnValue({
-      adapter: { inspectWebDomainProxyAndSsl } as unknown as CloudflareAdapter,
-      scope: 'example.com',
+    registerBuiltinCloudflareIntegration({
+      owner: 'test:cloudflare',
+      observeWebDomainPosture,
     });
 
     const awsEnvSpec = environmentSpecSchema.parse({
@@ -170,8 +170,12 @@ describe('Cloudflare managed web domain proxy defaults and drift checks (#1222)'
       domain: 'app.example.com',
       dns: { ...cloudflareDns, connectionScope: 'org/repo', policy: { proxy: 'on' } },
     });
-    const getAdapterSpy = vi.spyOn(cloudflareOps, 'getCloudflareAdapter').mockImplementation(() => {
+    const observeFailureSpy = vi.fn().mockImplementation(async () => {
       throw new Error('corrupt key');
+    });
+    registerBuiltinCloudflareIntegration({
+      owner: 'test:cloudflare',
+      observeWebDomainPosture: observeFailureSpy,
     });
     const failedDrift = await observeCloudflareWebDomainDrift({ environmentSpec: scopedSpec });
     expect(failedDrift.checks).toEqual([]);
@@ -184,6 +188,9 @@ describe('Cloudflare managed web domain proxy defaults and drift checks (#1222)'
       provider: 'cloudflare',
       operation: 'observe_domain_drift',
     });
-    expect(getAdapterSpy).toHaveBeenCalledWith('org/repo');
+    expect(observeFailureSpy).toHaveBeenCalledWith(expect.objectContaining({
+      hostname: 'app.example.com',
+      connectionScope: 'org/repo',
+    }));
   });
 });

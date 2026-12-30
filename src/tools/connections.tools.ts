@@ -22,7 +22,7 @@ import {
 } from '../domain/registry/provider.registry.js';
 import { secretManagerRegistry } from '../domain/registry/secretmanager.registry.js';
 import { SpecStore } from '../domain/spec/spec.store.js';
-import { connectCloudflareInBrowser, connectProviderKeyInBrowser } from '../application/local-connect-page.js';
+import { connectProviderKeyInBrowser } from '../application/local-connect-page.js';
 import {
   CLOUDFLARE_PLUGIN_PACKAGE,
   missingCloudflarePluginMessage,
@@ -601,21 +601,7 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
             hint: msg,
           });
         }
-        if (provider !== 'cloudflare' || !scope?.trim()) {
-          return commandError('VALIDATION', `action="connect" supports provider="github" (browser sign-in, or role="packageReadToken" for the package key page), ${keyPages.map((page) => `provider="${page.provider}"`).join(' or ')} (a page that takes the key), provider="cloudflare" with scope set to the domain to manage, provider="openai" or provider="anthropic" (one-click keyless OIDC setup), and provider="aws" or provider="azure".`, { next: ['hv_connections'] });
-        }
-        const { project: contextProject } = await resolveGuidanceContext().catch(() => ({ project: undefined }));
-        const repository = contextProject?.gitRemoteUrl ? parseGitHubRepoFromRemote(contextProject.gitRemoteUrl) : undefined;
-        const result = await connectCloudflareInBrowser({ domain: scope, context: {
-          ...(contextProject?.name ? { project: contextProject.name } : {}), ...(repository ? { repository } : {}),
-          ...(environment ? { environment } : {}), ...(purpose ? { purpose } : {}),
-        } });
-        return result.status === 'connected'
-          ? commandSuccess(result, { next: ['hv_launch', 'hv_plan'] })
-          : commandSuccess(result, {
-            hint: result.url ? 'Share the private page link. Call action="connect" again after the user finishes.' : result.message,
-            next: ['hv_connections'],
-          });
+        return commandError('VALIDATION', `action="connect" supports provider="github" (browser sign-in, or role="packageReadToken" for the package key page), ${keyPages.map((page) => `provider="${page.provider}"`).join(' or ')} (a page that takes the key), provider="openai" or provider="anthropic" (one-click keyless OIDC setup), provider="aws" or provider="azure", and installed plugin providers with a connect flow (such as provider="cloudflare" with scope set to the domain).`, { next: ['hv_connections'] });
       }
       // Re-read live provider registrations so removing a plugin while the server is
       // running immediately fails closed instead of hitting stale metadata.

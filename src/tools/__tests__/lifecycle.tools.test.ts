@@ -20,7 +20,11 @@ import { getSecretStore } from '../../adapters/secrets/secret-store.js';
 import { RailwayAdapter, type RailwayProjectDetails } from '../../adapters/providers/railway/railway.adapter.js';
 import { CloudRunAdapter } from '../../adapters/providers/gcp/cloudrun.adapter.js';
 import { CloudSqlAdapter } from '../../adapters/providers/gcp/cloudsql.adapter.js';
-import { CloudflareAdapter } from '../../adapters/providers/cloudflare/cloudflare.adapter.js';
+import {
+  registerCloudflarePluginForTest,
+  unregisterCloudflarePluginForTest,
+  type CloudflarePluginModule,
+} from '../../test/cloudflare-plugin-fixture.js';
 import { GitHubAdapter } from '../../adapters/providers/github/github.adapter.js';
 import { AzurePostgresAdapter } from '../../adapters/providers/azure/azure-postgres.adapter.js';
 import type { ObservedService, ObservedState } from '../../domain/ports/observe.port.js';
@@ -93,14 +97,17 @@ providerRegistry.register({
 });
 
 let tempDir: string;
+let cloudflarePlugin: CloudflarePluginModule;
 
-beforeEach(() => {
+beforeEach(async () => {
   SqliteAdapter.resetInstance();
   tempDir = mkdtempSync(path.join(tmpdir(), 'hypervibe-lifecycle-tools-'));
   SqliteAdapter.getInstance(path.join(tempDir, 'test.db')).migrate();
+  cloudflarePlugin = await registerCloudflarePluginForTest();
 });
 
 afterEach(() => {
+  unregisterCloudflarePluginForTest();
   vi.restoreAllMocks();
   SqliteAdapter.resetInstance();
   rmSync(tempDir, { recursive: true, force: true });
@@ -1737,8 +1744,8 @@ describe('hv_inspect / hv_import', () => {
       credentialsEncrypted: getSecretStore().encryptObject({ apiToken: 'cf-token' }),
     });
     repository.updateStatus(connection.id, 'verified');
-    vi.spyOn(CloudflareAdapter.prototype, 'connect').mockImplementation(() => undefined);
-    vi.spyOn(CloudflareAdapter.prototype, 'findZoneByName').mockResolvedValue({
+    vi.spyOn(cloudflarePlugin.CloudflareAdapter.prototype, 'connect').mockImplementation(() => undefined);
+    vi.spyOn(cloudflarePlugin.CloudflareAdapter.prototype, 'findZoneByName').mockResolvedValue({
       id: 'zone-1',
       name: 'example.com',
       status: 'active',
@@ -1746,7 +1753,7 @@ describe('hv_inspect / hv_import', () => {
       type: 'full',
       name_servers: [],
     });
-    vi.spyOn(CloudflareAdapter.prototype, 'listDnsRecords').mockResolvedValue([
+    vi.spyOn(cloudflarePlugin.CloudflareAdapter.prototype, 'listDnsRecords').mockResolvedValue([
       {
         id: 'record-1',
         zone_id: 'zone-1',

@@ -3,7 +3,11 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { SqliteAdapter } from '../../adapters/db/sqlite.adapter.js';
-import { CloudflareAdapter } from '../../adapters/providers/cloudflare/cloudflare.adapter.js';
+import {
+  registerCloudflarePluginForTest,
+  unregisterCloudflarePluginForTest,
+  type CloudflarePluginModule,
+} from '../../test/cloudflare-plugin-fixture.js';
 import { SpecStore } from '../../domain/spec/spec.store.js';
 import { PlanService } from '../../domain/plan/plan.service.js';
 import { adapterFactory } from '../../domain/services/adapter.factory.js';
@@ -38,10 +42,12 @@ const oldDomain = {
 describe('custom domain desired service plan/apply boundary', () => {
   let dir: string;
   let ctx: CommandContext;
-  beforeEach(() => {
+  let cloudflarePlugin: CloudflarePluginModule;
+  beforeEach(async () => {
     dir = mkdtempSync(path.join(tmpdir(), 'hv-domain-target-'));
     SqliteAdapter.resetInstance();
     SqliteAdapter.getInstance(path.join(dir, 'test.db')).migrate();
+    cloudflarePlugin = await registerCloudflarePluginForTest();
     ctx = createCommandContext();
     vi.spyOn(domainSecurity, 'inspectDomainSecurity').mockResolvedValue(undefined);
     vi.spyOn(PlanService.prototype, 'preflight').mockReturnValue([]);
@@ -49,6 +55,7 @@ describe('custom domain desired service plan/apply boundary', () => {
     vi.spyOn(PlanService.prototype, 'projectPreflight').mockReturnValue([]);
   });
   afterEach(() => {
+    unregisterCloudflarePluginForTest();
     vi.restoreAllMocks();
     SqliteAdapter.resetInstance();
     rmSync(dir, { recursive: true, force: true });
@@ -109,11 +116,11 @@ describe('custom domain desired service plan/apply boundary', () => {
     const connection = ctx.repos.connections.create({ provider: 'cloudflare', scope: 'example.com',
       credentialsEncrypted: ctx.secretStore.encryptObject({ apiToken: 'synthetic-cloudflare-key' }) });
     ctx.repos.connections.updateStatus(connection.id, 'verified');
-    vi.spyOn(CloudflareAdapter.prototype, 'connect').mockImplementation(() => {});
-    vi.spyOn(CloudflareAdapter.prototype, 'findZoneByName').mockResolvedValue({
+    vi.spyOn(cloudflarePlugin.CloudflareAdapter.prototype, 'connect').mockImplementation(() => {});
+    vi.spyOn(cloudflarePlugin.CloudflareAdapter.prototype, 'findZoneByName').mockResolvedValue({
       id: 'zone-id', name: 'example.com', status: 'active', paused: false, type: 'full', name_servers: [],
     });
-    vi.spyOn(CloudflareAdapter.prototype, 'listDnsRecords').mockResolvedValue([{
+    vi.spyOn(cloudflarePlugin.CloudflareAdapter.prototype, 'listDnsRecords').mockResolvedValue([{
       id: 'dns-old', name: hostname, type: 'CNAME', content: 'cron.example.net',
     } as never]);
     const plan = async () => {
@@ -520,7 +527,7 @@ describe('custom domain desired service plan/apply boundary', () => {
     const binding = { ...oldDomain, serviceName: 'web', serviceId: 'service-web', providerDomainId: 'domain-web' };
     ctx.repos.environments.updatePlatformBindings(f.environment.id, { domainDns: binding });
     f.observed.services.find(service => service.name === 'web')!.customDomainStatus![hostname]!.providerVerified = false;
-    vi.mocked(CloudflareAdapter.prototype.findZoneByName).mockResolvedValue({
+    vi.mocked(cloudflarePlugin.CloudflareAdapter.prototype.findZoneByName).mockResolvedValue({
       id: 'replacement-zone', name: 'example.com', status: 'active', paused: false, type: 'full', name_servers: [],
     });
     const { action } = await f.plan();

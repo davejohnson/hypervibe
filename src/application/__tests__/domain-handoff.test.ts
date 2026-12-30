@@ -9,7 +9,10 @@ import { RailwayAdapter } from '../../adapters/providers/railway/railway.adapter
 import { dnsRecordAddress } from '../../adapters/dns/tofu/dns-engine.backend.js';
 import type { DnsRecordIntent } from '../../domain/ports/dns.port.js';
 import * as origin from '../../domain/services/domain-target.service.js';
-import * as cloudflare from '../../domain/services/cloudflare-ops.service.js';
+import {
+  registerBuiltinCloudflareIntegration,
+  type CloudflareEdgeTransport,
+} from '../../domain/registry/cloudflare-integration.registry.js';
 import * as dns from '../dns-engine.js';
 import * as googleOrigin from '../google-direct-origin.js';
 import * as googleMapping from '../infrastructure-engine-domain.js';
@@ -49,7 +52,7 @@ describe('retaining a live hostname when retiring its old hosting environment', 
     dir = mkdtempSync(path.join(tmpdir(), 'hv-domain-handoff-'));
     SqliteAdapter.getInstance(path.join(dir, 'test.db')).migrate();
   });
-  afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); SqliteAdapter.resetInstance(); rmSync(dir, { recursive: true, force: true }); });
+  afterEach(() => { registerBuiltinCloudflareIntegration(undefined); vi.restoreAllMocks(); vi.unstubAllGlobals(); SqliteAdapter.resetInstance(); rmSync(dir, { recursive: true, force: true }); });
   it('accepts a target-owned Worker in the reviewed spec before and after removing the old environment', () => {
     for (const environments of [project.environments, { next: target }]) {
       const parsed = projectSpecSchema.safeParse({ ...project, environments });
@@ -112,15 +115,22 @@ describe('retaining a live hostname when retiring its old hosting environment', 
       mutable.script = false;
       return { success: true, message: 'removed' };
     });
-    vi.spyOn(cloudflare, 'getCloudflareAdapter').mockImplementation(() => (mutable.cloudflareMissing ? { error: 'No Cloudflare connection found.' } : { adapter: {
-      verifyTrafficScript: vi.fn(async () => mutable.script && mutable.edge === 'present'),
-      inspectRetiredForwarder: vi.fn(async () => mutable.script ? 'owned' : 'absent'),
-      deleteRetiredForwarder: vi.fn(async () => { mutable.script = false; writes.push('remove-unused-script'); }),
-      withdrawTrafficRoute: vi.fn(async () => { mutable.edge = 'gone'; writes.push('withdraw-route'); return { success: true, message: 'withdrawn' }; }),
-      prepareTrafficEdge: vi.fn(async () => { if (mutable.edge !== 'present') throw new Error('The exact retained maintenance route is missing, changed or shadowed.'); }),
-      ensureTrafficEdge: vi.fn(), ensureMaintenanceEdge: vi.fn(), removeMaintenanceEdge,
-      observeMaintenanceEdge: vi.fn(async () => ({ state: mutable.edge === 'gone' ? 'inactive' : 'unknown', markerVerified: false, hostname })),
-      observeTrafficEdge: vi.fn(async () => ({ state: mutable.marker ? 'active' : 'unknown', markerVerified: mutable.marker, hostname })) } }) as never);
+    registerBuiltinCloudflareIntegration({
+      owner: 'test:cloudflare',
+      edge: () => (mutable.cloudflareMissing ? { error: 'No Cloudflare connection found.', connectionMissing: true as const } : {
+        scope: 'example.com',
+        transport: {
+          verifyTrafficScript: vi.fn(async () => mutable.script && mutable.edge === 'present'),
+          inspectRetiredForwarder: vi.fn(async () => mutable.script ? 'owned' : 'absent'),
+          deleteRetiredForwarder: vi.fn(async () => { mutable.script = false; writes.push('remove-unused-script'); }),
+          withdrawTrafficRoute: vi.fn(async () => { mutable.edge = 'gone'; writes.push('withdraw-route'); return { success: true, message: 'withdrawn' }; }),
+          prepareTrafficEdge: vi.fn(async () => { if (mutable.edge !== 'present') throw new Error('The exact retained maintenance route is missing, changed or shadowed.'); }),
+          ensureTrafficEdge: vi.fn(), ensureMaintenanceEdge: vi.fn(), removeMaintenanceEdge,
+          observeMaintenanceEdge: vi.fn(async () => ({ state: mutable.edge === 'gone' ? 'inactive' : 'unknown', markerVerified: false, hostname })),
+          observeTrafficEdge: vi.fn(async () => ({ state: mutable.marker ? 'active' : 'unknown', markerVerified: mutable.marker, hostname })),
+        } as unknown as CloudflareEdgeTransport,
+      }),
+    });
     vi.spyOn(dns, 'edgeDomainDnsHoldings').mockImplementation(environment =>
       environment.platformBindings['dnsEngine_edge-domain'] === undefined ? 'missing' : mutable.cname ? 'records' : 'empty');
     vi.stubGlobal('fetch', vi.fn(async () => new Response(null, { status: mutable.endpoint, headers: mutable.endpoint === 302 ? { Location: '/login' } : {} })));

@@ -258,15 +258,16 @@ export function createPluginConnectContext(
 
     async servePastePage(params) {
       assertAllowedProvider(params.provider);
-      const { context, requiredCredentialKeys, ...pasteParams } = params;
+      const { context, requiredCredentialKeys, setupScope, ...pasteParams } = params;
       const hostOwnedKey = `plugin:${pluginName}:${params.provider}:${params.scope || 'default'}`;
       const result = await servePastePage({
         ...pasteParams,
         key: hostOwnedKey,
       });
       if (result.status !== 'waiting') return result;
+      const guidanceScope = setupScope ?? params.scope;
       const setup = connectionSetupDetails(params.provider, {
-        ...(params.scope ? { scope: params.scope } : {}),
+        ...(guidanceScope ? { scope: guidanceScope } : {}),
         ...(context?.project ? { project: context.project } : {}),
         ...(context?.environment ? { environment: context.environment } : {}),
         ...(requiredCredentialKeys?.length ? { requiredCredentialKeys } : {}),

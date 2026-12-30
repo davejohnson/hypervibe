@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { runInNewContext } from 'node:vm';
 import { createHash } from 'node:crypto';
-import { CloudflareAdapter } from '../cloudflare.adapter.js';
+import { CloudflareAdapter } from '../src/cloudflare.adapter.js';
 
 // Synthetic transport fixtures; request semantics are sourced from Cloudflare's
 // Workers Request/fetch contracts. Execute the uploaded program as the boundary.

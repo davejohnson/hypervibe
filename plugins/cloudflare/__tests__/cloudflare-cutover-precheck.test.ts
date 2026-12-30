@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { CloudflareAdapter } from '../cloudflare.adapter.js';
+import { CloudflareAdapter } from '../src/cloudflare.adapter.js';
 
 afterEach(() => {
   vi.restoreAllMocks();

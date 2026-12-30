@@ -3,11 +3,15 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { SqliteAdapter } from '../../adapters/db/sqlite.adapter.js';
+import type {
+  CloudflareDnsRecordSummary as CloudflareDnsRecord,
+  CloudflareDynamicRedirectRulesetObservation as DynamicRedirectRulesetObservation,
+} from '../../domain/registry/cloudflare-integration.registry.js';
 import {
-  CloudflareAdapter,
-  type CloudflareDnsRecord,
-  type DynamicRedirectRulesetObservation,
-} from '../../adapters/providers/cloudflare/cloudflare.adapter.js';
+  registerCloudflarePluginForTest,
+  unregisterCloudflarePluginForTest,
+  type CloudflarePluginModule,
+} from '../../test/cloudflare-plugin-fixture.js';
 import {
   buildManagedRedirectRule,
   REDIRECT_ORIGIN_AAAA,
@@ -28,6 +32,7 @@ const providerName = 'registry.opentofu.org/cloudflare/cloudflare';
 
 let tempDir: string;
 let ctx: CommandContext;
+let cloudflarePlugin: CloudflarePluginModule;
 
 function makeSpec(domainRedirects?: Array<{ from: string; to: string; statusCode?: 301 | 302 | 307 | 308 }>) {
   return projectSpecSchema.parse({
@@ -77,7 +82,7 @@ function mockCloudflare(options: {
   dnsRecords?: CloudflareDnsRecord[];
   ruleset?: DynamicRedirectRulesetObservation;
 } = {}) {
-  vi.spyOn(CloudflareAdapter.prototype, 'findZoneByName').mockResolvedValue({
+  vi.spyOn(cloudflarePlugin.CloudflareAdapter.prototype, 'findZoneByName').mockResolvedValue({
     id: zoneId,
     name: 'usebillforge.com',
     status: 'active',
@@ -86,8 +91,8 @@ function mockCloudflare(options: {
     name_servers: ['ns1.cloudflare.com', 'ns2.cloudflare.com'],
     account: { id: accountId, name: 'Test' },
   });
-  vi.spyOn(CloudflareAdapter.prototype, 'listDnsRecords').mockResolvedValue(options.dnsRecords ?? []);
-  vi.spyOn(CloudflareAdapter.prototype, 'getDynamicRedirectRuleset').mockResolvedValue(
+  vi.spyOn(cloudflarePlugin.CloudflareAdapter.prototype, 'listDnsRecords').mockResolvedValue(options.dnsRecords ?? []);
+  vi.spyOn(cloudflarePlugin.CloudflareAdapter.prototype, 'getDynamicRedirectRuleset').mockResolvedValue(
     options.ruleset ?? { status: 'absent' }
   );
 }
@@ -161,14 +166,16 @@ function mockOpenTofu(options: {
   return { inspectSpy, planSpy, applySpy };
 }
 
-beforeEach(() => {
+beforeEach(async () => {
   SqliteAdapter.resetInstance();
   tempDir = mkdtempSync(path.join(tmpdir(), 'hv-domain-redirects-app-'));
   SqliteAdapter.getInstance(path.join(tempDir, 'test.db')).migrate();
+  cloudflarePlugin = await registerCloudflarePluginForTest();
   ctx = createToolContext();
 });
 
 afterEach(() => {
+  unregisterCloudflarePluginForTest();
   vi.restoreAllMocks();
   SqliteAdapter.resetInstance();
   rmSync(tempDir, { recursive: true, force: true });

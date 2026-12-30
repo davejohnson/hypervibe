@@ -276,6 +276,12 @@ export function classifyErrorToDiagnostic(
   if (error instanceof FailureDiagnosticError) {
     return error.diagnostic;
   }
+  if (error && typeof error === 'object' && 'diagnostic' in error) {
+    const parsedDiagnostic = failureDiagnosticSchema.safeParse((error as { diagnostic?: unknown }).diagnostic);
+    if (parsedDiagnostic.success) {
+      return parsedDiagnostic.data;
+    }
+  }
 
   const provider = normalizeProviderId(context.provider);
   const operation = normalizeOperationOrStage(context.operation, 'operation');

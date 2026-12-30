@@ -4,6 +4,10 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import pg from 'pg';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  registerCloudflarePluginForTest,
+  unregisterCloudflarePluginForTest,
+} from '../../test/cloudflare-plugin-fixture.js';
 import { SqliteAdapter } from '../../adapters/db/sqlite.adapter.js';
 import { LocalReviewCatalog } from '../../adapters/storage/local-review-catalog.js';
 import * as reviewService from '../local-review-service.js';
@@ -32,10 +36,11 @@ const successfulDatabase = { ok: true, source: manifest, target: manifest, resto
 const successfulStorage = { ok: true, comparison: 'download', source: { count: 2, bytes: 40 }, target: { count: 2, bytes: 40 }, differences: 0 };
 
 let directory: string;
-beforeEach(() => {
+beforeEach(async () => {
   directory = mkdtempSync(path.join(tmpdir(), 'hv-copy-attempt-'));
   SqliteAdapter.resetInstance();
   SqliteAdapter.getInstance(path.join(directory, 'state.db')).migrate();
+  await registerCloudflarePluginForTest();
   vi.spyOn(pg, 'Client').mockImplementation(function () {
     return {
       connect: async () => {}, end: async () => {},
@@ -57,6 +62,7 @@ beforeEach(() => {
   vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('Unexpected external request'));
 });
 afterEach(() => {
+  unregisterCloudflarePluginForTest();
   vi.useRealTimers();
   vi.restoreAllMocks();
   SqliteAdapter.resetInstance();

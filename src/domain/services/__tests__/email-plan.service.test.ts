@@ -5,7 +5,11 @@ import { Resolver } from 'node:dns/promises';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ConnectionRepository } from '../../../adapters/db/repositories/connection.repository.js';
 import { initializeDatabase, SqliteAdapter } from '../../../adapters/db/sqlite.adapter.js';
-import { CloudflareAdapter } from '../../../adapters/providers/cloudflare/cloudflare.adapter.js';
+import {
+  registerCloudflarePluginForTest,
+  unregisterCloudflarePluginForTest,
+  type CloudflarePluginModule,
+} from '../../../test/cloudflare-plugin-fixture.js';
 import { SendGridAdapter } from '../../../adapters/providers/sendgrid/sendgrid.adapter.js';
 import { getSecretStore } from '../../../adapters/secrets/secret-store.js';
 import type { Environment } from '../../entities/environment.entity.js';
@@ -539,11 +543,13 @@ describe('planEmail', () => {
 
 describe('email provider scope resolution', () => {
   let tempDir: string;
+  let cloudflarePlugin: CloudflarePluginModule;
 
-  beforeEach(() => {
+  beforeEach(async () => {
     tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hypervibe-email-plan-scope-'));
     SqliteAdapter.resetInstance();
     initializeDatabase(path.join(tempDir, 'hypervibe.db'));
+    cloudflarePlugin = await registerCloudflarePluginForTest();
 
     const connections = new ConnectionRepository();
     const sendgrid = connections.create({
@@ -560,6 +566,7 @@ describe('email provider scope resolution', () => {
   });
 
   afterEach(() => {
+    unregisterCloudflarePluginForTest();
     vi.restoreAllMocks();
     SqliteAdapter.resetInstance();
     fs.rmSync(tempDir, { recursive: true, force: true });
@@ -586,7 +593,7 @@ describe('email provider scope resolution', () => {
     vi.spyOn(Resolver.prototype, 'resolveTxt').mockRejectedValue(Object.assign(new Error('synthetic absence'), { code: 'ENODATA' }));
     vi.spyOn(SendGridAdapter.prototype, 'listDomainAuthentications').mockResolvedValue([]);
     vi.spyOn(SendGridAdapter.prototype, 'listInboundParseWebhooks').mockResolvedValue([]);
-    const findZone = vi.spyOn(CloudflareAdapter.prototype, 'findZoneByName')
+    const findZone = vi.spyOn(cloudflarePlugin.CloudflareAdapter.prototype, 'findZoneByName')
       .mockResolvedValueOnce(null)
       .mockResolvedValueOnce({
         id: 'zone-1',
@@ -597,7 +604,7 @@ describe('email provider scope resolution', () => {
         name_servers: [],
         account: { id: 'account-1' },
       });
-    const listDnsRecords = vi.spyOn(CloudflareAdapter.prototype, 'listDnsRecords').mockResolvedValue([]);
+    const listDnsRecords = vi.spyOn(cloudflarePlugin.CloudflareAdapter.prototype, 'listDnsRecords').mockResolvedValue([]);
     const environmentSpec = environmentSpecSchema.parse({
       hosting: { provider: 'railway' },
       services: { api: { workloadKind: 'web', public: true } },

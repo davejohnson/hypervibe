@@ -13,17 +13,23 @@ import {
   connectionRecoveryHint,
   splitActionScopedConnectionBlocks,
 } from '../apply-plan.js';
+import {
+  registerCloudflarePluginForTest,
+  unregisterCloudflarePluginForTest,
+} from '../../test/cloudflare-plugin-fixture.js';
 
 describe('connection local env inputs', () => {
   // Package-key guidance reads saved GitHub connections; never the developer's own.
   let directory: string;
-  beforeEach(() => {
+  beforeEach(async () => {
     directory = mkdtempSync(path.join(tmpdir(), 'hv-connection-local-env-'));
     vi.stubEnv('HYPERVIBE_DATA_DIR', directory);
     SqliteAdapter.resetInstance();
     SqliteAdapter.getInstance(path.join(directory, 'test.db')).migrate();
+    await registerCloudflarePluginForTest();
   });
   afterEach(() => {
+    unregisterCloudflarePluginForTest();
     vi.unstubAllEnvs(); SqliteAdapter.resetInstance(); rmSync(directory, { recursive: true, force: true });
   });
 

@@ -1,6 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { CloudflareAdapter } from '../cloudflare.adapter.js';
-import { providerRegistry } from '../../../../domain/registry/provider.registry.js';
+import { CloudflareAdapter, inspectCloudflareResources } from '../src/cloudflare.adapter.js';
 
 function cfResponse<T>(result: T, init?: {
   success?: boolean;
@@ -71,7 +70,7 @@ describe('Cloudflare provider inspection', () => {
     const adapter = new CloudflareAdapter();
     adapter.connect({ apiToken: 'cfut_dns' });
 
-    await expect(providerRegistry.get('cloudflare')!.inspection!.inspect(adapter, {
+    await expect(inspectCloudflareResources(adapter, {
       resource: 'dns',
       scope: 'example.com',
       name: 'missing.example.com',
@@ -92,7 +91,7 @@ describe('Cloudflare provider inspection', () => {
       { id: 'account-2', name: 'Two' },
     ]);
 
-    await expect(providerRegistry.get('cloudflare')!.inspection!.inspect(adapter, {
+    await expect(inspectCloudflareResources(adapter, {
       resource: 'account',
       limit: 1,
     })).resolves.toMatchObject({
@@ -124,7 +123,7 @@ describe('Cloudflare provider inspection', () => {
       { id: 'rule-2', name: 'Two', enabled: true, actions: [], matchers: [] },
     ]);
 
-    await expect(providerRegistry.get('cloudflare')!.inspection!.inspect(adapter, {
+    await expect(inspectCloudflareResources(adapter, {
       resource: 'email-routing',
       scope: 'example.com',
       limit: 1,

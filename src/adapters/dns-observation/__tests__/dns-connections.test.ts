@@ -7,6 +7,10 @@ import { SqliteAdapter } from '../../db/sqlite.adapter.js';
 import { ConnectionRepository } from '../../db/repositories/connection.repository.js';
 import { getSecretStore } from '../../secrets/secret-store.js';
 import { providerRegistry } from '../../../domain/registry/provider.registry.js';
+import {
+  registerCloudflarePluginForTest,
+  unregisterCloudflarePluginForTest,
+} from '../../../test/cloudflare-plugin-fixture.js';
 import type { CommandContext } from '../../../application/context.js';
 import type { DnsZoneIdentity, DnsZoneObservation } from '../../../domain/ports/dns.port.js';
 import { dnsAuthentication, dnsZoneFingerprint, resolveDnsConnection } from '../connections.js';
@@ -14,13 +18,14 @@ import { dnsAuthentication, dnsZoneFingerprint, resolveDnsConnection } from '../
 const cf: DnsZoneIdentity = { provider: 'cloudflare', zoneId: 'zone', zoneName: 'example.com', scope: { accountId: 'account' } };
 let context: Pick<CommandContext, 'repos' | 'secretStore'>;
 let repository: ConnectionRepository;
-beforeEach(() => {
+beforeEach(async () => {
   SqliteAdapter.resetInstance();
   SqliteAdapter.getInstance(path.join(mkdtempSync(path.join(tmpdir(), 'hypervibe-dns-connection-')), 'test.db')).migrate();
+  await registerCloudflarePluginForTest();
   repository = new ConnectionRepository();
   context = { repos: { connections: repository }, secretStore: getSecretStore() } as Pick<CommandContext, 'repos' | 'secretStore'>;
 });
-afterEach(() => { SqliteAdapter.resetInstance(); });
+afterEach(() => { unregisterCloudflarePluginForTest(); SqliteAdapter.resetInstance(); });
 function save(provider: string, scope: string | null, credentials: Record<string, unknown>, verified = true) {
   const connection = repository.create({ provider, scope, credentialsEncrypted: context.secretStore.encryptObject(credentials) });
   if (verified) repository.updateStatus(connection.id, 'verified');
