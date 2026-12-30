@@ -14,6 +14,11 @@ import (
 // with this exact marker. Compare it in SQLite so no raw error is returned.
 const interruptedApply = "The process that started this apply stopped before it finished, so its outcome is unknown. Check the environment with hv_status, then plan again."
 
+const (
+	maxReceiptBytes = 1 << 20
+	maxReceipts     = 4096
+)
+
 type Run struct {
 	ID          string    `json:"id"`
 	Project     string    `json:"project"`
@@ -50,14 +55,14 @@ func (r *Reader) Run(ctx context.Context, project, env, id string) (*Run, error)
 			             AND typeof(r.started_at) IN ('null','text') AND typeof(r.completed_at) IN ('null','text')
 			            THEN r.status END,
 			       r.started_at, r.completed_at, r.error IS NOT NULL, r.error IS ?,
-			       CASE WHEN typeof(r.receipts) = 'text' AND length(CAST(r.receipts AS BLOB)) <= 1048576
+			       CASE WHEN typeof(r.receipts) = 'text' AND length(CAST(r.receipts AS BLOB)) <= ?
 			            THEN r.receipts END
 			FROM projects p
 			JOIN environments e ON e.project_id = p.id
 			JOIN runs r ON r.environment_id = e.id AND r.project_id = p.id
 			WHERE p.name = ? AND e.name = ? AND r.id = ? AND r.type IN ('apply', 'deploy')
 			  AND typeof(p.id) = 'text' AND typeof(e.id) = 'text' AND p.id <> '' AND e.id <> ''`,
-			interruptedApply, project, env, id)
+			interruptedApply, maxReceiptBytes, project, env, id)
 		run := Run{ID: id, Project: project, Environment: env}
 		var hasError, marker bool
 		var raw []byte
@@ -126,7 +131,7 @@ func (run *Run) readEvidence(raw []byte, hasError bool) error {
 		Result    jsontext.Value `json:"result"`
 		Error     jsontext.Value `json:"error"`
 	}
-	if err := json.Unmarshal(raw, &records, json.RejectUnknownMembers(true)); err != nil || records == nil || len(records) > 4096 {
+	if err := json.Unmarshal(raw, &records, json.RejectUnknownMembers(true)); err != nil || records == nil || len(records) > maxReceipts {
 		return errors.New("invalid or excessive run receipts")
 	}
 	run.Receipts = make([]Receipt, 0, len(records))

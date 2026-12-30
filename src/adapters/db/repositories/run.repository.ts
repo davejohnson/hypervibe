@@ -163,22 +163,39 @@ export class RunRepository {
   reserveApply(input: ReserveApplyInput): ReserveApplyResult {
     const db = getDb();
     return db.transaction((): ReserveApplyResult => {
-      // A pending volume attempt has no resumable step. Other workflows
-      // may have their own pending-to-resumed transition.
+      // A volume plan has no resumable step. Even a failed or blocked run
+      // can contain a completed change or an unresolved write.
       const prior = db.prepare<[string, string, string], { id: string; status: string; project_id: string; environment_id: string }>(`
         SELECT id, status, project_id, environment_id
         FROM runs
         WHERE type = 'apply'
-          AND (status = 'succeeded' OR (status = 'failed' AND error = ?)
-            OR (status = 'pending' AND EXISTS (
-              SELECT 1 FROM runs p WHERE p.id = ? AND p.type = 'plan' AND json_extract(p.plan, '$.scope') = 'service-volumes'
-            )))
           AND json_valid(plan)
           AND json_type(plan, '$.planRunId') = 'text'
           AND json_extract(plan, '$.planRunId') = ?
+          AND CASE
+            WHEN status = 'succeeded' OR (status = 'failed' AND error = ?) THEN 1
+            WHEN NOT EXISTS (
+              SELECT 1 FROM runs p WHERE p.id = ? AND p.type = 'plan' AND json_extract(p.plan, '$.scope') = 'service-volumes'
+            ) THEN 0
+            WHEN status = 'pending' THEN 1
+            WHEN status NOT IN ('failed','blocked','cancelled') THEN 0
+            WHEN json_type(receipts) IS NOT 'array' THEN 1
+            -- Only one pending write followed by its own confirmed failure
+            -- proves no effect. A sibling or duplicate intent remains unresolved.
+            WHEN status = 'failed' AND json_array_length(receipts) = 2
+              AND json_extract(receipts, '$[0].status') = 'pending'
+              AND json_extract(receipts, '$[1].status') = 'failure'
+              AND json_type(receipts, '$[0].step') = 'text'
+              AND trim(json_extract(receipts, '$[0].step')) <> ''
+              AND json_extract(receipts, '$[0].step') = json_extract(receipts, '$[1].step') THEN 0
+            ELSE EXISTS (
+              SELECT 1 FROM json_each(receipts) r
+              WHERE coalesce(json_extract(r.value, '$.status'), '') NOT IN ('failure','blocked','skipped')
+            )
+            END
         ORDER BY status = 'succeeded' DESC, created_at ASC
         LIMIT 1
-      `).get(INTERRUPTED_APPLY, input.planRunId, input.planRunId);
+      `).get(input.planRunId, INTERRUPTED_APPLY, input.planRunId);
       if (prior) {
         if (prior.project_id !== input.projectId || prior.environment_id !== input.environmentId) {
           throw new Error('Previous apply has inconsistent scope.');

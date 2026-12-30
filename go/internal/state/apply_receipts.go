@@ -1,0 +1,203 @@
+package state
+
+import (
+	"context"
+	"encoding/json/v2"
+	"errors"
+	"fmt"
+	"slices"
+	"sync/atomic"
+	"time"
+
+	"github.com/davejohnson/hypervibe/go/internal/planner"
+)
+
+type applyReceipt struct {
+	Step      string `json:"step"`
+	Status    string `json:"status"`
+	Timestamp string `json:"timestamp"`
+}
+
+func applyTime() string {
+	return time.Now().UTC().Format("2006-01-02T15:04:05.000Z")
+}
+
+// Reserve enough room for both receipts before authorizing any work.
+// All three receipt statuses have the same encoded length.
+func checkReceiptCapacity(changes []planner.ComponentDecision) error {
+	if len(changes) == 0 || len(changes) > maxReceipts/2 {
+		return errors.New("invalid number of volume changes")
+	}
+	size := 1 // opening bracket, then one delimiter per receipt
+	stamp := applyTime()
+	for _, change := range changes {
+		record, err := json.Marshal(applyReceipt{change.ID, "pending", stamp})
+		size += 2 * (len(record) + 1)
+		if err != nil || size > maxReceiptBytes {
+			return errors.New("volume receipts would be unreadable")
+		}
+	}
+	return nil
+}
+
+type ApplyStep struct {
+	claim  ApplyClaim
+	action planner.VolumeAction
+}
+
+func (s ApplyStep) Action() planner.VolumeAction { return s.action }
+
+// Begin releases only the next approved action, and only after its intent
+// is durable. Copies of the same claim compete for the same receipt prefix.
+func (c ApplyClaim) Begin(ctx context.Context) (ApplyStep, error) {
+	if c.db == nil || len(c.remaining) == 0 {
+		return ApplyStep{}, errors.New("missing apply claim")
+	}
+	action, ok := c.remaining[0].Decision.Action()
+	if !ok {
+		return ApplyStep{}, errors.New("missing approved volume change")
+	}
+	if err := c.record(ctx, "pending", "running", nil); err != nil {
+		return ApplyStep{}, err
+	}
+	return ApplyStep{claim: c, action: action}, nil
+}
+
+// Abort can only stop between steps. A partial apply requires a fresh plan.
+func (c ApplyClaim) Abort(ctx context.Context) error {
+	if c.db == nil {
+		return errors.New("missing apply claim")
+	}
+	return c.record(ctx, "", c.failureStatus(), nil)
+}
+
+func (c ApplyClaim) failureStatus() string {
+	// A prior pending/success pair proves some work already happened.
+	// A plain failure would let both runtimes replay that change.
+	if len(c.receipts) >= 2 {
+		return "pending"
+	}
+	return "failed"
+}
+
+type ApplyOutcome string
+
+const (
+	ApplySucceeded   ApplyOutcome = "succeeded"
+	ApplyNoEffect    ApplyOutcome = "no_effect"   // confirmed no effect for this action
+	ApplyInterrupted ApplyOutcome = "interrupted" // effect unknown
+)
+
+// Finish returns a new claim only when another approved change remains.
+// The last receipt and the terminal run status commit together.
+func (s ApplyStep) Finish(ctx context.Context, outcome ApplyOutcome) (*ApplyClaim, error) {
+	c := s.claim
+	if c.db == nil {
+		return nil, errors.New("missing apply step")
+	}
+	switch outcome {
+	case ApplyInterrupted:
+		return nil, c.record(ctx, "", "failed", new(interruptedApply))
+	case ApplyNoEffect:
+		return nil, c.record(ctx, "failure", c.failureStatus(), nil)
+	case ApplySucceeded:
+		if len(c.remaining) == 1 {
+			return nil, c.record(ctx, "success", "succeeded", nil)
+		}
+		if err := c.record(ctx, "success", "running", nil); err != nil {
+			return nil, err
+		}
+		c.remaining = c.remaining[1:]
+		return &c, nil
+	default:
+		return nil, errors.New("invalid apply outcome")
+	}
+}
+
+func (c *ApplyClaim) record(ctx context.Context, event, status string, message *string) error {
+	before, err := json.Marshal(c.receipts)
+	if err != nil {
+		return fmt.Errorf("encode previous receipts: %w", err)
+	}
+	now := applyTime()
+	last := c.started
+	if n := len(c.receipts); n > 0 {
+		last = c.receipts[n-1].Timestamp
+	}
+	if now < last {
+		return errors.New("clock moved backwards during apply")
+	}
+	var completed *string
+	if status != "running" {
+		completed = &now
+	}
+	if event != "" {
+		c.receipts = append(slices.Clip(c.receipts), applyReceipt{c.remaining[0].ID, event, now})
+	}
+	after, err := json.Marshal(c.receipts)
+	if err != nil {
+		return fmt.Errorf("encode apply receipts: %w", err)
+	}
+	// Even if a damaged database loses the last receipt, copies of a
+	// consumed claim must never release the same action again.
+	if !c.spent.CompareAndSwap(false, true) {
+		return errors.New("apply step already consumed")
+	}
+	err = c.store(ctx, applyUpdate{before: string(before), after: string(after), status: status,
+		completed: completed, message: message, begin: event == "pending"})
+	if err != nil {
+		c.spent.Store(false)
+		return err
+	}
+	c.spent = new(atomic.Bool)
+	return nil
+}
+
+type applyUpdate struct {
+	before, after, status string
+	completed, message    *string
+	begin                 bool
+	recovery              *applyDocument
+}
+
+func (c applyAttempt) store(ctx context.Context, u applyUpdate) error {
+	tx, err := c.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin apply receipt: %w", err)
+	}
+	defer tx.Rollback()
+	if u.begin {
+		if _, err := savedVolumePlan(ctx, tx, c.scope); err != nil {
+			return err
+		}
+	}
+	if u.recovery != nil {
+		if err := c.checkRecoveryPlan(ctx, tx, *u.recovery); err != nil {
+			return err
+		}
+	}
+	result, err := tx.ExecContext(ctx, `
+		UPDATE runs SET status = ?, completed_at = ?, error = ?, receipts = ?
+		WHERE id = ? AND project_id = ? AND environment_id = ? AND type = 'apply'
+		  AND status = 'running' AND completed_at IS NULL AND error IS NULL
+		  AND plan = ? AND started_at = ? AND receipts = ?`,
+		u.status, u.completed, u.message, u.after, c.id, c.scope.ProjectID, c.scope.EnvironmentID,
+		c.document, c.started, u.before)
+	if err != nil {
+		return fmt.Errorf("record apply step: %w", err)
+	}
+	if n, err := result.RowsAffected(); err != nil || n != 1 {
+		return errors.New("apply claim lost or step already recorded")
+	}
+	var stored bool
+	err = tx.QueryRowContext(ctx, `
+		SELECT EXISTS(SELECT 1 FROM runs WHERE id = ? AND project_id = ? AND environment_id = ?
+		  AND type = 'apply' AND plan = ? AND started_at = ? AND receipts = ?
+		  AND status = ? AND completed_at IS ? AND error IS ?)`,
+		c.id, c.scope.ProjectID, c.scope.EnvironmentID, c.document, c.started, u.after,
+		u.status, u.completed, u.message).Scan(&stored)
+	if err != nil || !stored {
+		return errors.New("apply step was not stored with its original owner")
+	}
+	return tx.Commit()
+}

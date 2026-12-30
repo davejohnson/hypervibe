@@ -11,7 +11,7 @@ import (
 	"os"
 	"slices"
 	"strings"
-	"time"
+	"sync/atomic"
 
 	"github.com/davejohnson/hypervibe/go/internal/planner"
 	"github.com/google/uuid"
@@ -20,8 +20,9 @@ import (
 // ApplyConflict identifies an existing attempt. Its ID is for inspection
 // only. It cannot be converted to a claim.
 type ApplyConflict struct {
-	Reason string
-	RunID  string
+	Reason   string
+	RunID    string
+	observed *runningApply
 }
 
 func (c *ApplyConflict) Error() string { return c.Reason }
@@ -37,11 +38,19 @@ type applyDocument struct {
 	} `json:"owner"`
 }
 
-type ApplyClaim struct {
+type applyAttempt struct {
 	db       *sql.DB
 	scope    planner.ReviewScope
 	id       string
 	document string
+	started  string
+}
+
+type ApplyClaim struct {
+	applyAttempt
+	spent     *atomic.Bool
+	remaining []planner.ComponentDecision
+	receipts  []applyReceipt
 }
 
 func (c ApplyClaim) ID() string { return c.id }
@@ -53,6 +62,10 @@ func ReserveVolumeApply(ctx context.Context, db *sql.DB, approved planner.Approv
 	scope, ok := approved.ReservationScope()
 	if !ok {
 		return ApplyClaim{}, errors.New("no approved volume changes to reserve")
+	}
+	changes := approved.Changes()
+	if err := checkReceiptCapacity(changes); err != nil {
+		return ApplyClaim{}, err
 	}
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
@@ -66,7 +79,7 @@ func ReserveVolumeApply(ctx context.Context, db *sql.DB, approved planner.Approv
 	if err != nil {
 		return ApplyClaim{}, err
 	}
-	if err := checkApplyConflicts(ctx, tx, scope); err != nil {
+	if err := checkApplyConflicts(ctx, tx, db, scope, name); err != nil {
 		return ApplyClaim{}, err
 	}
 
@@ -85,7 +98,7 @@ func ReserveVolumeApply(ctx context.Context, db *sql.DB, approved planner.Approv
 	if err != nil {
 		return ApplyClaim{}, fmt.Errorf("encode apply reservation: %w", err)
 	}
-	now := time.Now().UTC().Format(time.RFC3339Nano)
+	now := applyTime()
 	_, err = tx.ExecContext(ctx, `
 		INSERT INTO runs (id, project_id, environment_id, type, status, plan, receipts, started_at, created_at)
 		VALUES (?, ?, ?, 'apply', 'running', ?, '[]', ?, ?)`,
@@ -98,61 +111,95 @@ func ReserveVolumeApply(ctx context.Context, db *sql.DB, approved planner.Approv
 	var held bool
 	err = tx.QueryRowContext(ctx, `
 		SELECT EXISTS(SELECT 1 FROM runs WHERE id = ? AND project_id = ? AND environment_id = ?
-		  AND type = 'apply' AND status = 'running' AND completed_at IS NULL AND plan = ?)`,
-		id.String(), scope.ProjectID, scope.EnvironmentID, string(raw)).Scan(&held)
+		  AND type = 'apply' AND status = 'running' AND completed_at IS NULL AND plan = ?
+		  AND started_at = ? AND receipts = '[]' AND error IS NULL)`,
+		id.String(), scope.ProjectID, scope.EnvironmentID, string(raw), now).Scan(&held)
 	if err != nil || !held {
 		return ApplyClaim{}, errors.New("apply reservation was not stored with its original owner")
 	}
 	if err := tx.Commit(); err != nil {
 		return ApplyClaim{}, fmt.Errorf("commit apply reservation: %w", err)
 	}
-	return ApplyClaim{db: db, scope: scope, id: id.String(), document: string(raw)}, nil
+	return ApplyClaim{
+		applyAttempt: applyAttempt{db: db, scope: scope, id: id.String(), document: string(raw), started: now},
+		spent:        new(atomic.Bool), remaining: changes,
+	}, nil
 }
 
-// The existing read-only inspector also supports historical databases.
-// Reservations require the reconciled apply indexes and a current spec.
-func savedVolumePlan(ctx context.Context, tx *sql.Tx, scope planner.ReviewScope) (string, error) {
+type storedVolumePlan struct {
+	Kind                string         `json:"kind"`
+	Scope               string         `json:"scope"`
+	EnvironmentName     string         `json:"environmentName"`
+	ObservedFingerprint string         `json:"observedFingerprint"`
+	SpecRevision        int64          `json:"specRevision"`
+	LockEnvironmentIDs  jsontext.Value `json:"lockEnvironmentIds"`
+	LockResourceKeys    jsontext.Value `json:"lockResourceKeys"`
+	hash                [sha256.Size]byte
+	latest              int64
+}
+
+func readVolumePlan(ctx context.Context, tx *sql.Tx, projectID, environmentID, planID string) (storedVolumePlan, error) {
 	var name string
 	var raw []byte
+	var doc storedVolumePlan
 	err := tx.QueryRowContext(ctx, `
-		SELECT e.name, r.plan FROM runs r
-		JOIN environments e ON e.id = r.environment_id AND e.project_id = r.project_id
+		SELECT e.name, r.plan, (SELECT max(revision) FROM project_specs WHERE project_id = r.project_id)
+		FROM runs r JOIN environments e ON e.id = r.environment_id AND e.project_id = r.project_id
 		WHERE r.id = ? AND r.project_id = ? AND r.environment_id = ?
 		  AND r.type = 'plan' AND r.status = 'succeeded' AND typeof(r.plan) = 'text'
-		  AND EXISTS (SELECT 1 FROM schema_migrations WHERE version = 13)
-		  AND (SELECT max(revision) FROM project_specs WHERE project_id = r.project_id) = ?`,
-		scope.PlanID, scope.ProjectID, scope.EnvironmentID, scope.SpecRevision).Scan(&name, &raw)
+		  AND EXISTS (SELECT 1 FROM schema_migrations WHERE version = 13)`,
+		planID, projectID, environmentID).Scan(&name, &raw, &doc.latest)
 	if err != nil {
-		return "", fmt.Errorf("check saved volume plan: %w", err)
+		return storedVolumePlan{}, fmt.Errorf("check saved volume plan: %w", err)
 	}
-	var doc struct {
-		Kind                string         `json:"kind"`
-		Scope               string         `json:"scope"`
-		EnvironmentName     string         `json:"environmentName"`
-		ObservedFingerprint string         `json:"observedFingerprint"`
-		SpecRevision        int64          `json:"specRevision"`
-		LockEnvironmentIDs  jsontext.Value `json:"lockEnvironmentIds"`
-		LockResourceKeys    jsontext.Value `json:"lockResourceKeys"`
-	}
-	if sha256.Sum256(raw) != scope.SavedPlanHash || json.Unmarshal(raw, &doc) != nil ||
-		doc.Kind != "hv_plan" || doc.Scope != "service-volumes" || doc.EnvironmentName != name ||
-		doc.SpecRevision != scope.SpecRevision || doc.ObservedFingerprint != scope.StateRevision ||
+	if json.Unmarshal(raw, &doc) != nil || doc.Kind != "hv_plan" || doc.Scope != "service-volumes" ||
+		doc.EnvironmentName != name || doc.SpecRevision < 1 || doc.SpecRevision > doc.latest ||
 		len(doc.LockEnvironmentIDs) != 0 || len(doc.LockResourceKeys) != 0 {
-		return "", errors.New("saved volume plan changed or requires unsupported locks")
+		return storedVolumePlan{}, errors.New("invalid saved volume plan or unsupported locks")
 	}
-	return name, nil
+	doc.hash = sha256.Sum256(raw)
+	return doc, nil
 }
 
-func checkApplyConflicts(ctx context.Context, tx *sql.Tx, scope planner.ReviewScope) error {
+func savedVolumePlan(ctx context.Context, tx *sql.Tx, scope planner.ReviewScope) (string, error) {
+	doc, err := readVolumePlan(ctx, tx, scope.ProjectID, scope.EnvironmentID, scope.PlanID)
+	if err != nil {
+		return "", err
+	}
+	if doc.hash != scope.SavedPlanHash || doc.SpecRevision != scope.SpecRevision ||
+		doc.latest != scope.SpecRevision || doc.ObservedFingerprint != scope.StateRevision {
+		return "", errors.New("saved volume plan changed")
+	}
+	return doc.EnvironmentName, nil
+}
+
+func checkApplyConflicts(ctx context.Context, tx *sql.Tx, db *sql.DB, scope planner.ReviewScope, name string) error {
 	// Plan IDs are globally unique. Conflicting local scope must block a
 	// duplicate before work starts, not just at the success index.
 	var id, status, projectID, environmentID string
 	err := tx.QueryRowContext(ctx, `
 		SELECT id, status, project_id, environment_id FROM runs WHERE type = 'apply'
-		  AND (status IN ('succeeded','pending') OR (status = 'failed' AND error = ?))
 		  AND CASE WHEN json_valid(plan) THEN json_extract(plan, '$.planRunId') END = ?
+		  AND CASE
+		    WHEN status = 'succeeded' OR (status = 'failed' AND error = ?) THEN 1
+		    WHEN status = 'pending' THEN 1
+		    WHEN status NOT IN ('failed','blocked','cancelled') THEN 0
+		    WHEN json_type(receipts) IS NOT 'array' THEN 1
+		    -- Only one pending write followed by its own confirmed failure
+		    -- proves no effect. A sibling or duplicate intent remains unresolved.
+		    WHEN status = 'failed' AND json_array_length(receipts) = 2
+		      AND json_extract(receipts, '$[0].status') = 'pending'
+		      AND json_extract(receipts, '$[1].status') = 'failure'
+		      AND json_type(receipts, '$[0].step') = 'text'
+		      AND trim(json_extract(receipts, '$[0].step')) <> ''
+		      AND json_extract(receipts, '$[0].step') = json_extract(receipts, '$[1].step') THEN 0
+		    ELSE EXISTS (
+		      SELECT 1 FROM json_each(receipts) r
+		      WHERE coalesce(json_extract(r.value, '$.status'), '') NOT IN ('failure','blocked','skipped')
+		    )
+		    END
 		ORDER BY status = 'succeeded' DESC, created_at LIMIT 1`,
-		interruptedApply, scope.PlanID).Scan(&id, &status, &projectID, &environmentID)
+		scope.PlanID, interruptedApply).Scan(&id, &status, &projectID, &environmentID)
 	if err == nil {
 		if projectID != scope.ProjectID || environmentID != scope.EnvironmentID {
 			return errors.New("previous apply has inconsistent scope")
@@ -169,17 +216,20 @@ func checkApplyConflicts(ctx context.Context, tx *sql.Tx, scope planner.ReviewSc
 	// A migration targeting another environment can hold this one too.
 	// Never infer that a worker has stopped from the age of its record.
 	rows, err := tx.QueryContext(ctx, `
-		SELECT id, project_id, environment_id, plan FROM runs
+		SELECT id, project_id, environment_id, plan, started_at,
+		       CASE WHEN typeof(receipts) = 'text' AND length(CAST(receipts AS BLOB)) <= ? THEN receipts END
+		FROM runs
 		WHERE type = 'apply' AND status = 'running'
 		  AND (project_id = ? OR CASE WHEN json_valid(plan) THEN json_extract(plan, '$.planRunId') END = ?)
-		ORDER BY created_at`, scope.ProjectID, scope.PlanID)
+		ORDER BY created_at`, maxReceiptBytes, scope.ProjectID, scope.PlanID)
 	if err != nil {
 		return fmt.Errorf("check active applies: %w", err)
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var raw []byte
-		if err := rows.Scan(&id, &projectID, &environmentID, &raw); err != nil {
+		var raw, receipts []byte
+		var started sql.NullString
+		if err := rows.Scan(&id, &projectID, &environmentID, &raw, &started, &receipts); err != nil {
 			return fmt.Errorf("read active apply: %w", err)
 		}
 		var active struct {
@@ -189,11 +239,18 @@ func checkApplyConflicts(ctx context.Context, tx *sql.Tx, scope planner.ReviewSc
 		if json.Unmarshal(raw, &active) != nil || strings.TrimSpace(active.PlanID) == "" {
 			return errors.New("unreadable active apply")
 		}
-		if active.PlanID == scope.PlanID {
-			if projectID != scope.ProjectID || environmentID != scope.EnvironmentID {
-				return errors.New("active apply has inconsistent scope")
+		if active.PlanID == scope.PlanID && (projectID != scope.ProjectID || environmentID != scope.EnvironmentID) {
+			return errors.New("active apply has inconsistent scope")
+		}
+		if environmentID == scope.EnvironmentID {
+			reason := "environment_in_progress"
+			if active.PlanID == scope.PlanID {
+				reason = "plan_in_progress"
 			}
-			return &ApplyConflict{Reason: "plan_in_progress", RunID: id}
+			return &ApplyConflict{Reason: reason, RunID: id, observed: &runningApply{
+				applyAttempt: applyAttempt{db: db, scope: scope, id: id, document: string(raw), started: started.String},
+				environment:  name, receipts: string(receipts),
+			}}
 		}
 		// Legacy attempts can omit the list. An explicit null is damage,
 		// not evidence that a migration holds no additional environments.
@@ -202,51 +259,9 @@ func checkApplyConflicts(ctx context.Context, tx *sql.Tx, scope planner.ReviewSc
 			slices.ContainsFunc(locks, func(s string) bool { return strings.TrimSpace(s) == "" })) {
 			return errors.New("unreadable active environment locks")
 		}
-		if environmentID == scope.EnvironmentID || slices.Contains(locks, scope.EnvironmentID) {
+		if slices.Contains(locks, scope.EnvironmentID) {
 			return &ApplyConflict{Reason: "environment_in_progress", RunID: id}
 		}
 	}
 	return rows.Err()
-}
-
-type ApplyOutcome string
-
-const (
-	ApplySucceeded   ApplyOutcome = "succeeded"
-	ApplyFailed      ApplyOutcome = "failed"
-	ApplyInterrupted ApplyOutcome = "interrupted"
-)
-
-// Finish consumes the claim in the result write. A repeated or late
-// completion must never overwrite a terminal result or another owner's work.
-func (c ApplyClaim) Finish(ctx context.Context, outcome ApplyOutcome) error {
-	if c.db == nil {
-		return errors.New("missing apply claim")
-	}
-	var message *string
-	switch outcome {
-	case ApplySucceeded, ApplyFailed:
-	case ApplyInterrupted:
-		outcome = ApplyFailed
-		message = new(interruptedApply)
-	default:
-		return errors.New("invalid apply outcome")
-	}
-	result, err := c.db.ExecContext(ctx, `
-		UPDATE runs SET status = ?, completed_at = ?, error = ?
-		WHERE id = ? AND project_id = ? AND environment_id = ? AND type = 'apply'
-		  AND status = 'running' AND completed_at IS NULL AND plan = ?`,
-		outcome, time.Now().UTC().Format(time.RFC3339Nano), message, c.id,
-		c.scope.ProjectID, c.scope.EnvironmentID, c.document)
-	if err != nil {
-		return fmt.Errorf("finish apply: %w", err)
-	}
-	changed, err := result.RowsAffected()
-	if err != nil {
-		return fmt.Errorf("verify apply completion: %w", err)
-	}
-	if changed != 1 {
-		return errors.New("apply claim lost or already completed")
-	}
-	return nil
 }

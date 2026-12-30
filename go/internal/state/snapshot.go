@@ -108,8 +108,9 @@ func copyPart(root *os.Root, name string, info fs.FileInfo, size int64) (data []
 	return data, err
 }
 
-// No source database lock is held. Discard the entire snapshot if a writer
-// appends, checkpoints, replaces or removes a file during capture.
+// Keep capture in a process without an open SQLite connection to this
+// database. Closing a raw file can release the process's POSIX locks.
+// Discard the snapshot if another process changes a file during capture.
 func capture(ctx context.Context) (s snapshot, err error) {
 	dir, err := dataDirectory()
 	if err != nil {
