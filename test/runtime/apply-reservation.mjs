@@ -176,7 +176,8 @@ function exportVolume(runs) {
   const exported = readRepoBindingsFile(project.name, root).document.environments.staging.platformBindings;
   const platformBindings = mergeRepoPlatformBindings({}, exported);
   const stored = parseServiceVolumeBindings(environment);
-  assert.ok(stored?.web);
+  if (input.empty) assert.deepEqual(stored, {});
+  else assert.ok(stored?.web);
   assert.deepEqual(parseServiceVolumeBindings({ platformBindings }), stored);
   return { source: environments.bindingSource(environmentId), web: stored.web };
 }

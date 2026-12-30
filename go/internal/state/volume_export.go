@@ -103,7 +103,7 @@ func (s *volumeSync) replaceFile(ctx context.Context) error {
 		if _, err := s.root.Lstat(stagedBindings); errors.Is(err, os.ErrNotExist) {
 			return nil
 		}
-		if !s.matchesFile(stagedBindings, s.base) {
+		if !s.matchesFile(stagedBindings, s.base) && !s.displacedCheckpoint() {
 			return errors.New("unverified displaced bindings in .bindings-sync")
 		}
 		return s.root.Remove(stagedBindings)
@@ -135,7 +135,7 @@ func (s *volumeSync) install() error {
 	if err := exchangeBindings(s.folder); err != nil {
 		return errors.New("cannot exchange volume export")
 	}
-	if !s.matchesFile(stagedBindings, s.base) {
+	if !s.matchesFile(stagedBindings, s.before) {
 		if s.matchesFile("bindings.json", s.output) {
 			if err := exchangeBindings(s.folder); err == nil {
 				return errors.New("concurrent change to checkout bindings")

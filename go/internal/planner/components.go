@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"regexp"
+	"slices"
 	"strings"
 )
 
@@ -115,6 +116,38 @@ func volumeSteps(name string, target VolumeTarget, components []VolumeComponent,
 func ValidateVolumeComponents(name string, target VolumeTarget, components []VolumeComponent, bindings map[string]VolumeBinding) error {
 	_, err := volumeSteps(name, target, components, bindings)
 	return err
+}
+
+// CheckComponents compares every reachable declaration to the original
+// review before any part of a checkout apply starts. It grants no authority
+// to skip live confirmation of absence or readiness at dispatch.
+func (a ApprovedVolumePlan) CheckComponents(name string, target VolumeTarget, components []VolumeComponent, bindings map[string]VolumeBinding) error {
+	steps, err := volumeSteps(name, target, components, bindings)
+	if err != nil {
+		return err
+	}
+	reviewed := a.review.plan.steps
+	ready := make(map[string]bool)
+	mismatch := errors.New("volume declarations no longer match the approved steps")
+	for _, step := range steps {
+		if slices.ContainsFunc(step.dependsOn, func(id string) bool { return !ready[id] }) {
+			continue
+		}
+		if len(reviewed) == 0 || step.binding.State == Creating || step.shared && step.binding.State == Unbound {
+			return mismatch
+		}
+		want := reviewed[0]
+		action, ok := want.Decision.Action()
+		if !ok || !slices.Equal(want.DependsOn, step.dependsOn) || action != bindingAction(step.action, step.binding, false) {
+			return mismatch
+		}
+		ready[action.ID] = action.Operation == NoopVolume
+		reviewed = reviewed[1:]
+	}
+	if len(reviewed) != 0 {
+		return mismatch
+	}
+	return nil
 }
 
 // PlanVolumeComponents returns only decisions reachable from verified

@@ -16,7 +16,7 @@ import (
 	"github.com/davejohnson/hypervibe/go/internal/planner"
 )
 
-// Keep the local-only execution subset readable by parseServiceVolumeBindings.
+// Keep the execution subset readable by parseServiceVolumeBindings.
 // A saved browser review covers a single mount with only accountId in scope.
 type volumeTarget struct {
 	ProjectID     string `json:"projectId"`
@@ -69,6 +69,9 @@ func (env environmentInput) wantsVolume(name string, t planner.VolumeTarget) boo
 }
 
 func (c ApplyClaim) readMount(ctx context.Context, action planner.VolumeAction) (*volumeMount, error) {
+	if c.checkout != nil {
+		return c.checkoutMount(ctx, action)
+	}
 	if err := requireLocalVolumeWriter(); err != nil {
 		return nil, err
 	}
@@ -96,8 +99,13 @@ func (c ApplyClaim) readMount(ctx context.Context, action planner.VolumeAction) 
 		len(account) > 8192 || strings.ContainsAny(account, "\r\n") || strings.Contains(account, "://") {
 		return nil, errors.New("volume target no longer matches the environment")
 	}
+	return c.reviewedMount(m, action)
+}
+
+func (c ApplyClaim) reviewedMount(m *volumeMount, action planner.VolumeAction) (*volumeMount, error) {
+	t := action.Target
 	m.binding.Provider = t.Provider
-	m.binding.Target = resolvedVolume(t, account)
+	m.binding.Target = resolvedVolume(t, c.scope.AccountID)
 	var retained map[string]retainedMount
 	if raw := m.platform["serviceVolumes"]; raw != nil && decodeDocument(raw, &retained) != nil {
 		return nil, errors.New("unreadable retained volumes")
@@ -167,6 +175,7 @@ func (c ApplyClaim) expectedComponents() map[string]volumeIdentity {
 type bindingEdit struct {
 	before, after, spec string
 	concurrentEdit      bool
+	publish             bool
 }
 
 // Only advance the in-memory document along a single execution path.

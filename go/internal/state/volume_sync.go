@@ -19,10 +19,22 @@ import (
 // SyncCheckoutVolume reconciles recovery metadata only. No provider work,
 // approval, Git publication or implicit project creation happens here.
 // The writer must use the same immediate transactions as apply reservations.
-func SyncCheckoutVolume(ctx context.Context, db *sql.DB, q CheckoutVolume) (err error) {
+func SyncCheckoutVolume(ctx context.Context, db *sql.DB, q CheckoutVolume) error {
 	if db == nil {
 		return errors.New("missing volume binding database")
 	}
+	return withVolumeCheckout(q, func(s *volumeSync) error {
+		if err := s.prepare(ctx, db); err != nil {
+			return err
+		}
+		if s.output == nil {
+			return nil
+		}
+		return s.export(ctx, db)
+	})
+}
+
+func withVolumeCheckout(q CheckoutVolume, run func(*volumeSync) error) (err error) {
 	dir, err := checkoutDirectory()
 	if err != nil {
 		return err
@@ -40,14 +52,7 @@ func SyncCheckoutVolume(ctx context.Context, db *sql.DB, q CheckoutVolume) (err 
 	if err := lockCheckout(lock); err != nil {
 		return err
 	}
-	s := volumeSync{dir: dir, root: root, folder: lock, scope: q}
-	if err := s.prepare(ctx, db); err != nil {
-		return err
-	}
-	if s.output == nil {
-		return nil
-	}
-	return s.export(ctx, db)
+	return run(&volumeSync{dir: dir, root: root, folder: lock, scope: q})
 }
 
 type volumeSync struct {
@@ -57,14 +62,18 @@ type volumeSync struct {
 	scope                      CheckoutVolume
 	spec, base, before, output []byte
 	pending                    syncRecord
+	owner                      string
+	original                   retainedMount
 }
 
 type syncRecord struct {
 	project, environment, spec, bindings, source string
 	revision                                     int64
+	busy                                         bool
 }
 
-func (q CheckoutVolume) record(ctx context.Context, tx *sql.Tx) (syncRecord, error) {
+func (s *volumeSync) record(ctx context.Context, tx *sql.Tx) (syncRecord, error) {
+	q := s.scope
 	if _, err := writerProfile(ctx, tx); err != nil {
 		return syncRecord{}, err
 	}
@@ -73,39 +82,70 @@ func (q CheckoutVolume) record(ctx context.Context, tx *sql.Tx) (syncRecord, err
 	err := tx.QueryRowContext(ctx, `
 		SELECT p.id,e.id,p.git_remote_url,e.platform_bindings,s.revision,s.document,
 		  CASE WHEN b.environment_id IS NULL THEN ''
-		       WHEN typeof(b.source_commit)='text' AND b.source_commit<>'' THEN b.source_commit END
+		       WHEN typeof(b.source_commit)='text' AND b.source_commit<>'' THEN b.source_commit END,
+		  EXISTS (SELECT 1 FROM runs WHERE project_id=p.id AND type='apply' AND status='running' AND (?='' OR id IS NOT ?))
 		FROM projects p JOIN environments e ON e.project_id=p.id
 		JOIN project_specs s ON s.project_id=p.id AND s.revision=(SELECT max(revision) FROM project_specs WHERE project_id=p.id)
 		LEFT JOIN environment_binding_sources b ON b.environment_id=e.id
-		WHERE p.name=? AND e.name=? AND typeof(e.platform_bindings)='text' AND typeof(s.document)='text'
-		  AND NOT EXISTS (SELECT 1 FROM runs WHERE project_id=p.id AND type='apply' AND status='running')`, q.Project, q.Environment).Scan(&record.project, &record.environment, &remote,
-		&record.bindings, &record.revision, &record.spec, &record.source)
+		WHERE p.name=? AND e.name=? AND typeof(e.platform_bindings)='text' AND typeof(s.document)='text'`,
+		s.owner, s.owner, q.Project, q.Environment).Scan(&record.project, &record.environment, &remote,
+		&record.bindings, &record.revision, &record.spec, &record.source, &record.busy)
 	if err != nil || !matchesRepository(q.Repository, remote) {
-		return syncRecord{}, errors.New("cannot confirm an idle recorded environment in this repository")
+		return syncRecord{}, errors.New("cannot confirm exclusive access to this recorded environment")
 	}
 	return record, nil
 }
 
-func (s *volumeSync) prepare(ctx context.Context, db *sql.DB) error {
+func (s *volumeSync) load(ctx context.Context) (*platform, error) {
 	q := s.scope
 	spec, before, err := readCheckoutFiles(ctx, s.dir)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	base, err := committedBindings(ctx, s.dir, q.Repository, q.Commit, spec, true)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	s.spec, s.base, s.before = spec, base, before
-	r := NewReader()
-	file, err := r.exportedPlatform(q, spec, base)
+	file, err := NewReader().exportedPlatform(q, spec, base)
+	if err != nil {
+		return nil, err
+	}
+	s.original, err = q.retained(file)
+	return file, err
+}
+
+func (s *volumeSync) localMount(record syncRecord, file *platform) (retainedMount, error) {
+	q := s.scope
+	var desired projectFile
+	var p platform
+	if decodeDocument([]byte(record.spec), &desired) != nil || !q.matchesSpec(desired) ||
+		decodeDocument([]byte(record.bindings), &p) != nil {
+		return retainedMount{}, errors.New("local volume scope no longer matches the checkout")
+	}
+	if !sameOtherBindings(p, *file) {
+		return retainedMount{}, errors.New("other environment bindings differ from the checkout")
+	}
+	return q.retained(&p)
+}
+
+func (s *volumeSync) render(m retainedMount) ([]byte, error) {
+	if s.original.equal(m) {
+		return s.base, nil
+	}
+	if err := NewReader().checkSyncMount(s.scope, m); err != nil {
+		return nil, err
+	}
+	parent := jsontext.Pointer("/environments").AppendToken(s.scope.Environment).AppendToken("platformBindings")
+	return replaceVolumes(s.base, parent, s.scope.Service, m)
+}
+
+func (s *volumeSync) prepare(ctx context.Context, db *sql.DB) error {
+	file, err := s.load(ctx)
 	if err != nil {
 		return err
 	}
-	saved, err := q.retained(file)
-	if err != nil {
-		return err
-	}
+	q, saved, before, base := s.scope, s.original, s.before, s.base
 
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
@@ -115,33 +155,26 @@ func (s *volumeSync) prepare(ctx context.Context, db *sql.DB) error {
 	if err := checkHistory(ctx, tx); err != nil {
 		return err
 	}
-	record, err := q.record(ctx, tx)
+	record, err := s.record(ctx, tx)
 	if err != nil {
 		return err
 	}
-	var desired projectFile
-	var p platform
-	if decodeDocument([]byte(record.spec), &desired) != nil || !q.matchesSpec(desired) ||
-		decodeDocument([]byte(record.bindings), &p) != nil {
-		return errors.New("local volume scope no longer matches the checkout")
+	if record.busy {
+		return errors.New("another apply is using this project")
 	}
-	local, err := q.retained(&p)
+	local, err := s.localMount(record, file)
 	if err != nil {
 		return err
-	}
-	if !sameOtherBindings(p, *file) {
-		return errors.New("other environment bindings differ from the checkout")
 	}
 	merged := saved
 	merged.Components = maps.Clone(saved.Components)
 	if err := merged.mergeLocal(local); err != nil {
 		return err
 	}
-	if err := r.checkSyncMount(q, merged); err != nil {
+	pending, exported := "export:pending:"+q.Commit, "export:"+q.Commit
+	if err := NewReader().checkSyncMount(q, merged); err != nil {
 		return err
 	}
-
-	pending, exported := "export:pending:"+q.Commit, "export:"+q.Commit
 	if _, err := s.root.Lstat(stagedBindings); !errors.Is(err, os.ErrNotExist) && record.source != pending {
 		return errors.New("unexpected staged checkout bindings")
 	}
@@ -154,7 +187,23 @@ func (s *volumeSync) prepare(ctx context.Context, db *sql.DB) error {
 		}
 		return errors.New("recorded binding source differs from this checkout")
 	}
-	if saved.equal(merged) && (record.source == pending || record.source == exported && !local.equal(saved)) {
+	if record.source == pending {
+		// An interrupted apply can leave the previous checkpoint in
+		// the checkout. Only SQLite supplies the next identity.
+		if !local.equal(merged) || local.equal(saved) {
+			return errors.New("pending volume export disagrees with the reviewed checkout")
+		}
+		output, err := s.render(local)
+		if err != nil {
+			return err
+		}
+		if !bytes.Equal(before, base) && !bytes.Equal(before, output) && !s.previousExport(before, local) {
+			return errors.New("unrecognized changes during a pending export")
+		}
+		s.pending, s.output = record, output
+		return nil
+	}
+	if saved.equal(merged) && record.source == exported && !local.equal(saved) {
 		return errors.New("cannot replace an unresolved environment export")
 	}
 	after := record
@@ -167,14 +216,13 @@ func (s *volumeSync) prepare(ctx context.Context, db *sql.DB) error {
 		after.source = q.Commit
 	}
 	if !saved.equal(merged) {
-		parent := jsontext.Pointer("/environments").AppendToken(q.Environment).AppendToken("platformBindings")
-		output, err := replaceVolumes(base, parent, q.Service, merged)
+		output, err := s.render(merged)
 		if err != nil {
 			return err
 		}
 		// A crash after rename leaves an exact, reproducible file. Never
 		// bless another dirty file or use it to populate SQLite.
-		if !bytes.Equal(before, base) && (!bytes.Equal(before, output) || record.source != pending && record.source != exported || after != record) {
+		if !bytes.Equal(before, base) && (!bytes.Equal(before, output) || record.source != exported || after != record) {
 			return errors.New("unrecognized changes to checkout bindings")
 		}
 		if bytes.Equal(before, output) && record.source == exported {
@@ -210,8 +258,15 @@ func (s *volumeSync) export(ctx context.Context, db *sql.DB) error {
 		return err
 	}
 	defer tx.Rollback()
-	current, err := s.scope.record(ctx, tx)
-	if err != nil || current != s.pending {
+	if err := s.publish(ctx, tx); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *volumeSync) publish(ctx context.Context, tx *sql.Tx) error {
+	current, err := s.record(ctx, tx)
+	if err != nil || current != s.pending || current.source != "export:pending:"+s.scope.Commit {
 		return errors.New("volume binding changed before export")
 	}
 	if err := s.replaceFile(ctx); err != nil {
@@ -228,7 +283,8 @@ func (s *volumeSync) export(ctx context.Context, db *sql.DB) error {
 	if err := s.checkFiles(ctx, s.output); err != nil {
 		return err
 	}
-	return tx.Commit()
+	s.before, s.pending = s.output, after
+	return nil
 }
 
 func (s *volumeSync) store(ctx context.Context, tx *sql.Tx, before, after syncRecord) error {
@@ -250,7 +306,7 @@ func (s *volumeSync) store(ctx context.Context, tx *sql.Tx, before, after syncRe
 			return errors.New("cannot save volume export source")
 		}
 	}
-	got, err := s.scope.record(ctx, tx)
+	got, err := s.record(ctx, tx)
 	if err != nil || got != after {
 		return errors.New("volume binding or source did not persist")
 	}

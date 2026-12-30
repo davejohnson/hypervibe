@@ -62,14 +62,19 @@ func writeCheckoutFile(t *testing.T, path string, data []byte) {
 
 func exportCheckout(t *testing.T, f *applyFixture, staged bool) CheckoutVolume {
 	t.Helper()
+	return cloneVolumeCheckout(t, f, staged, false)
+}
+
+func cloneVolumeCheckout(t *testing.T, f *applyFixture, staged, empty bool) CheckoutVolume {
+	t.Helper()
 	checkoutGit(t, f.dir, "init", "-q", "source")
 	source := filepath.Join(f.dir, "source")
 	checkoutGit(t, source, "remote", "add", "origin", checkoutOrigin)
 	f.edit(t, "hypervibe.db", "UPDATE projects SET git_remote_url=? WHERE id=?", checkoutOrigin, f.ProjectID)
 	var exported storedVolume
-	f.typescript(t, map[string]string{"operation": "exportVolume", "id": f.First}, &exported)
-	if exported.Web.Identity.State == "" {
-		t.Fatal("no exported disk")
+	f.typescript(t, map[string]any{"operation": "exportVolume", "id": f.First, "empty": empty}, &exported)
+	if (exported.Web.Identity.State == "") != empty {
+		t.Fatal("unexpected exported disk state")
 	}
 	writeCheckoutFile(t, filepath.Join(source, ".hypervibe", "spec.json"), []byte(`{"version":1,"project":"test-app","environmentNames":{"staging":"preview"},"environments":{"staging":{"hosting":{"provider":"fixture"},"services":{"web":{"volume":{"mountPath":"/data"}}}}}}`))
 	checkoutGit(t, source, "add", "--", ".hypervibe")

@@ -184,23 +184,28 @@ func (c applyAttempt) store(ctx context.Context, u applyUpdate) error {
 		return errors.New("apply claim lost or step already recorded")
 	}
 	if u.edit != nil {
-		if u.event == "" || u.event == "failure" {
+		if !u.edit.publish && u.edit.spec == "" {
 			if err := u.edit.settleIntent(ctx, tx, c.scope); err != nil {
 				return err
 			}
 		}
-		if err := u.edit.store(ctx, tx, c.scope); err != nil {
+		if c.checkout != nil {
+			if err := c.checkout.checkpoint(ctx, tx, u.edit); err != nil {
+				return err
+			}
+		} else if err := u.edit.store(ctx, tx, c.scope); err != nil {
 			return err
 		}
 	}
 	// Starting work and accepting success require the same reviewed plan.
 	// Evidence of an interrupted write must survive a later plan change.
-	if u.event == "pending" || u.event == "success" {
+	reviewed := u.edit != nil && u.edit.spec != ""
+	if u.event == "pending" || u.event == "success" || reviewed {
 		plan, err := savedVolumePlan(ctx, tx, c.scope)
 		if err != nil {
 			return err
 		}
-		if u.event == "pending" && c.browser {
+		if (u.event == "pending" || reviewed && u.edit.publish) && c.browser {
 			if err := recheckConsent(ctx, tx, c.scope, plan); err != nil {
 				return err
 			}
