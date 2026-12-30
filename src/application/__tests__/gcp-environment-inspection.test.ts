@@ -73,6 +73,7 @@ function fixture(scopedProject?: string, declareTarget = true, repositoryProject
   registerHvDbTools(commands, ctx);
   return {
     read,
+    environments: ctx.repos.environments,
     production: ctx.repos.environments.findByProjectAndName(project.id, 'production')!,
     storage: () => commands.execute('hv_inspect', { provider: 'gcs', resource: 'storage', project: project.name, env: 'production', name: 'documents' }),
     bucketContext: async () => {
@@ -128,12 +129,14 @@ it('never falls back to a personal token when keyless bucket inspection is denie
 });
 
 it.each([
-  ['PAUSED', 'complete', 'PAUSED'],
-  ['ENABLED', 'complete', 'ENABLED'],
-  [undefined, 'complete', 'unknown'],
-  ['unexpected-private-value', 'complete', 'unknown'],
-  ['PAUSED', 'unknown', 'unknown'],
-] as const)('separates a ready Cloud Run job from its %s trigger with %s coverage', async (schedulerState, services, expected) => {
+  ['PAUSED', 'complete', true, 'PAUSED'],
+  ['ENABLED', 'complete', true, 'ENABLED'],
+  [undefined, 'complete', true, 'unknown'],
+  ['unexpected-private-value', 'complete', true, 'unknown'],
+  ['PAUSED', 'unknown', undefined, 'unknown'],
+  ['PAUSED', 'complete', false, 'unknown'],
+  ['ENABLED', 'complete', undefined, 'unknown'],
+] as const)('separates a ready Cloud Run job from its %s trigger with %s coverage and target verification %s', async (schedulerState, services, schedulerTargetVerified, expected) => {
   const { read, inspect } = fixture(selected);
   const common = { customDomains: [], config: {}, envVarKeys: [], envVarHashes: {} };
   read.mockResolvedValueOnce({
@@ -141,7 +144,7 @@ it.each([
     completeness: { services }, partial: services === 'unknown', warnings: [], databases: [],
     services: [
       { ...common, name: 'daily', externalId: 'daily-job', workloadKind: 'cron', status: 'running',
-        maintenance: { state: 'unknown', providerState: { schedulerState, privateDetail: 'do-not-emit' } } },
+        maintenance: { state: 'unknown', providerState: { schedulerState, schedulerTargetVerified, privateDetail: 'do-not-emit' } } },
       { ...common, name: 'web', externalId: 'web', workloadKind: 'web', status: 'running' },
     ],
   });
@@ -152,6 +155,59 @@ it.each([
   ] } } });
   expect(result).not.toHaveProperty('data.observed.services.1.schedulerState');
   expect(JSON.stringify(result)).not.toMatch(/do-not-emit|unexpected-private-value|providerState/);
+});
+
+it('reports only verified Cloud Scheduler targets when the domain inventory is unreadable', async () => {
+  const { read, inspect, environments, production } = fixture(selected, true, defaultId, true);
+  read.mockRestore();
+  vi.spyOn(signIn, 'getDefaultAdminAccessToken').mockResolvedValue('personal-test-token');
+  const parent = `projects/${selected}/locations/us-central1`;
+  const jobs = ['daily', 'hourly', 'redirected', 'foreign', 'missing', 'retired', 'replaced', 'no-uid', 'wrong-method'];
+  environments.updatePlatformBindings(production.id, {
+    services: Object.fromEntries(jobs.map(id => [id, { serviceId: id, jobName: id, resourceUid: id + '-uid' }])),
+  });
+  const unexpected: string[] = [];
+  vi.stubGlobal('fetch', async (input: string | URL | Request, init: RequestInit) => {
+    const url = new URL(String(input));
+    if (url.hostname === 'iamcredentials.googleapis.com' && url.pathname.endsWith('/123456789:generateAccessToken'))
+      return Response.json({ accessToken: 'test-only', expireTime: new Date(Date.now() + 3600000).toISOString() });
+    if ((init.method ?? 'GET') !== 'GET') unexpected.push('write ' + url.pathname);
+    if (url.pathname.endsWith('/domainmappings')) return Response.json({ items: null });
+    if (url.pathname === `/v2/${parent}/services`) return Response.json({ services: [] });
+    if (url.pathname === `/v2/${parent}/workerPools`) return Response.json({ workerPools: [] });
+    if (url.pathname === `/v2/${parent}/jobs`) return Response.json({ jobs: jobs.map(id => ({
+      name: `${parent}/jobs/${id}`, labels: { 'hv-service': id },
+      uid: id === 'no-uid' ? undefined : id === 'replaced' ? 'new-uid' : id + '-uid',
+      ...(id === 'retired' && { deleteTime: '2026-01-01T00:00:00Z' }),
+      terminalCondition: { type: 'Ready', state: 'CONDITION_SUCCEEDED' },
+    })) });
+    if (jobs.some(id => url.pathname === `/v2/${parent}/jobs/${id}/executions`)) return Response.json({ executions: [] });
+    if (url.hostname === 'cloudscheduler.googleapis.com') {
+      const id = jobs.find(name => url.pathname === `/v1/${parent}/jobs/${name}-schedule`);
+      if (!id) unexpected.push(url.pathname);
+      if (id === 'missing') return new Response(null, { status: 404 });
+      return Response.json({
+        name: `${id === 'foreign' ? 'projects/other/locations/us-central1' : parent}/jobs/${id}-schedule`,
+        state: id === 'hourly' ? 'ENABLED' : 'PAUSED', schedule: '0 * * * *',
+        httpTarget: { httpMethod: id === 'wrong-method' ? 'GET' : 'POST',
+          uri: `https://run.googleapis.com/v2/${parent}/jobs/${id === 'redirected' ? 'daily' : id}:run` },
+      });
+    }
+    unexpected.push(url.pathname);
+    throw new Error('Unexpected request ' + url.pathname);
+  });
+  const result = await inspect('production');
+  expect(unexpected).toEqual([]);
+  expect(result).toMatchObject({ ok: true, data: { observed: {
+    partial: true, completeness: { services: 'unknown' },
+    services: [
+      { name: 'daily', schedulerState: 'PAUSED' }, { name: 'hourly', schedulerState: 'ENABLED' },
+      { name: 'redirected', schedulerState: 'unknown' }, { name: 'foreign', schedulerState: 'unknown' },
+      { name: 'missing', schedulerState: 'unknown' }, { name: 'retired', schedulerState: 'unknown' },
+      { name: 'replaced', schedulerState: 'unknown' }, { name: 'no-uid', schedulerState: 'unknown' },
+      { name: 'wrong-method', schedulerState: 'unknown' },
+    ],
+  } } });
 });
 
 it('inspects two Cloud Run environments through their respective Google projects', async () => {
