@@ -23,7 +23,7 @@ func TestReplacedEmptyDirectoryIsNotFresh(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(replacement, database), []byte("state"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := captureDirectory(t.Context(), replacement, before, root); err == nil {
+	if _, err := captureDirectory(t.Context(), replacement, before, root, stateOnly); err == nil {
 		t.Fatal("replacement during discovery could trigger a new credential request")
 	}
 	// The populated path could also be restored between OpenRoot and
@@ -32,7 +32,7 @@ func TestReplacedEmptyDirectoryIsNotFresh(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := captureDirectory(t.Context(), replacement, restored, root); err == nil {
+	if _, err := captureDirectory(t.Context(), replacement, restored, root, stateOnly); err == nil {
 		t.Fatal("inspected a different directory than the one selected")
 	}
 }
@@ -49,7 +49,7 @@ func TestRejectUnsupportedFilesBeforeOpeningSQLite(t *testing.T) {
 			if err := os.WriteFile(path, []byte("state"), 0600); err != nil {
 				t.Fatal(err)
 			}
-			if image, err := capture(t.Context()); err != nil || string(image[database].data) != "state" {
+			if image, err := capture(t.Context(), stateOnly); err != nil || string(image[database].data) != "state" {
 				t.Fatalf("could not capture the original private file: %v", err)
 			}
 			var err error
@@ -69,7 +69,7 @@ func TestRejectUnsupportedFilesBeforeOpeningSQLite(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, err := capture(t.Context()); err == nil {
+			if _, err := capture(t.Context(), stateOnly); err == nil {
 				t.Fatal("accepted unsafe local state")
 			}
 		})

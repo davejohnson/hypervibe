@@ -15,6 +15,15 @@ import (
 )
 
 const database = "hypervibe.db"
+const reviews = "local-reviews.sqlite"
+
+type snapshotFiles uint8
+
+const (
+	stateOnly snapshotFiles = iota
+	stateAndReviews
+	reviewsOnly
+)
 
 // Bound memory per inspection. Never treat a truncated copy as a database.
 const maxSnapshot = 128 << 20
@@ -63,9 +72,13 @@ func private(info fs.FileInfo) bool {
 	return runtime.GOOS == "windows" || info.Mode().Perm()&0077 == 0
 }
 
-func inventory(root *os.Root) (snapshot, error) {
+func inventory(root *os.Root, files snapshotFiles) (snapshot, error) {
 	s := snapshot{}
-	for _, name := range []string{database, database + "-wal", database + "-shm", database + "-journal", "plugins.json"} {
+	names := []string{database, database + "-wal", database + "-shm", database + "-journal", "plugins.json"}
+	if files != stateOnly {
+		names = append(names, reviews, reviews+"-journal", reviews+"-wal", reviews+"-shm")
+	}
+	for _, name := range names {
 		info, err := root.Lstat(name)
 		if errors.Is(err, fs.ErrNotExist) {
 			continue
@@ -73,12 +86,21 @@ func inventory(root *os.Root) (snapshot, error) {
 		if err != nil {
 			return nil, err
 		}
-		if !info.Mode().IsRegular() || !private(info) || name == "plugins.json" || name == database+"-journal" {
+		// Never infer consent from the review file when a separate
+		// transaction log could change its contents.
+		if !info.Mode().IsRegular() || !private(info) || name == "plugins.json" || name == database+"-journal" || strings.HasPrefix(name, reviews+"-") {
 			return nil, errors.New("unsupported local state")
 		}
 		s[name] = part{info: info}
 	}
-	if idx, ok := s[database+"-shm"]; ok {
+	if journal, ok := s[reviews]; ok {
+		for _, name := range []string{database, database + "-wal", database + "-shm"} {
+			if p, exists := s[name]; exists && os.SameFile(p.info, journal.info) {
+				return nil, errors.New("review journal overlaps local state")
+			}
+		}
+	}
+	if idx, ok := s[database+"-shm"]; ok && files != reviewsOnly {
 		header, err := copyPart(root, database+"-shm", idx.info, 96)
 		if err != nil {
 			return nil, err
@@ -111,11 +133,15 @@ func copyPart(root *os.Root, name string, info fs.FileInfo, size int64) (data []
 // Keep capture in a process without an open SQLite connection to this
 // database. Closing a raw file can release the process's POSIX locks.
 // Discard the snapshot if another process changes a file during capture.
-func capture(ctx context.Context) (s snapshot, err error) {
+func capture(ctx context.Context, files snapshotFiles) (s snapshot, err error) {
 	dir, err := dataDirectory()
 	if err != nil {
 		return nil, err
 	}
+	return captureProfile(ctx, dir, files)
+}
+
+func captureProfile(ctx context.Context, dir string, files snapshotFiles) (s snapshot, err error) {
 	before, err := os.Lstat(dir)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, nil
@@ -128,15 +154,15 @@ func capture(ctx context.Context) (s snapshot, err error) {
 		return nil, err
 	}
 	defer func() { err = errors.Join(err, root.Close()) }()
-	return captureDirectory(ctx, dir, before, root)
+	return captureDirectory(ctx, dir, before, root, files)
 }
 
-func captureDirectory(ctx context.Context, dir string, before fs.FileInfo, root *os.Root) (snapshot, error) {
+func captureDirectory(ctx context.Context, dir string, before fs.FileInfo, root *os.Root, files snapshotFiles) (snapshot, error) {
 	opened, err := root.Stat(".")
 	if err != nil || !os.SameFile(before, opened) {
 		return nil, errors.New("local state directory replaced while opening")
 	}
-	s, err := inventory(root)
+	s, err := inventory(root, files)
 	if err != nil {
 		return nil, err
 	}
@@ -151,7 +177,10 @@ func captureDirectory(ctx context.Context, dir string, before fs.FileInfo, root 
 		return nil, errors.New("local state directory is not private")
 	}
 	remaining := int64(maxSnapshot)
-	for _, name := range []string{database, database + "-wal"} {
+	for _, name := range []string{database, database + "-wal", reviews} {
+		if files == reviewsOnly && name != reviews {
+			continue
+		}
 		p, ok := s[name]
 		if !ok {
 			continue
@@ -173,7 +202,7 @@ func captureDirectory(ctx context.Context, dir string, before fs.FileInfo, root 
 	if err != nil || !unchanged(before, after) || hasDB && !private(after) {
 		return nil, errors.New("local state directory changed")
 	}
-	current, err := inventory(root)
+	current, err := inventory(root, files)
 	if err != nil || len(current) != len(s) {
 		return nil, errors.New("local state files changed")
 	}
@@ -184,6 +213,9 @@ func captureDirectory(ctx context.Context, dir string, before fs.FileInfo, root 
 	}
 	if !hasDB {
 		return nil, nil
+	}
+	if files == reviewsOnly {
+		return s, nil
 	}
 	idx := s[database+"-shm"].data
 	if !bytes.Equal(idx, current[database+"-shm"].data) {

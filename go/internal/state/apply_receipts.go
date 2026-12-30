@@ -167,8 +167,14 @@ func (c applyAttempt) store(ctx context.Context, u applyUpdate) error {
 	}
 	defer tx.Rollback()
 	if u.begin {
-		if _, err := savedVolumePlan(ctx, tx, c.scope); err != nil {
+		plan, err := savedVolumePlan(ctx, tx, c.scope)
+		if err != nil {
 			return err
+		}
+		if c.browser {
+			if err := recheckConsent(ctx, tx, c.scope, plan); err != nil {
+				return err
+			}
 		}
 	}
 	if u.recovery != nil {

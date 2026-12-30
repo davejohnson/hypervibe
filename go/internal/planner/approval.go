@@ -34,8 +34,9 @@ type ReviewScope struct {
 }
 
 type VolumeReview struct {
-	scope ReviewScope
-	plan  VolumePlan
+	scope   ReviewScope
+	plan    VolumePlan
+	browser bool
 }
 
 // Review accepts only complete planner output. A display or a subset of
@@ -83,6 +84,9 @@ type ApprovedVolumePlan struct {
 func (a ApprovedVolumePlan) ReservationScope() (ReviewScope, bool) {
 	return a.review.scope, len(a.review.plan.steps) != 0
 }
+
+// Browser consent expires after one attempt, even on a confirmed no-effect failure.
+func (a ApprovedVolumePlan) RequiresBrowserApproval() bool { return a.review.browser }
 
 // Changes never includes prerequisites that need no work. A zero-value
 // approval carries no work even if a caller ignores an error.

@@ -70,10 +70,14 @@ func (r *Reader) withSnapshot(ctx context.Context, read func(*sql.DB) error) (er
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	image, err := capture(ctx)
+	image, err := capture(ctx, stateOnly)
 	if err != nil || image == nil {
 		return err
 	}
+	return withImage(ctx, image, database, read)
+}
+
+func withImage(ctx context.Context, image snapshot, filename string, read func(*sql.DB) error) (err error) {
 	name, store, err := vfs.New(image)
 	if err != nil {
 		return fmt.Errorf("create read-only snapshot: %w", err)
@@ -82,10 +86,10 @@ func (r *Reader) withSnapshot(ctx context.Context, read func(*sql.DB) error) (er
 	// immutable skips WAL recovery. Only use it on our frozen image when
 	// there is no log. Otherwise SQLite builds its index in private memory.
 	mode := "&immutable=1"
-	if _, ok := image[database+"-wal"]; ok {
+	if _, ok := image[filename+"-wal"]; ok {
 		mode = "&_pragma=locking_mode(EXCLUSIVE)"
 	}
-	db, err := sql.Open("sqlite", "file:"+database+"?vfs="+name+mode+
+	db, err := sql.Open("sqlite", "file:"+filename+"?vfs="+name+mode+
 		"&mode=ro&_query_only=on&_pragma=trusted_schema(0)&_pragma=temp_store(MEMORY)")
 	if err != nil {
 		return fmt.Errorf("open local metadata: %w", err)
@@ -99,8 +103,10 @@ func (r *Reader) withSnapshot(ctx context.Context, read func(*sql.DB) error) (er
 	if integrity != "ok" {
 		return errors.New("invalid SQLite snapshot")
 	}
-	if err := checkHistory(ctx, db); err != nil {
-		return fmt.Errorf("check local schema: %w", err)
+	if filename == database {
+		if err := checkHistory(ctx, db); err != nil {
+			return fmt.Errorf("check local schema: %w", err)
+		}
 	}
 	return read(db)
 }
