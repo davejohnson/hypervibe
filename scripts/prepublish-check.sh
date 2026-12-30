@@ -36,4 +36,6 @@ echo
 echo "Package contents:"
 echo "$PACK_OUTPUT" | tail -5
 echo
+node scripts/plugins-release.mjs --check
+echo
 echo "Prepublish check passed."

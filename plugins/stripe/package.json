@@ -3,6 +3,15 @@
   "version": "0.1.0",
   "description": "Opt-in Hypervibe plugin for Stripe catalog/webhook reconciliation, runtime credential projection, and Stripe Projects local secret references",
   "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/davejohnson/hypervibe.git",
+    "directory": "plugins/stripe"
+  },
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org"
+  },
   "type": "module",
   "main": "./dist/index.js",
   "exports": {
