@@ -13,7 +13,7 @@ import {
 import type { IProviderAdapter } from '../domain/ports/provider.port.js';
 import type { EnvironmentSpec } from '../domain/spec/spec.schema.js';
 import { acquireManagedDatabaseAccess } from '../domain/services/database-access.service.js';
-import { getCloudflareAdapter } from '../domain/services/cloudflare-ops.service.js';
+import { resolveCloudflareEdgeTransportThroughRegistry } from '../domain/registry/cloudflare-integration.registry.js';
 import {
   observeEnvironmentMaintenance,
   maintenanceWorkloadsRestored,
@@ -126,11 +126,14 @@ export async function applyMaintenanceAction(params: {
       || destination?.service !== stringField(params.action, 'targetService') || !currentBinding?.edge) {
       return blocked('Traffic destination changed', 'Keep the original app paused and re-plan the exact replacement destination.');
     }
-    const result = getCloudflareAdapter(hostname);
+    const result = await resolveCloudflareEdgeTransportThroughRegistry(hostname);
     const sourceAdapter = await hostingAdapter(params);
-    if ('error' in result || !supportsEdgeTraffic(result.adapter) || !sourceAdapter) {
-      return blocked('Traffic switching is unavailable', 'The source hosting connection and owned Cloudflare route must both be available.');
+    if ('error' in result || !supportsEdgeTraffic(result.transport) || !sourceAdapter) {
+      return blocked('Traffic switching is unavailable', 'error' in result && result.pluginMissing
+        ? result.error
+        : 'The source hosting connection and owned Cloudflare route must both be available.');
     }
+    const edgeAdapter = result.transport;
     const fresh = await observeEnvironmentMaintenance({ project: params.project, environment,
       environmentSpec: params.environmentSpec, hostingAdapter: sourceAdapter });
     const target = fresh.routing?.target;
@@ -144,15 +147,15 @@ export async function applyMaintenanceAction(params: {
     }
     let proposed: MaintenanceEdgeBinding;
     try {
-      proposed = await result.adapter.prepareTrafficEdge(hostname, target, currentBinding.edge);
+      proposed = await edgeAdapter.prepareTrafficEdge(hostname, target, currentBinding.edge);
     } catch {
       return blocked('Traffic route could not be verified', 'The exact owned route must be verified before switching traffic.');
     }
     environment = saveBinding(params.ctx, environment, { ...currentBinding, mode, state: 'entering',
       pendingEdge: proposed, updatedAt: new Date().toISOString() });
-    const receipt = await result.adapter.ensureTrafficEdge(hostname, target, proposed);
+    const receipt = await edgeAdapter.ensureTrafficEdge(hostname, target, proposed);
     if (!receipt.success) return blocked('Traffic switch was not verified', receipt.error ?? receipt.message);
-    const verified = await settled(() => result.adapter.observeTrafficEdge(hostname, target, proposed));
+    const verified = await settled(() => edgeAdapter.observeTrafficEdge(hostname, target, proposed));
     if (verified.state !== 'active' || !verified.markerVerified) {
       return blocked('Traffic switch is still being verified', 'The proposed route is saved. Re-plan to reconcile this same destination.');
     }
@@ -169,13 +172,15 @@ export async function applyMaintenanceAction(params: {
     if (!hostname || hostname !== params.environmentSpec.domain) {
       return blocked('Maintenance edge target changed', 'The reviewed hostname no longer matches desired state.');
     }
-    const result = getCloudflareAdapter(hostname);
-    if ('error' in result || !supportsEdgeMaintenance(result.adapter)) {
-      return blocked('Cloudflare maintenance edge is unavailable', 'Connect Cloudflare with Workers Scripts and Workers Routes write access, then re-run hv_plan.');
+    const result = await resolveCloudflareEdgeTransportThroughRegistry(hostname);
+    if ('error' in result || !supportsEdgeMaintenance(result.transport)) {
+      return blocked('Cloudflare maintenance edge is unavailable', 'error' in result && result.pluginMissing
+        ? result.error
+        : 'Connect Cloudflare with Workers Scripts and Workers Routes write access, then re-run hv_plan.');
     }
+    const edgeAdapter = result.transport;
     if (operation === MAINTENANCE_OPERATIONS.edgeEnable) {
-      const contentHash = (result.adapter as { maintenanceContentHash?: (value: string) => string })
-        .maintenanceContentHash?.(hostname);
+      const contentHash = edgeAdapter.maintenanceContentHash?.(hostname);
       if (!contentHash) return blocked('Maintenance edge content is unavailable', 'The connected Cloudflare adapter cannot produce the reviewed maintenance marker.');
       if (currentBinding?.pendingEdge && params.environmentSpec.maintenance?.page === 'off') {
         return blocked('A previous traffic switch still needs verification', 'Reconcile that exact destination before changing the maintenance page.');
@@ -189,7 +194,7 @@ export async function applyMaintenanceAction(params: {
           pendingEdge: { ...prior, contentHash }, updatedAt: new Date().toISOString() });
       }
       const appName = params.project.name.replace(/[-_]+/g, ' ').replace(/\b\w/g, (char) => char.toUpperCase());
-      const receipt = await result.adapter.ensureMaintenanceEdge(hostname, contentHash, currentBinding?.edge, { appName });
+      const receipt = await edgeAdapter.ensureMaintenanceEdge(hostname, contentHash, currentBinding?.edge, { appName });
       if (!receipt.success) {
         return blocked('Maintenance edge was not enabled', receipt.error ?? receipt.message);
       }
@@ -205,7 +210,7 @@ export async function applyMaintenanceAction(params: {
         pendingEdge: undefined,
         updatedAt: new Date().toISOString(),
       });
-      const verified = await settled(() => result.adapter.observeMaintenanceEdge(hostname, edge));
+      const verified = await settled(() => edgeAdapter.observeMaintenanceEdge(hostname, edge));
       if (verified.state !== 'active' || !verified.markerVerified) {
         return blocked(
           'Maintenance edge marker was not verified',
@@ -236,7 +241,7 @@ export async function applyMaintenanceAction(params: {
         'Every workload must match its pre-maintenance state and PostgreSQL must be unfenced before the edge can be removed.'
       );
     }
-    const receipt = await result.adapter.removeMaintenanceEdge(currentBinding.edge);
+    const receipt = await edgeAdapter.removeMaintenanceEdge(currentBinding.edge);
     if (!receipt.success) return blocked('Maintenance edge was not removed', receipt.error ?? receipt.message);
     const { edge: _removed, ...remaining } = currentBinding;
     saveBinding(params.ctx, environment, {

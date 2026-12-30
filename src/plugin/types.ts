@@ -9,6 +9,7 @@ import type { PlanAction } from '../domain/plan/plan.types.js';
 import type {
   CloudflareDnsObservationTransport,
   CloudflareDomainRedirectsTransport,
+  CloudflareEdgeTransport,
   CloudflareEmailRoutingTransport,
   CloudflareRegistrarTransport,
   CloudflareTurnstileTransport,
@@ -401,6 +402,16 @@ export interface HypervibePluginCloudflareIntegration {
     | { error: string; connectionMissing?: true; unreadable?: true }
     | Promise<
       | { transport: CloudflareRegistrarTransport }
+      | { error: string; connectionMissing?: true; unreadable?: true }
+    >;
+  edge?: (
+    ctx: PluginReadContext,
+    scopeHint?: string
+  ) =>
+    | { transport: CloudflareEdgeTransport; scope: string | null }
+    | { error: string; connectionMissing?: true; unreadable?: true }
+    | Promise<
+      | { transport: CloudflareEdgeTransport; scope: string | null }
       | { error: string; connectionMissing?: true; unreadable?: true }
     >;
   dnsObservation?: CloudflareDnsObservationTransport;

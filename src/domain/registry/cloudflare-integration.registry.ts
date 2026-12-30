@@ -1,6 +1,8 @@
 import type { FailureDiagnostic } from '../errors/failure-diagnostic.js';
 import type { DnsObservation, DnsObservedRecord, DnsRecordType, DnsZoneIdentity, DnsZoneObservation } from '../ports/dns.port.js';
 import type { EngineProviderRequirement } from '../ports/infrastructure-engine.port.js';
+import type { IEdgeMaintenanceAdapter, IEdgeTrafficAdapter, TrafficEdgeBinding } from '../ports/maintenance.port.js';
+import type { CloudflareTurnstileWidget } from '../spec/turnstile.js';
 import {
   assertAuthoritativeCloudflareProviderPin,
   missingCloudflarePluginMessage,
@@ -47,14 +49,93 @@ export interface CloudflareRegistrarTransport {
   hasActiveRegistration(accountId: string, domainName: string): Promise<boolean>;
 }
 
+export interface CloudflareZoneSummary {
+  id: string;
+  name: string;
+  status?: string;
+  account?: {
+    id: string;
+    name?: string;
+  };
+}
+
+export interface CloudflareDnsRecordSummary {
+  id: string;
+  zone_id: string;
+  zone_name?: string;
+  name: string;
+  type: string;
+  content: string;
+  proxied: boolean;
+  proxiable?: boolean;
+  ttl: number;
+  priority?: number;
+  created_on?: string;
+  modified_on?: string;
+}
+
+export interface CloudflareEmailRoutingSettingsSummary {
+  id: string;
+  enabled: boolean;
+  name: string;
+  status?: 'ready' | 'unconfigured' | 'misconfigured' | 'misconfigured/locked' | 'unlocked' | string;
+  created?: string;
+  modified?: string;
+  skip_wizard?: boolean;
+  tag?: string;
+}
+
+export interface CloudflareEmailRoutingAddressSummary {
+  id: string;
+  email: string;
+  created?: string;
+  modified?: string;
+  tag?: string;
+  verified?: string | null;
+}
+
+export interface CloudflareEmailRoutingRuleSummary {
+  id: string;
+  name?: string;
+  enabled: boolean;
+  actions: Array<{ type: 'drop' | 'forward' | 'worker'; value?: string[] }>;
+  matchers: Array<{ type: 'all' | 'literal'; field?: 'to'; value?: string }>;
+  priority?: number;
+  tag?: string;
+}
+
+export interface CloudflareRedirectRuleSummary {
+  id?: string;
+  ref?: string;
+  description?: string;
+  enabled?: boolean;
+  expression: string;
+  action: string;
+  action_parameters?: Record<string, unknown>;
+}
+
+export interface CloudflareRedirectRulesetSummary {
+  id: string;
+  name: string;
+  description?: string;
+  kind: string;
+  phase: string;
+  rules: CloudflareRedirectRuleSummary[];
+}
+
+export type CloudflareDynamicRedirectRulesetObservation =
+  | { status: 'present'; ruleset: CloudflareRedirectRulesetSummary }
+  | { status: 'absent' }
+  | { status: 'forbidden'; message: string };
+
 /**
  * Narrow read-only DNS observation & zone discovery transport for Cloudflare.
  * Core retains OpenTofu execution, authoritative 5.19.1 lock hashes, and DNS
  * resource rendering.
  */
 export interface CloudflareDnsObservationTransport {
-  observeZone(zone: DnsZoneIdentity, token: string): Promise<DnsObservation<DnsZoneObservation>>;
-  observeRecordSets(zone: DnsZoneIdentity, token: string, name: string, type: DnsRecordType): Promise<DnsObservation<DnsObservedRecord[]>>;
+  observeZone(zone: DnsZoneIdentity, token: string, fetchImpl?: typeof fetch): Promise<DnsObservation<DnsZoneObservation>>;
+  observeRecordSets(zone: DnsZoneIdentity, token: string, name: string, type: DnsRecordType, fetchImpl?: typeof fetch): Promise<DnsObservation<DnsObservedRecord[]>>;
   discoverZones(params: {
     name: string;
     token: string;
@@ -67,57 +148,47 @@ export interface CloudflareDnsObservationTransport {
  * Narrow Turnstile read-only client. Core retains `turnstile.ts` planning,
  * OpenTofu widget execution, creation-denial classification, and secret delivery.
  */
-export interface CloudflareTurnstileWidgetSummary {
-  siteKey: string;
-  name: string;
-  domains: string[];
-  mode: 'managed' | 'non-interactive' | 'invisible';
-  kept: {
-    bot_fight_mode?: boolean;
-    clearance_level?: string;
-    region?: string;
-    ephemeral_id?: boolean;
-    offlabel?: boolean;
-  };
-  preservedFingerprint: string;
-}
+export type CloudflareTurnstileWidgetSummary = CloudflareTurnstileWidget;
 
 export interface CloudflareTurnstileTransport {
-  listWidgets(accountId: string, token: string): Promise<CloudflareTurnstileWidgetSummary[]>;
-  getWidgetSecret(accountId: string, siteKey: string, token: string): Promise<string>;
+  listWidgets(accountId: string, token: string): Promise<CloudflareTurnstileWidget[]>;
+  getWidgetPair(accountId: string, siteKey: string, token: string): Promise<{ siteKey: string; secret: string }>;
 }
 
 /**
- * Narrow Email Routing read-only observation client. Core retains
- * `email-routing.ts` planning and OpenTofu rendering/execution.
+ * Narrow Email Routing & legacy SendGrid Cloudflare DNS read-only observation client.
+ * Core retains `email-routing.ts` / `email-plan.service.ts` planning and OpenTofu rendering/execution.
  */
 export interface CloudflareEmailRoutingTransport {
-  observeZoneRouting(params: {
-    accountId: string;
+  findZone(params: {
+    domain: string;
+    token: string;
+    accountId?: string;
+  }): Promise<CloudflareZoneSummary | null>;
+  listDnsRecords(params: {
     zoneId: string;
     token: string;
-  }): Promise<{
-    settings: { id: string; enabled: boolean; name?: string; status?: string };
-    addresses: Array<{ id: string; email: string; verified?: string | null }>;
-    rules: Array<{
-      id: string;
-      name?: string;
-      enabled: boolean;
-      actions: Array<{ type: 'drop' | 'forward' | 'worker'; value?: string[] }>;
-      matchers: Array<{ type: 'all' | 'literal'; field?: 'to'; value?: string }>;
-      priority?: number;
-      tag?: string;
-    }>;
-    catchAll: {
-      id: string;
-      name?: string;
-      enabled: boolean;
-      actions: Array<{ type: 'drop' | 'forward' | 'worker'; value?: string[] }>;
-      matchers: Array<{ type: 'all' | 'literal'; field?: 'to'; value?: string }>;
-      priority?: number;
-      tag?: string;
-    };
-  }>;
+    accountId?: string;
+  }): Promise<CloudflareDnsRecordSummary[]>;
+  getSettings(params: {
+    zoneId: string;
+    token: string;
+    accountId?: string;
+  }): Promise<CloudflareEmailRoutingSettingsSummary>;
+  listAddresses(params: {
+    accountId: string;
+    token: string;
+  }): Promise<CloudflareEmailRoutingAddressSummary[]>;
+  listRules(params: {
+    zoneId: string;
+    token: string;
+    accountId?: string;
+  }): Promise<CloudflareEmailRoutingRuleSummary[]>;
+  getCatchAll(params: {
+    zoneId: string;
+    token: string;
+    accountId?: string;
+  }): Promise<CloudflareEmailRoutingRuleSummary>;
 }
 
 /**
@@ -125,27 +196,38 @@ export interface CloudflareEmailRoutingTransport {
  * `domain-redirects.ts` planning and OpenTofu rendering/execution.
  */
 export interface CloudflareDomainRedirectsTransport {
+  findZone(params: {
+    zoneName: string;
+    token: string;
+    accountId?: string;
+  }): Promise<CloudflareZoneSummary | null>;
   observeZoneRedirects(params: {
     zoneId: string;
     token: string;
+    accountId?: string;
   }): Promise<{
-    dnsRecords: Array<{
-      id: string;
-      zone_id: string;
-      name: string;
-      type: string;
-      content: string;
-      proxied: boolean;
-      ttl: number;
-    }>;
-    ruleset: {
-      id: string;
-      name?: string;
-      description?: string;
-      rules: Array<Record<string, unknown>>;
-    } | null;
+    dnsRecords: CloudflareDnsRecordSummary[];
+    ruleset: CloudflareDynamicRedirectRulesetObservation;
   }>;
 }
+
+/**
+ * Narrow Worker/edge maintenance & traffic handoff transport.
+ * Core retains maintenance/cutover/handoff planning, approval gates, and atomic bindings.
+ */
+export interface CloudflareEdgeTransport extends IEdgeMaintenanceAdapter, IEdgeTrafficAdapter {
+  maintenanceContentHash?(hostname: string): string;
+  checkMaintenanceEdgePrerequisites?(
+    hostname: string,
+    connectionScope?: string
+  ): Promise<{ ready: true } | { ready: false; reason: string }>;
+  inspectRetiredForwarder?(binding: TrafficEdgeBinding): Promise<'owned' | 'absent'>;
+  deleteRetiredForwarder?(binding: TrafficEdgeBinding): Promise<void>;
+}
+
+export type CloudflareEdgeResolution =
+  | { transport: CloudflareEdgeTransport; scope: string | null }
+  | { error: string; connectionMissing?: true; unreadable?: true; pluginMissing?: true };
 
 /**
  * Narrow proxy/SSL posture inspection transport (read-only).
@@ -166,6 +248,10 @@ export type CloudflareRegistrarResolution =
   | { transport: CloudflareRegistrarTransport }
   | { error: string; connectionMissing?: true; unreadable?: true; pluginMissing?: true };
 
+export type CloudflareEmailSessionResolution =
+  | { transport: CloudflareEmailRoutingTransport; token: string; accountId?: string }
+  | { error: string; connectionMissing?: true; unreadable?: true; pluginMissing?: true };
+
 export interface CloudflareIntegrationHandler {
   /** Plugin or temporary built-in source name for ownership/diagnostics. */
   owner: string;
@@ -174,9 +260,11 @@ export interface CloudflareIntegrationHandler {
   /** Authoritative Cloudflare OpenTofu pin validated against host-owned hashes. */
   providerPin?: EngineProviderRequirement;
   registrar?: (scopeHint?: string) => CloudflareRegistrarResolution | Promise<CloudflareRegistrarResolution>;
+  edge?: (scopeHint?: string) => CloudflareEdgeResolution | Promise<CloudflareEdgeResolution>;
   dnsObservation?: CloudflareDnsObservationTransport;
   turnstile?: CloudflareTurnstileTransport;
   emailRouting?: CloudflareEmailRoutingTransport;
+  resolveEmailSession?: (scopeHints: string[]) => CloudflareEmailSessionResolution | Promise<CloudflareEmailSessionResolution>;
   domainRedirects?: CloudflareDomainRedirectsTransport;
   observeWebDomainPosture?: (params: {
     hostname: string;
@@ -240,4 +328,30 @@ export async function resolveCloudflareRegistrarTransportThroughRegistry(
     };
   }
   return await active.registrar(scopeHint);
+}
+
+export async function resolveCloudflareEdgeTransportThroughRegistry(
+  scopeHint?: string
+): Promise<CloudflareEdgeResolution> {
+  const active = getActiveCloudflareIntegration();
+  if (!active?.edge) {
+    return {
+      error: missingCloudflarePluginMessage('Cloudflare Worker edge routing'),
+      pluginMissing: true,
+    };
+  }
+  return await active.edge(scopeHint);
+}
+
+export async function resolveCloudflareEmailSessionThroughRegistry(
+  scopeHints: string[]
+): Promise<CloudflareEmailSessionResolution> {
+  const active = getActiveCloudflareIntegration();
+  if (!active?.emailRouting || !active.resolveEmailSession) {
+    return {
+      error: missingCloudflarePluginMessage('Cloudflare Email Routing and DNS observation'),
+      pluginMissing: true,
+    };
+  }
+  return await active.resolveEmailSession(scopeHints);
 }

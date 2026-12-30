@@ -570,9 +570,73 @@ export function registerPlugin(plugin: HypervibePlugin, options: RegisterPluginO
             },
           }
           : {}),
+        ...(cloudflareIntegration.edge
+          ? {
+            edge: async (scopeHint) => {
+              assertRegistrationActive();
+              const resolved = await cloudflareIntegration.edge!(createStandalonePluginReadContext(allowedProviders), scopeHint);
+              assertRegistrationActive();
+              return 'transport' in resolved
+                ? { transport: guardTransport(resolved.transport), scope: resolved.scope }
+                : resolved;
+            },
+          }
+          : {}),
         ...(cloudflareIntegration.dnsObservation ? { dnsObservation: guardTransport(cloudflareIntegration.dnsObservation) } : {}),
         ...(cloudflareIntegration.turnstile ? { turnstile: guardTransport(cloudflareIntegration.turnstile) } : {}),
-        ...(cloudflareIntegration.emailRouting ? { emailRouting: guardTransport(cloudflareIntegration.emailRouting) } : {}),
+        ...(cloudflareIntegration.emailRouting
+          ? (() => {
+            const guardedEmailRouting = guardTransport(cloudflareIntegration.emailRouting!);
+            return {
+              emailRouting: guardedEmailRouting,
+              resolveEmailSession: (scopeHints: string[]) => {
+                assertRegistrationActive();
+                const readCtx = createStandalonePluginReadContext(allowedProviders);
+                const all = readCtx.listConnections('cloudflare');
+                const verified = all.filter((entry) => entry.status === 'verified');
+                // Match ConnectionRepository.findBestVerifiedMatchFromHints priority:
+                // exhaust exact matches across hints, then wildcard matches, then global (scope === null).
+                const pickScoped = (pool: typeof all) => {
+                  for (const hint of scopeHints) {
+                    const exact = pool.find((entry) => entry.scope === hint);
+                    if (exact) return exact;
+                  }
+                  for (const hint of scopeHints) {
+                    const wildcard = pool.find((entry) => entry.scope?.endsWith('/*') && hint.startsWith(entry.scope.slice(0, -1)));
+                    if (wildcard) return wildcard;
+                  }
+                  return pool.find((entry) => entry.scope === null);
+                };
+                const chosen = pickScoped(verified);
+                if (chosen) {
+                  const decrypted = readCtx.decryptConnection<{ apiToken?: string; accountId?: string }>(chosen);
+                  if (decrypted.kind !== 'ok') {
+                    return {
+                      error: 'Saved cloudflare connection could not be decrypted. Reconnect it before continuing.',
+                      unreadable: true as const,
+                    };
+                  }
+                  if (!decrypted.credentials.apiToken) {
+                    return {
+                      error: 'Saved cloudflare connection is missing an API token. Reconnect it before continuing.',
+                      unreadable: true as const,
+                    };
+                  }
+                  return {
+                    transport: guardedEmailRouting,
+                    token: decrypted.credentials.apiToken,
+                    ...(decrypted.credentials.accountId ? { accountId: decrypted.credentials.accountId } : {}),
+                  };
+                }
+                const unverified = pickScoped(all);
+                if (unverified) {
+                  return { error: readCtx.connectionVerificationMessage(unverified), connectionMissing: true as const };
+                }
+                return { error: 'No verified cloudflare connection found.', connectionMissing: true as const };
+              },
+            };
+          })()
+          : {}),
         ...(cloudflareIntegration.domainRedirects ? { domainRedirects: guardTransport(cloudflareIntegration.domainRedirects) } : {}),
         ...(cloudflareIntegration.observeWebDomainPosture
           ? {

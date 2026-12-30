@@ -2,13 +2,6 @@ import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
 import {
-  CloudflareAdapter,
-  type CloudflareCredentials,
-  type CloudflareDnsRecord,
-  type CloudflareRedirectRule,
-  type CloudflareRedirectRuleset,
-} from '../adapters/providers/cloudflare/cloudflare.adapter.js';
-import {
   domainRedirectsConfiguration,
   domainRedirectsEngineBackend,
   domainRedirectsState,
@@ -24,6 +17,13 @@ import {
   type DomainRedirectsPlanReview,
   type PreservedRedirectRule,
 } from '../adapters/providers/cloudflare/tofu/domain-redirects.js';
+import { missingCloudflarePluginMessage } from '../domain/plan/cloudflare-plugin.contract.js';
+import {
+  getActiveCloudflareIntegration,
+  type CloudflareDnsRecordSummary as CloudflareDnsRecord,
+  type CloudflareRedirectRuleSummary as CloudflareRedirectRule,
+  type CloudflareRedirectRulesetSummary as CloudflareRedirectRuleset,
+} from '../domain/registry/cloudflare-integration.registry.js';
 import { ConvergeExecutor, type ActionResult } from '../domain/plan/converge.executor.js';
 import {
   domainRedirectAction,
@@ -31,7 +31,6 @@ import {
   type DomainRedirectDecision,
 } from '../domain/plan/domain-redirects.contract.js';
 import { engineSegmentOf, type EngineActionSegment, type EngineStateIdentity } from '../domain/ports/infrastructure-engine.port.js';
-import { findCloudflareZone } from '../domain/services/cloudflare-ops.service.js';
 import { cloudflareTokenForm, formatConnectionGuidance } from '../domain/services/connection-guidance.js';
 import { cloudflareScopeHintsForDomain } from '../domain/services/domain-scope.js';
 import { environmentDomainRedirects } from '../domain/services/infrastructure-engine-selection.js';
@@ -169,19 +168,27 @@ async function access(ctx: CommandContext, target: EnginePlanParams) {
   if (!connection) {
     return stop(`No verified Cloudflare connection matches ${resolved.zoneName}. ${formatConnectionGuidance('cloudflare', { scope: resolved.zoneName })}`);
   }
-  let credentials: CloudflareCredentials;
+  const redirectsTransport = getActiveCloudflareIntegration()?.domainRedirects;
+  if (!redirectsTransport) {
+    return stop(missingCloudflarePluginMessage('Cloudflare domain redirects'));
+  }
+
+  let credentials: { apiToken?: string; accountId?: string };
   try {
-    credentials = ctx.secretStore.decryptObject<CloudflareCredentials>(connection.credentialsEncrypted);
+    credentials = ctx.secretStore.decryptObject<{ apiToken?: string; accountId?: string }>(connection.credentialsEncrypted);
   } catch {
     return stop(`The saved Cloudflare connection for ${resolved.zoneName} is unreadable. Reconnect it with hv_connections.`);
   }
   if (!credentials.apiToken) {
     return stop(`The saved Cloudflare connection for ${resolved.zoneName} is missing an API token. Reconnect it with hv_connections.`);
   }
+  const token = credentials.apiToken;
 
-  const adapter = new CloudflareAdapter();
-  adapter.connect(credentials);
-  const zone = await findCloudflareZone(adapter, resolved.zoneName).catch(() => null);
+  const zone = await redirectsTransport.findZone({
+    zoneName: resolved.zoneName,
+    token,
+    ...(credentials.accountId ? { accountId: credentials.accountId } : {}),
+  }).catch(() => null);
   if (!zone || zone.id !== resolved.zoneId || zone.name !== resolved.zoneName || zone.account?.id !== resolved.accountId) {
     return stop(`Cloudflare zone "${resolved.zoneName}" (${resolved.zoneId}) could not be verified with the saved connection. Check that the token has Zone Read and DNS Edit permissions.`);
   }
@@ -216,10 +223,11 @@ async function access(ctx: CommandContext, target: EnginePlanParams) {
   };
 
   const observeLive = async (): Promise<LiveObservation> => {
-    const [dnsRecords, rulesetObs] = await Promise.all([
-      adapter.listDnsRecords(resolved.zoneId),
-      adapter.getDynamicRedirectRuleset(resolved.zoneId),
-    ]);
+    const { dnsRecords, ruleset: rulesetObs } = await redirectsTransport.observeZoneRedirects({
+      zoneId: resolved.zoneId,
+      token,
+      ...(credentials.accountId ? { accountId: credentials.accountId } : {}),
+    });
     if (rulesetObs.status === 'forbidden') {
       return stop(
         `The Cloudflare token for ${resolved.zoneName} cannot access Single Redirect rules. `

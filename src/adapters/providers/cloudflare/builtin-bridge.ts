@@ -108,12 +108,127 @@ export function createBuiltinCloudflareIntegration(): CloudflareIntegrationHandl
         });
         return candidates;
       },
-      observeZone(zone, token) {
-        return new HttpDnsObserver(zone, token).observeZone();
+      observeZone(zone, token, fetchImpl) {
+        return new HttpDnsObserver(zone, token, fetchImpl).observeZone();
       },
-      observeRecordSets(zone, token, name, type) {
-        return new HttpDnsObserver(zone, token).observeRecordSets(name, type);
+      observeRecordSets(zone, token, name, type, fetchImpl) {
+        return new HttpDnsObserver(zone, token, fetchImpl).observeRecordSets(name, type);
       },
+    },
+    turnstile: {
+      async listWidgets(accountId, token) {
+        const { CloudflareTurnstile } = await import('./turnstile.client.js');
+        return new CloudflareTurnstile(accountId, token).list();
+      },
+      async getWidgetPair(accountId, siteKey, token) {
+        const { CloudflareTurnstile } = await import('./turnstile.client.js');
+        return new CloudflareTurnstile(accountId, token).pair(siteKey);
+      },
+    },
+    emailRouting: {
+      async findZone({ domain, token, accountId }) {
+        const [{ CloudflareAdapter }, { findCloudflareZone }] = await Promise.all([
+          import('./cloudflare.adapter.js'),
+          import('../../../domain/services/cloudflare-ops.service.js'),
+        ]);
+        const adapter = new CloudflareAdapter();
+        adapter.connect({ apiToken: token, ...(accountId ? { accountId } : {}) });
+        return findCloudflareZone(adapter, domain);
+      },
+      async listDnsRecords({ zoneId, token, accountId }) {
+        const { CloudflareAdapter } = await import('./cloudflare.adapter.js');
+        const adapter = new CloudflareAdapter();
+        adapter.connect({ apiToken: token, ...(accountId ? { accountId } : {}) });
+        return adapter.listDnsRecords(zoneId);
+      },
+      async getSettings({ zoneId, token, accountId }) {
+        const { CloudflareAdapter } = await import('./cloudflare.adapter.js');
+        const adapter = new CloudflareAdapter();
+        adapter.connect({ apiToken: token, ...(accountId ? { accountId } : {}) });
+        return adapter.getEmailRoutingSettings(zoneId);
+      },
+      async listAddresses({ accountId, token }) {
+        const { CloudflareAdapter } = await import('./cloudflare.adapter.js');
+        const adapter = new CloudflareAdapter();
+        adapter.connect({ apiToken: token, accountId });
+        return adapter.listEmailRoutingAddresses(accountId);
+      },
+      async listRules({ zoneId, token, accountId }) {
+        const { CloudflareAdapter } = await import('./cloudflare.adapter.js');
+        const adapter = new CloudflareAdapter();
+        adapter.connect({ apiToken: token, ...(accountId ? { accountId } : {}) });
+        return adapter.listEmailRoutingRules(zoneId);
+      },
+      async getCatchAll({ zoneId, token, accountId }) {
+        const { CloudflareAdapter } = await import('./cloudflare.adapter.js');
+        const adapter = new CloudflareAdapter();
+        adapter.connect({ apiToken: token, ...(accountId ? { accountId } : {}) });
+        return adapter.getEmailRoutingCatchAll(zoneId);
+      },
+    },
+    async resolveEmailSession(scopeHints) {
+      const [{ ConnectionRepository }, { getSecretStore }, { formatConnectionGuidance }] = await Promise.all([
+        import('../../db/repositories/connection.repository.js'),
+        import('../../secrets/secret-store.js'),
+        import('../../../domain/services/connection-guidance.js'),
+      ]);
+      const connection = new ConnectionRepository().findBestMatchFromHints('cloudflare', scopeHints);
+      if (!connection) {
+        return {
+          error: `No Cloudflare connection found. ${formatConnectionGuidance('cloudflare', { scope: scopeHints[0] })}`,
+          connectionMissing: true as const,
+        };
+      }
+      let credentials: { apiToken?: string; accountId?: string };
+      try {
+        credentials = getSecretStore().decryptObject<{ apiToken?: string; accountId?: string }>(connection.credentialsEncrypted);
+      } catch {
+        return {
+          error: 'Saved Cloudflare connection could not be decrypted. Reconnect it before continuing.',
+          unreadable: true as const,
+        };
+      }
+      if (!credentials.apiToken) {
+        return {
+          error: 'Saved Cloudflare connection is missing an API token. Reconnect it before continuing.',
+          unreadable: true as const,
+        };
+      }
+      const self = createBuiltinCloudflareIntegration();
+      return {
+        transport: self.emailRouting!,
+        token: credentials.apiToken,
+        ...(credentials.accountId ? { accountId: credentials.accountId } : {}),
+      };
+    },
+    domainRedirects: {
+      async findZone({ zoneName, token, accountId }) {
+        const [{ CloudflareAdapter }, { findCloudflareZone }] = await Promise.all([
+          import('./cloudflare.adapter.js'),
+          import('../../../domain/services/cloudflare-ops.service.js'),
+        ]);
+        const adapter = new CloudflareAdapter();
+        adapter.connect({ apiToken: token, ...(accountId ? { accountId } : {}) });
+        return findCloudflareZone(adapter, zoneName);
+      },
+      async observeZoneRedirects({ zoneId, token, accountId }) {
+        const { CloudflareAdapter } = await import('./cloudflare.adapter.js');
+        const adapter = new CloudflareAdapter();
+        adapter.connect({ apiToken: token, ...(accountId ? { accountId } : {}) });
+        const [dnsRecords, ruleset] = await Promise.all([
+          adapter.listDnsRecords(zoneId),
+          adapter.getDynamicRedirectRuleset(zoneId),
+        ]);
+        return { dnsRecords, ruleset };
+      },
+    },
+    async edge(scopeHint) {
+      const cloudflareOps = await import('../../../domain/services/cloudflare-ops.service.js');
+      const resolved = cloudflareOps.getCloudflareAdapter(scopeHint);
+      if ('error' in resolved) {
+        return { error: resolved.error, connectionMissing: true as const };
+      }
+      return { transport: resolved.adapter, scope: resolved.scope };
     },
     async observeWebDomainPosture({ hostname, connectionScope, zoneScope }) {
       const cloudflareOps = await import('../../../domain/services/cloudflare-ops.service.js');

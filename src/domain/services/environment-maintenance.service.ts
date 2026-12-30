@@ -14,7 +14,7 @@ import {
   supportsWorkloadMaintenance,
 } from '../ports/maintenance.port.js';
 import type { EnvironmentSpec } from '../spec/spec.schema.js';
-import { getCloudflareAdapter } from './cloudflare-ops.service.js';
+import { resolveCloudflareEdgeTransportThroughRegistry } from '../registry/cloudflare-integration.registry.js';
 import { resolveExternalDatabaseUrl } from './database-ops.service.js';
 import { observePostgresWriteFence } from './postgres-maintenance.service.js';
 import { observeDomainTarget } from './domain-target.service.js';
@@ -136,16 +136,25 @@ export async function observeEnvironmentMaintenance(params: {
   const binding = parseEnvironmentMaintenanceBinding(params.environment);
   const mode = maintenanceMode(params.environmentSpec, binding);
   const hostname = params.environmentSpec.domain ?? '';
-  const edgeResult = hostname ? getCloudflareAdapter(hostname) : { error: 'domain missing' };
+  const edgeResult = hostname
+    ? await resolveCloudflareEdgeTransportThroughRegistry(hostname)
+    : { error: 'domain missing' };
   const observeEdge = async (edgeBinding?: MaintenanceEdgeBinding) => !hostname
     ? { state: 'unknown' as const, hostname, markerVerified: false, reason: 'maintenance_domain_missing' }
-    : 'error' in edgeResult || !supportsEdgeMaintenance(edgeResult.adapter)
-      ? { state: 'unknown' as const, hostname, markerVerified: false, reason: 'maintenance_edge_connection_unavailable' }
+    : 'error' in edgeResult || !supportsEdgeMaintenance(edgeResult.transport)
+      ? {
+        state: 'unknown' as const,
+        hostname,
+        markerVerified: false,
+        reason: 'error' in edgeResult && edgeResult.pluginMissing
+          ? 'maintenance_edge_plugin_missing'
+          : 'maintenance_edge_connection_unavailable',
+      }
       : edgeBinding?.origin && edgeBinding.targetFingerprint
-        ? supportsEdgeTraffic(edgeResult.adapter)
-          ? await edgeResult.adapter.observeTrafficEdge(hostname, { origin: edgeBinding.origin, targetFingerprint: edgeBinding.targetFingerprint }, edgeBinding)
+        ? supportsEdgeTraffic(edgeResult.transport)
+          ? await edgeResult.transport.observeTrafficEdge(hostname, { origin: edgeBinding.origin, targetFingerprint: edgeBinding.targetFingerprint }, edgeBinding)
           : { state: 'unknown' as const, hostname, markerVerified: false, reason: 'maintenance_routing_unsupported' }
-        : await edgeResult.adapter.observeMaintenanceEdge(hostname, edgeBinding);
+        : await edgeResult.transport.observeMaintenanceEdge(hostname, edgeBinding);
   let edge = await observeEdge(binding?.edge);
   if (binding?.pendingEdge) {
     const pending = await observeEdge(binding.pendingEdge);

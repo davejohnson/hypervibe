@@ -9,7 +9,7 @@ import { requiresActionConfirmation, type PlanAction } from '../domain/plan/plan
 import { parseHostingBindings } from '../domain/ports/hosting.port.js';
 import { engineSegmentOf } from '../domain/ports/infrastructure-engine.port.js';
 import { supportsEdgeMaintenance, supportsEdgeTraffic, supportsWorkloadMaintenance } from '../domain/ports/maintenance.port.js';
-import { getCloudflareAdapter } from '../domain/services/cloudflare-ops.service.js';
+import { resolveCloudflareEdgeTransportThroughRegistry } from '../domain/registry/cloudflare-integration.registry.js';
 import { observedDomainService, supportsCustomDomainDetach, supportsScopedCustomDomainRead } from '../domain/services/domain-attach-policy.js';
 import { normalizeProviderDnsRecord, normalizeProviderDnsRecordForDomain } from '../domain/services/domain-dns-records.js';
 import { observeEngineDomainIdentity, observeEngineTargetHealth, type EngineDomainIdentity } from '../domain/services/domain-target.service.js';
@@ -28,9 +28,13 @@ const blocked = (error: unknown) => ({ blocked: [error instanceof DomainHandoffB
   : 'The hostname transfer could not verify its saved identities or provider observations. Preserve the live route.'] });
 
 async function verifyWorker(edge: HandoffReview['edge']) {
-  const connection = getCloudflareAdapter(edge.hostname);
-  if ('error' in connection || !supportsEdgeTraffic(connection.adapter)) return stop('The owned Cloudflare Worker route cannot be observed.');
-  const live = await connection.adapter.observeTrafficEdge(edge.hostname, edge, edge);
+  const connection = await resolveCloudflareEdgeTransportThroughRegistry(edge.hostname);
+  if ('error' in connection || !supportsEdgeTraffic(connection.transport)) {
+    return stop('error' in connection && connection.pluginMissing
+      ? connection.error
+      : 'The owned Cloudflare Worker route cannot be observed.');
+  }
+  const live = await connection.transport.observeTrafficEdge(edge.hostname, edge, edge);
   if (live.state !== 'active' || !live.markerVerified) stop('The public hostname does not return the verified marker for this exact Worker and destination.');
 }
 
@@ -318,9 +322,11 @@ function dnsStageFor(observed: Awaited<ReturnType<typeof inspect>>): HandoffDnsS
  */
 async function observeReleaseEdge(edge: HandoffReview['edge']) {
   const unknown = `Hypervibe cannot confirm that the Cloudflare Worker ${edge.scriptName} and its route for ${edge.hostname} are still the ones it recorded. Nothing was removed and the record is kept. Check that the Cloudflare connection can read and edit Workers and that the route was not changed, then plan again.`;
-  const connection = getCloudflareAdapter(edge.hostname);
-  if ('error' in connection || !supportsEdgeTraffic(connection.adapter) || !supportsEdgeMaintenance(connection.adapter)) return stop(unknown);
-  const { adapter } = connection;
+  const connection = await resolveCloudflareEdgeTransportThroughRegistry(edge.hostname);
+  if ('error' in connection || !supportsEdgeTraffic(connection.transport) || !supportsEdgeMaintenance(connection.transport)) {
+    return stop('error' in connection && connection.pluginMissing ? connection.error : unknown);
+  }
+  const adapter = connection.transport;
   // Reads only: the exact recorded route for this hostname, pointing at the recorded Worker, with nothing shadowing it.
   if (await adapter.prepareTrafficEdge(edge.hostname, edge, edge).then(() => true, () => false)) return { adapter, state: 'present' as const };
   const routes = await adapter.observeMaintenanceEdge(edge.hostname).catch(() => undefined);
@@ -452,9 +458,19 @@ export async function planDomainHandoff(ctx: CommandContext, params: Params, all
       if (observed.switched && !observed.dns.pending) {
         await verifyPublicDirectRoute(observed);
         if (owner?.platformBindings.directDomain) {
-          const connection = retireForwarder && getCloudflareAdapter(review.hostname);
-          if (connection && 'error' in connection) return stop(connection.error);
-          const remove = connection && await connection.adapter.inspectRetiredForwarder(review.edge) === 'owned';
+          let remove = false;
+          if (retireForwarder) {
+            const connection = await resolveCloudflareEdgeTransportThroughRegistry(review.hostname);
+            if ('error' in connection) return stop(connection.error);
+            if (typeof connection.transport.inspectRetiredForwarder !== 'function') {
+              return stop('The connected Cloudflare integration cannot inspect the retired forwarding script. Confirm its removal before continuing.');
+            }
+            const inspected = await connection.transport.inspectRetiredForwarder(review.edge);
+            if (inspected !== 'owned' && inspected !== 'absent') {
+              return stop('Cloudflare did not confirm whether the retired forwarding script is still present.');
+            }
+            remove = inspected === 'owned';
+          }
           return saveStep(ctx, params, observed.target, review, actionFor(review, remove ? 'retire-forwarder' : 'verify-direct'), false);
         }
         await observeReleaseEdge(review.edge);
@@ -596,9 +612,12 @@ async function runStep(ctx: CommandContext, params: Params, step: HandoffStep, r
     const observed = await inspectDirectHandoff(ctx, params, review);
     if (!isDeepStrictEqual(observed.target.platformBindings.directDomain, review)) return stop('The recorded direct hostname changed.');
     await verifyPublicDirectRoute(observed);
-    const connection = getCloudflareAdapter(review.hostname);
+    const connection = await resolveCloudflareEdgeTransportThroughRegistry(review.hostname);
     if ('error' in connection) return stop(connection.error);
-    await connection.adapter.deleteRetiredForwarder(review.edge);
+    if (typeof connection.transport.deleteRetiredForwarder !== 'function') {
+      return stop('The connected Cloudflare integration cannot delete the retired forwarding script.');
+    }
+    await connection.transport.deleteRetiredForwarder(review.edge);
     return { success: true, message: `Cloudflare confirmed removal of ${review.edge.scriptName}. Google serves ${review.hostname} directly.` };
   }
   if (step === 'withdraw') {

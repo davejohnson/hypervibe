@@ -1,7 +1,11 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Environment } from '../../entities/environment.entity.js';
 import type { Project } from '../../entities/project.entity.js';
 import type { ObservedState } from '../../ports/observe.port.js';
+import {
+  registerBuiltinCloudflareIntegration,
+  type CloudflareEdgeTransport,
+} from '../../registry/cloudflare-integration.registry.js';
 import { projectSpecSchema, type EnvironmentSpec } from '../../spec/spec.schema.js';
 import { observeEnvironmentMaintenance } from '../environment-maintenance.service.js';
 import { planMaintenance } from '../maintenance-plan.service.js';
@@ -12,11 +16,6 @@ const mocks = vi.hoisted(() => ({
   edge: vi.fn(),
 }));
 vi.mock('../database-ops.service.js', () => ({ resolveExternalDatabaseUrl: mocks.databaseUrl }));
-vi.mock('../cloudflare-ops.service.js', () => ({ getCloudflareAdapter: () => ({ adapter: {
-  observeMaintenanceEdge: mocks.edge,
-  ensureMaintenanceEdge: vi.fn(),
-  removeMaintenanceEdge: vi.fn(),
-} }) }));
 
 const project = { id: 'project-id', name: 'private-app' } as Project;
 const environment = {
@@ -48,6 +47,21 @@ const hostingAdapter = {
 beforeEach(() => {
   mocks.databaseUrl.mockReset().mockRejectedValue(new Error('Database is private-only'));
   mocks.edge.mockReset().mockResolvedValue({ state: 'active', hostname: 'app.example.com', markerVerified: true });
+  registerBuiltinCloudflareIntegration({
+    owner: 'test:cloudflare',
+    edge: () => ({
+      transport: {
+        observeMaintenanceEdge: mocks.edge,
+        ensureMaintenanceEdge: vi.fn(),
+        removeMaintenanceEdge: vi.fn(),
+      } as unknown as CloudflareEdgeTransport,
+      scope: 'app.example.com',
+    }),
+  });
+});
+
+afterEach(() => {
+  registerBuiltinCloudflareIntegration(undefined);
 });
 
 describe('application maintenance without database access', () => {
