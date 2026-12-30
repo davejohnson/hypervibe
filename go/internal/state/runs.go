@@ -39,6 +39,35 @@ type Receipt struct {
 	Timestamp  string `json:"timestamp"`
 }
 
+// Track each step separately. A repeated checkpoint replaces the outstanding
+// one, and a late success cannot erase a failure in the same attempt.
+type receiptState uint8
+
+const (
+	settled receiptState = iota
+	awaiting
+	rejected
+)
+
+func (s receiptState) next(status string) (receiptState, error) {
+	switch status {
+	case "pending":
+		if s == settled {
+			return awaiting, nil
+		}
+	case "success":
+		if s == awaiting {
+			return settled, nil
+		}
+	case "failure", "blocked":
+		return rejected, nil
+	case "skipped":
+	default:
+		return rejected, errors.New("unknown receipt status")
+	}
+	return s, nil
+}
+
 func (r *Reader) Run(ctx context.Context, project, env, id string) (*Run, error) {
 	if !r.label(project) || !r.label(env) {
 		return nil, nil
@@ -135,8 +164,10 @@ func (run *Run) readEvidence(raw []byte, hasError bool) error {
 		return errors.New("invalid or excessive run receipts")
 	}
 	run.Receipts = make([]Receipt, 0, len(records))
-	numbers := map[string]int{}
-	pending := map[string]bool{}
+	steps := make(map[string]struct {
+		number int
+		state  receiptState
+	})
 	releases := make(map[string]releaseCheckpoint)
 	for _, record := range records {
 		at, err := recordedTime(record.Timestamp)
@@ -146,9 +177,18 @@ func (run *Run) readEvidence(raw []byte, hasError bool) error {
 		if run.Status == "succeeded" && (at.Before(started) || at.After(completed)) {
 			return errors.New("receipt outside completed attempt")
 		}
-		if numbers[record.Step] == 0 {
-			numbers[record.Step] = len(numbers) + 1
+		step := steps[record.Step]
+		if step.number == 0 {
+			step.number = len(steps) + 1
 		}
+		if record.Status == "success" && len(record.Error) > 0 && record.Error.Kind() != 'n' {
+			return errors.New("successful receipt contains an error")
+		}
+		step.state, err = step.state.next(record.Status)
+		if err != nil {
+			return err
+		}
+		steps[record.Step] = step
 		if run.Status == "succeeded" {
 			if err := checkEngineOutcomes(record.Result); err != nil {
 				return err
@@ -159,28 +199,14 @@ func (run *Run) readEvidence(raw []byte, hasError bool) error {
 				}
 			}
 		}
-		// A native release can checkpoint the same step repeatedly before
-		// its final receipt. A sibling's success cannot resolve that step.
-		switch record.Status {
-		case "pending":
-			pending[record.Step] = true
-		case "success":
-			if len(record.Error) > 0 && record.Error.Kind() != 'n' {
-				return errors.New("successful receipt contains an error")
-			}
-			delete(pending, record.Step)
-		case "failure", "blocked":
-			if run.Status == "succeeded" {
-				return errors.New("unsuccessful receipt in completed run")
-			}
-		case "skipped":
-		default:
-			return errors.New("unknown receipt status")
-		}
-		run.Receipts = append(run.Receipts, Receipt{numbers[record.Step], record.Status, record.Timestamp})
+		run.Receipts = append(run.Receipts, Receipt{step.number, record.Status, record.Timestamp})
 	}
-	if run.Status == "succeeded" && len(pending) > 0 {
-		return errors.New("unresolved receipt in completed run")
+	if run.Status == "succeeded" {
+		for _, step := range steps {
+			if step.state != settled {
+				return errors.New("unresolved or unsuccessful receipt in completed run")
+			}
+		}
 	}
 	return nil
 }

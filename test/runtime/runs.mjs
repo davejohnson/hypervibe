@@ -9,7 +9,7 @@ export async function checkRuns(db, client, call) {
   const tool = (await client.listTools()).tools.find(t => t.name === 'hv_runs');
   assert.equal(tool?.annotations?.readOnlyHint, true, 'hv_runs must be read-only');
   assert.deepEqual(tool.inputSchema.required.toSorted(), ['action', 'env', 'project', 'runId']);
-  assert.deepEqual(tool.inputSchema.properties.action.enum, ['get']);
+  assert.deepEqual(tool.inputSchema.properties.action.enum, ['get', 'progress']);
 
   const projects = new ProjectRepository();
   const environments = new EnvironmentRepository();
@@ -21,6 +21,7 @@ export async function checkRuns(db, client, call) {
   environments.importRecorded({ projectId: project.id, name: 'stage' });
   const scope = { projectId: project.id, environmentId: environment.id };
   const get = runId => ({ action: 'get', project: 'store', env: 'prod', runId });
+  const progress = runId => ({ ...get(runId), action: 'progress' });
   const receipt = (id, step, status) => runs.addReceipt(id, {
     step: 'untrusted-marker-' + step, status, timestamp: new Date().toISOString(), result: { value: 'fixture-secret' },
   });
@@ -51,6 +52,21 @@ export async function checkRuns(db, client, call) {
       assert.equal(result.agentInstruction, undefined);
     }
     if (interrupted) assert.match(result.agentInstruction.message, /interrupted.*unknown/i);
+
+    const snapshot = await call('runs', progress(id));
+    const { receipts, id: runId, ...details } = run;
+    assert.equal(snapshot.result.ok, true);
+    assert.deepEqual(snapshot.result.data, {
+      ...details, runId, receiptCount: receipts.length, ...(receipts.length && { lastStep: receipts.at(-1) }),
+    });
+    assert.deepEqual(snapshot.result.agentInstruction, result.agentInstruction);
+    const text = snapshot.mcp.content[0].text;
+    assert(text.includes(status) && text.includes(`Receipt count · ${receipts.length}`));
+    assert.equal(text.match(/Step \d+ ·/g)?.length ?? 0, receipts.length ? 1 : 0);
+    const last = receipts.at(-1);
+    if (last) assert(text.includes(`Step ${last.stepNumber} · ${last.status} · ${last.timestamp}`));
+    if (result.agentInstruction) assert(text.includes(result.agentInstruction.message));
+    if (status === 'pending') assert.match(text, run.completedAt ? /ended with an unknown outcome/ : /no recorded completion/);
   }
 
   const deploy = runs.create({ ...scope, type: 'deploy', plan: { log: 'fixture-secret' } });
@@ -121,6 +137,12 @@ export async function checkRuns(db, client, call) {
   replaceReceipts(releaseId, saved);
 
   const history = runs.findById(next).receipts;
+  for (const status of ['failure', 'blocked']) {
+    replaceReceipts(next, [{ ...history[0], status }, ...history.slice(1)]);
+    await refused(progress(next), 'UNSUPPORTED');
+  }
+  replaceReceipts(next, [history[0], { ...history[2], step: 'sibling' }]);
+  await refused(progress(next), 'UNSUPPORTED');
   for (const outcome of ['succeeded', 'failed', 'unknown', 'not_started']) {
     replaceReceipts(next, [{ ...history[2], step: 'engine', result: { engineSegment: 'private', outcomes: { resource: outcome } } }]);
     if (outcome === 'succeeded') await read(next, 'succeeded', [[1, 'success']]);
@@ -136,6 +158,8 @@ export async function checkRuns(db, client, call) {
     await read(id, status, [[1, step]]);
   }
   const input = get(next);
+  await refused({ ...progress(next), waitSeconds: 25 }, 'VALIDATION');
+  await refused({ ...progress(next), afterReceipt: 3 }, 'VALIDATION');
   for (const patch of [{ project: undefined }, { env: undefined }, { runId: undefined }, { action: undefined },
     { action: 'mark-interrupted' }, { confirmStopped: true }, { planId: plan.id }, { runId: 'fixture-secret' }, { evn: 'prod' }]) {
     await refused({ ...input, ...patch }, 'VALIDATION');
@@ -143,6 +167,7 @@ export async function checkRuns(db, client, call) {
   const absent = await refused(get('aaaaaaaa-bbbb-4ccc-8ddd-000000000001'), 'NOT_FOUND');
   for (const patch of [{ project: 'other' }, { env: 'stage' }, { runId: plan.id }]) {
     assert.deepEqual(await refused({ ...input, ...patch }, 'NOT_FOUND'), absent);
+    assert.deepEqual(await refused({ ...progress(next), ...patch }, 'NOT_FOUND'), absent);
   }
   // SQLite checks the two foreign keys separately. Both rows can exist but
   // belong to different projects, even when their environment names match.
@@ -154,6 +179,7 @@ export async function checkRuns(db, client, call) {
   db.prepare("UPDATE runs SET status = 'succeeded' WHERE id = ?").run(next);
   receipt(next, 'other', 'pending');
   await refused(input, 'UNSUPPORTED');
+  await refused(progress(next), 'UNSUPPORTED');
   db.prepare("UPDATE runs SET receipts = ? WHERE id = ?").run('[{"status":"untrusted-marker"}]', next);
   await refused(input, 'UNSUPPORTED');
   // Exercise the pre-Git-remote project table on the same saved history.
