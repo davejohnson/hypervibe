@@ -28,7 +28,7 @@ import { currentWorkspaceDirectories, selectWorkspaceDirectory } from '../lib/wo
 interface ProjectResolutionOptions {
   project?: string;
   /** True verifies recorded state. 'existing' can initialize a checkout. 'identity' only locates a project and its workspace. */
-  readOnly?: boolean | 'existing' | 'identity';
+  readOnly?: boolean | 'existing' | 'identity' | { databaseImport: string };
 }
 
 export interface Repos {
@@ -123,7 +123,7 @@ export function createCommandContext(): CommandContext {
   const hydrateRepoBindings = (
     project: Project,
     bindings: NonNullable<ReturnType<typeof readRepoBindingsFile>> | null,
-    readOnly = false
+    readOnly: ProjectResolutionOptions['readOnly'] = false
   ): void => {
     if (!bindings) return;
 
@@ -147,6 +147,8 @@ export function createCommandContext(): CommandContext {
       hint: 'For an active local run, use hv_runs action="progress" with its runId. Check that you are in the checkout that started it. Reconcile the reviewed bindings before inspection.',
     });
     for (const [envName, { platformBindings }] of Object.entries(bindings.document.environments)) {
+      // A local archive import has no source environment and can only touch its dedicated target.
+      if (typeof readOnly === 'object' && readOnly.databaseImport !== envName) continue;
       const existing = repos.environments.findByProjectAndName(project.id, envName);
       if (!existing) {
         if (readOnly) throw readOnlyConflict();
@@ -219,7 +221,7 @@ export function createCommandContext(): CommandContext {
     if (existing) return existing;
     if (readOnly === 'identity') return null;
     const repoBindings = readRepoBindingsOrThrow(repoSpec.spec.project, startDir);
-    if (readOnly === true) {
+    if (readOnly === true || typeof readOnly === 'object') {
       throw new HvError('NOT_FOUND', 'The repository project is not recorded in Hypervibe.', {
         details: { setupFile: repoSpec.path, ...(repoBindings && { bindingsFile: repoBindings.path }),
           environments: Object.keys(repoSpec.spec.environments) },
@@ -266,7 +268,7 @@ export function createCommandContext(): CommandContext {
           return owner;
         }).immediate();
       }
-      hydrateRepoBindings(project, bindings, Boolean(readOnly));
+      hydrateRepoBindings(project, bindings, readOnly);
     }
     return project;
   };

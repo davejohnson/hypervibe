@@ -829,13 +829,14 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
       acceptLiveSecrets: z.array(z.string().min(1)).optional().describe('Delegated secret keys already set on the host to accept as-is (records fingerprint, writes nothing).'),
     },
     wrapCommandHandler(withSharedRecordNotes(async ({ project: projectRef, env, scope, postgresArchive, intent, services, envVars, envFile, includeEnvFile, secretRefs, acceptLiveSecrets, deleteFinalSnapshot, sharedRecord, allowPendingCertificate, retireForwarder }, sharedNotes, versions) => {
-      const project = ctx.resolveProjectOrThrow({ project: projectRef, readOnly: true });
       if (scope === 'database-import') {
         if (!projectRef || !env?.trim() || !postgresArchive || [services, envVars, envFile, includeEnvFile, secretRefs, acceptLiveSecrets,
           intent, deleteFinalSnapshot, sharedRecord, allowPendingCertificate, retireForwarder].some(value => value !== undefined)) {
           return invalidCall('A database import takes only project, env, scope and postgresArchive.');
         }
       } else if (postgresArchive !== undefined) return invalidCall('A backup file requires scope="database-import".');
+      const project = ctx.resolveProjectOrThrow({ project: projectRef,
+        readOnly: scope === 'database-import' && env ? { databaseImport: env.trim() } : true });
       if (retireForwarder && (scope !== 'domain-handoff' || allowPendingCertificate)) return commandError('VALIDATION', 'Retiring a forwarding script requires a completed direct hostname transfer.');
       if (allowPendingCertificate !== undefined && scope !== 'domain-handoff') return invalidCall('allowPendingCertificate applies to scope="domain-handoff" only.');
       if (sharedRecord !== undefined && scope !== 'domain-handoff') {
@@ -890,7 +891,7 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
       }
       const routingEnvironment = routingSpec ? commandEnvironment(routingSpec.spec, env, scope) : env?.trim() || ctx.resolveEnvironmentOrThrow(project).name;
       // A moved address is decided from the copy teammates share. Agree the two copies before any plan reads the record.
-      if (routingSpec && scope !== 'repository') {
+      if (routingSpec && scope !== 'repository' && scope !== 'database-import') {
         const shared = await syncMovedDomainRecord(ctx, { project, spec: routingSpec.spec, environmentName: routingEnvironment }, sharedRecord);
         if (shared.blocked) {
           return commandError('VALIDATION', 'The record of a moved address needs a decision before this environment can be planned.', { details: { blocked: [shared.blocked] },
@@ -2145,7 +2146,11 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
         }
         return commandSuccess(await reviewDnsZone(ctx, projectRef, env.trim(), { mode: 'browser_approval', planId }));
       }
-      const project = ctx.resolveProjectOrThrow({ project: projectRef });
+      const saved = ctx.repos.runs.findById(planId);
+      const target = saved?.type === 'plan' && asRecord(saved.plan)?.scope === 'database-import'
+        ? ctx.repos.environments.findById(saved.environmentId) : null;
+      const project = ctx.resolveProjectOrThrow({ project: projectRef,
+        ...(target && { readOnly: { databaseImport: target.name } }) });
       const specResult = specStore.get(project);
       if (!specResult) {
         throw noSpec(project.name);
