@@ -1305,6 +1305,9 @@ export class ConvergeExecutor {
       lockResourceKeys,
     });
     if (!reservation.reserved) {
+      if (reservation.reason === 'outcome_unknown') {
+        return { success: false, error: 'A previous attempt has an unknown outcome. Check the environment with hv_status, then run hv_plan again.', receipts: [] };
+      }
       const error = reservation.reason === 'already_applied'
         ? `Plan ${params.planRunId} was already applied (run ${reservation.conflictingRunId}). Re-run hv_plan.`
         : reservation.reason === 'plan_in_progress'

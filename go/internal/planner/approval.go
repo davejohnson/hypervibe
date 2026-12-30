@@ -2,6 +2,7 @@ package planner
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"slices"
 	"strings"
@@ -27,6 +28,9 @@ type ReviewScope struct {
 	PlanID, ProjectID, EnvironmentID, AccountID string
 	SpecRevision                                int64
 	StateRevision                               string
+	// The trusted review reader binds the exact persisted plan bytes,
+	// including fields outside the planner's public action summary.
+	SavedPlanHash [sha256.Size]byte
 }
 
 type VolumeReview struct {
@@ -42,7 +46,7 @@ func (p VolumePlan) Review(scope ReviewScope) (VolumeReview, error) {
 			return VolumeReview{}, errors.New("incomplete volume review scope")
 		}
 	}
-	if scope.SpecRevision < 1 || len(p.steps) == 0 {
+	if scope.SpecRevision < 1 || scope.SavedPlanHash == ([sha256.Size]byte{}) || len(p.steps) == 0 {
 		return VolumeReview{}, errors.New("volume review requires a saved spec and a plan")
 	}
 	for _, step := range p.steps {
@@ -73,6 +77,11 @@ type ReadVolumeApproval func(context.Context, ReviewScope) (VolumeReview, []stri
 
 type ApprovedVolumePlan struct {
 	review VolumeReview
+}
+
+// ReservationScope is unavailable for a rejected review or a no-op.
+func (a ApprovedVolumePlan) ReservationScope() (ReviewScope, bool) {
+	return a.review.scope, len(a.review.plan.steps) != 0
 }
 
 // Changes never includes prerequisites that need no work. A zero-value

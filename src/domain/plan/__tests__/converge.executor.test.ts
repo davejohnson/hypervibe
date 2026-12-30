@@ -5,7 +5,7 @@ import path from 'path';
 import { SqliteAdapter } from '../../../adapters/db/sqlite.adapter.js';
 import { ProjectRepository } from '../../../adapters/db/repositories/project.repository.js';
 import { EnvironmentRepository } from '../../../adapters/db/repositories/environment.repository.js';
-import { RunRepository } from '../../../adapters/db/repositories/run.repository.js';
+import { INTERRUPTED_APPLY, RunRepository } from '../../../adapters/db/repositories/run.repository.js';
 import {
   ConvergeExecutor,
   fingerprintObservedState,
@@ -455,6 +455,21 @@ describe('ConvergeExecutor staleness', () => {
     const second = await new ConvergeExecutor().execute({ planRunId: planId, currentSpecRevision: 1, handler });
     expect(second.success).toBe(false);
     expect(second.error).toContain('already applied');
+  });
+
+  it('requires a fresh plan after an interrupted attempt without replaying the handler', async () => {
+    const planRunId = storePlan([action({ id: 'service:web' })]);
+    const first = runRepo().reserveApply({ projectId, environmentId, planRunId, environmentName: 'staging', specRevision: 1 });
+    if (!first.reserved) throw new Error('expected a reservation');
+    runRepo().updateStatus(first.run.id, 'failed', INTERRUPTED_APPLY);
+    const handler = vi.fn().mockResolvedValue({ success: true });
+    const executor = new ConvergeExecutor();
+    const retry = await executor.execute({ planRunId, currentSpecRevision: 1, handler });
+    expect(retry).toMatchObject({ success: false, error: expect.stringMatching(/unknown outcome.*hv_status.*hv_plan/), receipts: [] });
+    expect(handler).not.toHaveBeenCalled();
+    const fresh = storePlan([action({ id: 'service:web' })]);
+    expect((await executor.execute({ planRunId: fresh, currentSpecRevision: 1, handler })).success).toBe(true);
+    expect(handler).toHaveBeenCalledOnce();
   });
 
   it('atomically rejects a concurrent apply of the same plan', async () => {

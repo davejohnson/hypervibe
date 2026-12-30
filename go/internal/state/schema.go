@@ -9,9 +9,13 @@ import (
 	"strings"
 )
 
+type schemaReader interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+}
+
 // Versions 11 and 12 diverged across releases. Preserve the same identities
 // and schema-object boundaries as the shipping SQLite migration validator.
-func checkHistory(ctx context.Context, db *sql.DB) error {
+func checkHistory(ctx context.Context, db schemaReader) error {
 	names := [...]string{
 		"", "initial_schema", "integration_keys", "scoped_connections", "project_git_remote",
 		"secret_mappings", "approvals", "platform_bindings_v2", "project_specs",
@@ -69,7 +73,7 @@ func checkHistory(ctx context.Context, db *sql.DB) error {
 // Fingerprints cover the normalized name and SQL of every object in a group,
 // ordered by name. The compatibility test uses the original TypeScript schema
 // and its independent historical fixtures, never SQL reconstructed from here.
-func checkObjects(ctx context.Context, db *sql.DB, expected map[string]string) error {
+func checkObjects(ctx context.Context, db schemaReader, expected map[string]string) error {
 	rows, err := db.QueryContext(ctx, `
 		SELECT name, sql FROM sqlite_schema WHERE sql IS NOT NULL AND (
 		  name IN ('connections', 'schema_migrations', 'projects', 'environments', 'runs',

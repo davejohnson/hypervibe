@@ -25,9 +25,10 @@ Check mistakes that span different boundaries.
 | An unknown observation becomes permission to create | Require positive evidence of absence before admitting a create action | Replay a timeout beside a confirmed absence and count planned actions and writes |
 | A proposed disk unlocks its attachment | Only a verified prerequisite can satisfy a dependency | Compare the exact lookups and actions before and after the disk is bound |
 | An unchanged action ID carries approval to a different change | Compare the complete plan and the exact confirmations | Change the billing flag or a prerequisite while keeping the attachment ID |
+| Two clients start the same approved work | Reserve one attempt in the shared runs table and check ownership at completion | Race separate connections and replay late results |
 
 The first two cases run against both the packaged runtime and the Go candidate.
-The remaining cases compare the TypeScript and Go volume planners and approval checks.
+The remaining cases compare the volume planners, approval checks and apply reservations.
 Reassess the design if the same mistakes still pass, or preventing one
 requires editing both interfaces.
 
@@ -230,8 +231,28 @@ in-memory reader. The [comparison](../../test/runtime/volume-plan.mjs)
 records synthetic approvals in a temporary SQLite database with the
 [TypeScript review store](../../src/adapters/storage/review-authorization.ts).
 The comparison covers decisions only. Go has no live approval reader or
-executor. Before enabling writes, verify owner identity, freshness and
-exclusive ownership at the point of execution.
+provider executor.
+
+### Reserving an apply attempt
+
+The [Go reservation](../../go/internal/state/apply.go) takes an approved
+volume plan and a SQLite writer supplied only by tests. Inside one immediate
+transaction it checks the exact saved plan bytes, scope, current spec revision
+and existing attempts, then verifies the stored owner before returning a claim.
+The CLI and MCP server still open no writable database.
+
+Only the current owner can finish a running attempt. A successful plan cannot
+run again. A known failure permits a new attempt under the existing review
+rules. An interruption or pending volume outcome requires a fresh plan.
+An old worker cannot finish a later attempt. Go leaves a running record
+alone even when its owner appears to be gone.
+
+The [race tests](../../go/internal/state/apply_integration_test.go) use
+[temporary databases created by TypeScript](../../test/runtime/apply-reservation.mjs).
+They cover simultaneous requests, cancellation, lost ownership, extra
+environment locks and retries from either runtime. They test local
+reservations only. Provider effects and recovery after a live write
+still need separate verification.
 
 ## Check both interfaces
 
