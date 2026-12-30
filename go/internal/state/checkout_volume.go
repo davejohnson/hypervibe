@@ -1,6 +1,7 @@
 package state
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"errors"
@@ -73,21 +74,14 @@ func (r *Reader) checkoutMount(ctx context.Context, q CheckoutVolume) (retainedM
 	if err != nil {
 		return retainedMount{}, err
 	}
-	specRaw, bindingsRaw, err := readCheckoutFiles(ctx, dir)
-	if err != nil {
+	s := volumeSync{dir: dir, scope: q, reader: r}
+	if _, err := s.load(ctx, false); err != nil {
 		return retainedMount{}, err
 	}
-	if err := pinnedCheckout(ctx, dir, q.Repository, q.Commit, specRaw, bindingsRaw); err != nil {
-		return retainedMount{}, err
+	if !bytes.Equal(s.before, s.base) {
+		return retainedMount{}, errors.New("checkout recovery file differs from reviewed revision")
 	}
-	exported, err := r.exportedPlatform(q, specRaw, bindingsRaw)
-	if err != nil {
-		return retainedMount{}, err
-	}
-	saved, err := q.retained(exported)
-	if err != nil {
-		return retainedMount{}, err
-	}
+	saved := s.original
 	err = r.withSnapshot(ctx, func(db *sql.DB) error {
 		var remote string
 		var recorded bool
@@ -155,7 +149,11 @@ func (q CheckoutVolume) matchesSpec(spec projectFile) bool {
 }
 
 func (q CheckoutVolume) retained(p *platform) (retainedMount, error) {
-	if !p.matchesVolume(q.Service, q.Target) || p.Other["projectState"] != nil {
+	return p.retainedVolume(q.Service, q.AccountID, q.Target, q.Components != nil)
+}
+
+func (p *platform) retainedVolume(service, account string, target planner.VolumeTarget, staged bool) (retainedMount, error) {
+	if !p.matchesVolume(service, target) || p.Other["projectState"] != nil {
 		return retainedMount{}, errors.New("volume service identity mismatch")
 	}
 	var volumes map[string]retainedMount
@@ -165,11 +163,11 @@ func (q CheckoutVolume) retained(p *platform) (retainedMount, error) {
 	if len(volumes) == 0 {
 		return retainedMount{}, nil
 	}
-	m := volumes[q.Service]
-	if len(volumes) != 1 || m.Provider != q.Target.Provider || m.Target != resolvedVolume(q.Target, q.AccountID) {
+	m := volumes[service]
+	if len(volumes) != 1 || m.Provider != target.Provider || m.Target != resolvedVolume(target, account) {
 		return retainedMount{}, errors.New("retained volume target mismatch")
 	}
-	if q.Components == nil {
+	if !staged {
 		if m.Components != nil || !m.Identity.valid() {
 			return retainedMount{}, errors.New("invalid retained disk")
 		}

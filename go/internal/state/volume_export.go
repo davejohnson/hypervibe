@@ -51,8 +51,8 @@ func replaceVolumes(raw []byte, parent jsontext.Pointer, name string, m retained
 	}
 	out := append(bytes.Clone(raw[:start]), data...)
 	out = append(out, raw[end:]...)
-	if len(out) > 1<<20 || !jsontext.Value(out).IsValid() {
-		return nil, errors.New("invalid or oversized volume export")
+	if !jsontext.Value(out).IsValid() {
+		return nil, errors.New("invalid volume bindings")
 	}
 	return out, nil
 }

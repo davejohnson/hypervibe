@@ -46,7 +46,7 @@ func (c ApplyClaim) checkoutMount(ctx context.Context, action planner.VolumeActi
 		(q.Components == nil) != (action.Target.Component == "") {
 		return nil, errors.New("checkout does not match the approved volume")
 	}
-	file, err := s.load(ctx)
+	file, err := s.load(ctx, true)
 	if err != nil {
 		return nil, err
 	}
@@ -70,7 +70,7 @@ func (c ApplyClaim) checkoutMount(ctx context.Context, action planner.VolumeActi
 		return nil, errors.New("synchronize volume bindings before applying")
 	}
 	if local.Identity.State != "" {
-		if err := NewReader().checkMountIdentity(q, local); err != nil {
+		if err := s.reader.checkMountIdentity(q, local); err != nil {
 			return nil, err
 		}
 	}
@@ -79,10 +79,7 @@ func (c ApplyClaim) checkoutMount(ctx context.Context, action planner.VolumeActi
 			return nil, err
 		}
 	}
-	m := &volumeMount{name: q.Service, document: record.bindings, spec: record.spec}
-	if json.Unmarshal([]byte(record.bindings), &m.platform) != nil {
-		return nil, errors.New("invalid volume environment")
-	}
+	m := &volumeMount{name: q.Service, document: record.bindings, spec: record.spec, binding: local}
 	s.pending = record
 	s.originalSource = record.source
 	return c.reviewedMount(m, action)
@@ -198,7 +195,7 @@ func (s *volumeSync) prepareOutput(bindings string) error {
 // previousExport accepts exactly one identity transition, and only when
 // every byte is reproducible from the pinned file and that earlier mount.
 func (s *volumeSync) previousExport(raw []byte, next retainedMount) bool {
-	file, err := NewReader().exportedPlatform(s.scope, s.spec, raw)
+	file, err := s.reader.exportedPlatform(s.scope, s.spec, raw)
 	if err != nil {
 		return false
 	}

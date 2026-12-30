@@ -24,11 +24,8 @@ func SyncCheckoutVolume(ctx context.Context, db *sql.DB, q CheckoutVolume) error
 		return errors.New("missing volume binding database")
 	}
 	return withVolumeCheckout(q, func(s *volumeSync) error {
-		if err := s.prepare(ctx, db); err != nil {
+		if err := s.prepare(ctx, db); err != nil || s.output == nil {
 			return err
-		}
-		if s.output == nil {
-			return nil
 		}
 		return s.export(ctx, db)
 	})
@@ -52,7 +49,7 @@ func withVolumeCheckout(q CheckoutVolume, run func(*volumeSync) error) (err erro
 	if err := lockCheckout(lock); err != nil {
 		return err
 	}
-	return run(&volumeSync{dir: dir, root: root, folder: lock, scope: q})
+	return run(&volumeSync{dir: dir, root: root, folder: lock, scope: q, reader: NewReader()})
 }
 
 type volumeSync struct {
@@ -60,6 +57,7 @@ type volumeSync struct {
 	root                       *os.Root
 	folder                     *os.File
 	scope                      CheckoutVolume
+	reader                     *Reader
 	spec, base, before, output []byte
 	pending                    syncRecord
 	owner                      string
@@ -97,18 +95,18 @@ func (s *volumeSync) record(ctx context.Context, tx *sql.Tx) (syncRecord, error)
 	return record, nil
 }
 
-func (s *volumeSync) load(ctx context.Context) (*platform, error) {
+func (s *volumeSync) load(ctx context.Context, checkIndex bool) (*platform, error) {
 	q := s.scope
 	spec, before, err := readCheckoutFiles(ctx, s.dir)
 	if err != nil {
 		return nil, err
 	}
-	base, err := committedBindings(ctx, s.dir, q.Repository, q.Commit, spec, true)
+	base, err := committedBindings(ctx, s.dir, q.Repository, q.Commit, spec, checkIndex)
 	if err != nil {
 		return nil, err
 	}
 	s.spec, s.base, s.before = spec, base, before
-	file, err := NewReader().exportedPlatform(q, spec, base)
+	file, err := s.reader.exportedPlatform(q, spec, base)
 	if err != nil {
 		return nil, err
 	}
@@ -134,15 +132,20 @@ func (s *volumeSync) render(m retainedMount) ([]byte, error) {
 	if s.original.equal(m) {
 		return s.base, nil
 	}
-	if err := s.scope.checkSyncMount(m); err != nil {
+	if err := s.checkSyncMount(m); err != nil {
 		return nil, err
 	}
 	parent := jsontext.Pointer("/environments").AppendToken(s.scope.Environment).AppendToken("platformBindings")
-	return replaceVolumes(s.base, parent, s.scope.Service, m)
+	// Private settings in SQLite do not count toward the checkout file limit.
+	out, err := replaceVolumes(s.base, parent, s.scope.Service, m)
+	if len(out) > 1<<20 {
+		return nil, errors.New("oversized volume export")
+	}
+	return out, err
 }
 
 func (s *volumeSync) prepare(ctx context.Context, db *sql.DB) error {
-	file, err := s.load(ctx)
+	file, err := s.load(ctx, true)
 	if err != nil {
 		return err
 	}
@@ -175,7 +178,7 @@ func (s *volumeSync) prepare(ctx context.Context, db *sql.DB) error {
 	pending, exported := "export:pending:"+q.Commit, "export:"+q.Commit
 	var output []byte
 	if saved.equal(merged) {
-		err = q.checkSyncMount(merged)
+		err = s.checkSyncMount(merged)
 	} else {
 		output, err = s.render(merged)
 	}
@@ -386,8 +389,9 @@ func omitPrivateBindings(value any) {
 	}
 }
 
-func (q CheckoutVolume) checkSyncMount(m retainedMount) error {
-	if err := NewReader().checkMountIdentity(q, m); err != nil || q.Components == nil {
+func (s *volumeSync) checkSyncMount(m retainedMount) error {
+	q := s.scope
+	if err := s.reader.checkMountIdentity(q, m); err != nil || q.Components == nil {
 		return err
 	}
 	return planner.ValidateVolumeComponents(q.Service, q.Target, q.Components, q.componentBindings(m))

@@ -92,6 +92,7 @@ func TestVolumeSyncMerge(t *testing.T) {
 		'$.serviceVolumes.web.components.network.state','bound',
 		'$.serviceVolumes.web.components.attachment',json('{"state":"identified","externalId":"link-1"}'),
 		'$.apiToken','private-marker','$.services.web.apiToken','private-marker',
+		'$.runtimeRollouts',json_object('local',hex(zeroblob(524288))),
 		'$.nested',json('{"access":{"password":"private-marker"}}'))`)
 	if err := SyncCheckoutVolume(t.Context(), f.db, q); err != nil {
 		t.Fatal(err)
@@ -100,6 +101,7 @@ func TestVolumeSyncMerge(t *testing.T) {
 	if err := f.db.QueryRow(`SELECT json_extract(platform_bindings,'$.apiToken')='private-marker'
 		AND json_extract(platform_bindings,'$.services.web.apiToken')='private-marker'
 		AND json_extract(platform_bindings,'$.nested.access.password')='private-marker'
+		AND length(json_extract(platform_bindings,'$.runtimeRollouts.local'))=1048576
 		AND json_extract(platform_bindings,'$.unrelated.keep')=1 FROM environments WHERE id=?`, f.EnvironmentID).Scan(&kept); err != nil || !kept {
 		t.Fatalf("local fields lost: %v", err)
 	}
@@ -208,7 +210,7 @@ func preparedVolume(t *testing.T) (*applyFixture, *volumeSync) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { folder.Close() })
-	s := volumeSync{dir: dir, root: root, folder: folder, scope: q}
+	s := volumeSync{dir: dir, root: root, folder: folder, scope: q, reader: NewReader()}
 	if err := s.prepare(t.Context(), f.db); err != nil {
 		t.Fatal(err)
 	}
