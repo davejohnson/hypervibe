@@ -56,7 +56,7 @@ func volumeSteps(name string, target VolumeTarget, components []VolumeComponent,
 			return nil, errors.New("missing or mismatched volume component binding")
 		}
 		steps[i] = componentStep{
-			action:  VolumeAction{ID: prefix + c.Key, Description: c.Description, Target: scope, Operation: c.Operation, Billable: *c.Billable},
+			action:  VolumeAction{ID: prefix + c.Key, ServiceName: name, Description: c.Description, Target: scope, Operation: c.Operation, Billable: *c.Billable},
 			binding: binding, shared: c.SharedPrerequisite,
 		}
 		dependencies := make(map[string]bool)

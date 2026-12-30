@@ -91,7 +91,7 @@ func DecodeVolumeReview(scope ReviewScope, raw []byte) (VolumeReview, error) {
 			if len(doc.Actions) != 1 || row.ID != "volume:"+name {
 				return VolumeReview{}, errors.New("inconsistent saved mount")
 			}
-			action := VolumeAction{ID: row.ID, Target: target, RequiresConfirm: true, DataBearing: true}
+			action := VolumeAction{ID: row.ID, ServiceName: name, Target: target, RequiresConfirm: true, DataBearing: true}
 			switch {
 			case row.Type == CreateVolume && meta.Operation == "serviceVolumeCreate" && meta.ExternalID == "" &&
 				row.Reason == "Create a retained filesystem volume at the reviewed mount path.":

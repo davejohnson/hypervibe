@@ -52,9 +52,9 @@ func volumeReplays() []replay {
 	deleting.PendingDeletion = new(true)
 
 	block := planner.VolumeAction{}
-	create := planner.VolumeAction{ID: "volume:web", Target: target, Operation: planner.CreateVolume, RequiresConfirm: true, DataBearing: true, Billable: true}
-	finalize := planner.VolumeAction{ID: "volume:web", Target: target, ExternalID: "disk-4", Operation: planner.FinalizeVolume, RequiresConfirm: true, DataBearing: true}
-	noop := planner.VolumeAction{ID: "volume:web", Target: target, ExternalID: "disk-4", Operation: planner.NoopVolume}
+	create := planner.VolumeAction{ID: "volume:web", ServiceName: "web", Target: target, Operation: planner.CreateVolume, RequiresConfirm: true, DataBearing: true, Billable: true}
+	finalize := planner.VolumeAction{ID: "volume:web", ServiceName: "web", Target: target, ExternalID: "disk-4", Operation: planner.FinalizeVolume, RequiresConfirm: true, DataBearing: true}
+	noop := planner.VolumeAction{ID: "volume:web", ServiceName: "web", Target: target, ExternalID: "disk-4", Operation: planner.NoopVolume}
 	return []replay{
 		{"confirmed absence", target, unbound, absent, create},
 		{"timeout", target, unbound, volumeRead{State: "timeout"}, block},

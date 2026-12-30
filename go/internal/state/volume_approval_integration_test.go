@@ -1,6 +1,6 @@
 //go:build integration
 
-package state_test
+package state
 
 import (
 	"bytes"
@@ -13,7 +13,6 @@ import (
 	"testing"
 
 	"github.com/davejohnson/hypervibe/go/internal/planner"
-	"github.com/davejohnson/hypervibe/go/internal/state"
 )
 
 func newBrowserFixture(t *testing.T, kind string) *applyFixture {
@@ -55,7 +54,7 @@ func (f *applyFixture) edit(t *testing.T, file, stmt string, args ...any) {
 
 func rejectReview(t *testing.T, plan planner.VolumePlan, scope planner.ReviewScope) {
 	t.Helper()
-	approved, err := plan.CheckApproval(t.Context(), scope, state.NewReader().ReadVolumeApproval)
+	approved, err := plan.CheckApproval(t.Context(), scope, NewReader().ReadVolumeApproval)
 	if _, ok := approved.ReservationScope(); err == nil || len(approved.Changes()) != 0 || ok {
 		t.Fatalf("unexpected volume authority: %v", err)
 	}
@@ -63,7 +62,7 @@ func rejectReview(t *testing.T, plan planner.VolumePlan, scope planner.ReviewSco
 
 func TestVolumeApprovalFromBrowser(t *testing.T) {
 	f := newBrowserFixture(t, "scoped")
-	reader := state.NewReader()
+	reader := NewReader()
 	for _, id := range []string{f.First, f.Staged} {
 		plan, scope, confirmed := f.reviewed(t, id)
 		saved, ids, err := reader.ReadVolumeApproval(t.Context(), scope)
@@ -79,7 +78,7 @@ func TestVolumeApprovalFromBrowser(t *testing.T) {
 		if err := claim.Abort(t.Context()); err != nil {
 			t.Fatal(err)
 		}
-		if again, err := state.ReserveVolumeApply(t.Context(), db, approved); err == nil || again.ID() != "" {
+		if again, err := ReserveVolumeApply(t.Context(), db, approved); err == nil || again.ID() != "" {
 			t.Fatal("cached consent authorized a second attempt")
 		}
 		if err := db.Close(); err != nil {
@@ -128,13 +127,13 @@ func TestVolumeApprovalRequiresAccountEvidence(t *testing.T) {
 func TestVolumeApprovalRechecksJournalAtReservation(t *testing.T) {
 	f := newBrowserFixture(t, "scoped")
 	plan, scope, _ := f.reviewed(t, f.First)
-	approved, err := plan.CheckApproval(t.Context(), scope, state.NewReader().ReadVolumeApproval)
+	approved, err := plan.CheckApproval(t.Context(), scope, NewReader().ReadVolumeApproval)
 	if err != nil {
 		t.Fatal(err)
 	}
 	f.edit(t, "local-reviews.sqlite", "UPDATE approvals SET ownerId='different-project' WHERE planId=?", f.First)
 	rejectReview(t, plan, scope)
-	if claim, err := state.ReserveVolumeApply(t.Context(), f.open(t), approved); err == nil || claim.ID() != "" {
+	if claim, err := ReserveVolumeApply(t.Context(), f.open(t), approved); err == nil || claim.ID() != "" {
 		t.Fatal("changed approval authorized work")
 	}
 }
@@ -147,7 +146,7 @@ func TestVolumeApprovalReadsPrivateFilesOnly(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	approved, err := plan.CheckApproval(t.Context(), scope, state.NewReader().ReadVolumeApproval)
+	approved, err := plan.CheckApproval(t.Context(), scope, NewReader().ReadVolumeApproval)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -163,7 +162,7 @@ func TestVolumeApprovalReadsPrivateFilesOnly(t *testing.T) {
 		t.Fatal("created missing journal")
 	}
 	db := f.open(t)
-	if claim, err := state.ReserveVolumeApply(t.Context(), db, approved); err == nil || claim.ID() != "" {
+	if claim, err := ReserveVolumeApply(t.Context(), db, approved); err == nil || claim.ID() != "" {
 		t.Fatal("cached approval survived a missing journal")
 	}
 	if err := db.Close(); err != nil {
@@ -178,7 +177,7 @@ func TestVolumeApprovalReadsPrivateFilesOnly(t *testing.T) {
 func TestVolumeApprovalRejectsCopiedPlanInAnotherProfile(t *testing.T) {
 	f := newBrowserFixture(t, "scoped")
 	plan, scope, _ := f.reviewed(t, f.First)
-	approved, err := plan.CheckApproval(t.Context(), scope, state.NewReader().ReadVolumeApproval)
+	approved, err := plan.CheckApproval(t.Context(), scope, NewReader().ReadVolumeApproval)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -191,7 +190,7 @@ func TestVolumeApprovalRejectsCopiedPlanInAnotherProfile(t *testing.T) {
 		t.Fatal(err)
 	}
 	db := other.open(t)
-	if claim, err := state.ReserveVolumeApply(t.Context(), db, approved); err == nil || claim.ID() != "" {
+	if claim, err := ReserveVolumeApply(t.Context(), db, approved); err == nil || claim.ID() != "" {
 		t.Fatal("browser consent escaped to another profile")
 	}
 	var count int
@@ -224,30 +223,30 @@ func TestVolumeApprovalFinalizesOnlyAcknowledgedIdentity(t *testing.T) {
 			})
 	}
 	rejectReview(t, current("another-disk"), scope)
-	approved, err := current("disk-1").CheckApproval(t.Context(), scope, state.NewReader().ReadVolumeApproval)
+	approved, err := current("disk-1").CheckApproval(t.Context(), scope, NewReader().ReadVolumeApproval)
 	if err != nil {
 		t.Fatal(err)
 	}
 	claim := claimApply(t, f.open(t), approved)
 	step := beginStep(t, claim)
-	action := step.Action()
+	action := step.action
 	if action.Operation != planner.FinalizeVolume || action.ExternalID != "disk-1" || action.Billable {
 		t.Fatal("approval changed the retained identity or authorized a billable create")
 	}
-	finishLast(t, step, state.ApplySucceeded)
+	finishLast(t, step, applySucceeded)
 }
 
 func TestVolumeApprovalRechecksBeforeAction(t *testing.T) {
 	f := newBrowserFixture(t, "scoped")
 	plan, scope, _ := f.reviewed(t, f.Staged)
-	approved, err := plan.CheckApproval(t.Context(), scope, state.NewReader().ReadVolumeApproval)
+	approved, err := plan.CheckApproval(t.Context(), scope, NewReader().ReadVolumeApproval)
 	if err != nil {
 		t.Fatal(err)
 	}
 	claim := claimApply(t, f.open(t), approved)
 	next := finishDisk(t, beginStep(t, claim))
 	f.edit(t, "local-reviews.sqlite", "UPDATE approvals SET digest=displayDigest WHERE planId=?", f.Staged)
-	if step, err := next.Begin(t.Context()); err == nil || step.Action().ID != "" {
+	if step, err := next.begin(t.Context(), nil); err == nil || step.action.ID != "" {
 		t.Fatal("display digest authorized the next action")
 	}
 	if err := next.Abort(t.Context()); err != nil {

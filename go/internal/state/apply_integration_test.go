@@ -1,6 +1,6 @@
 //go:build integration
 
-package state_test
+package state
 
 import (
 	"bytes"
@@ -17,7 +17,6 @@ import (
 	"time"
 
 	"github.com/davejohnson/hypervibe/go/internal/planner"
-	"github.com/davejohnson/hypervibe/go/internal/state"
 )
 
 type applyFixture struct {
@@ -132,37 +131,37 @@ func (f *applyFixture) approved(t *testing.T, planID string) planner.ApprovedVol
 	return approved
 }
 
-func requireConflict(t *testing.T, db *sql.DB, approved planner.ApprovedVolumePlan, reason, id string) *state.ApplyConflict {
+func requireConflict(t *testing.T, db *sql.DB, approved planner.ApprovedVolumePlan, reason, id string) *ApplyConflict {
 	t.Helper()
-	claim, err := state.ReserveVolumeApply(t.Context(), db, approved)
-	var conflict *state.ApplyConflict
+	claim, err := ReserveVolumeApply(t.Context(), db, approved)
+	var conflict *ApplyConflict
 	if !errors.As(err, &conflict) || conflict.Reason != reason || conflict.RunID != id || claim.ID() != "" {
 		t.Fatalf("got claim %q, error %+v, want %s for %s", claim.ID(), err, reason, id)
 	}
 	return conflict
 }
 
-func claimApply(t *testing.T, db *sql.DB, approved planner.ApprovedVolumePlan) state.ApplyClaim {
+func claimApply(t *testing.T, db *sql.DB, approved planner.ApprovedVolumePlan) ApplyClaim {
 	t.Helper()
-	claim, err := state.ReserveVolumeApply(t.Context(), db, approved)
+	claim, err := ReserveVolumeApply(t.Context(), db, approved)
 	if err != nil || claim.ID() == "" {
 		t.Fatalf("expected one apply claim: %v", err)
 	}
 	return claim
 }
 
-func beginStep(t *testing.T, claim state.ApplyClaim) state.ApplyStep {
+func beginStep(t *testing.T, claim ApplyClaim) applyStep {
 	t.Helper()
-	step, err := claim.Begin(t.Context())
-	if err != nil || step.Action().ID == "" {
+	step, err := claim.begin(t.Context(), nil)
+	if err != nil || step.action.ID == "" {
 		t.Fatalf("expected approved step: %v", err)
 	}
 	return step
 }
 
-func finishLast(t *testing.T, step state.ApplyStep, outcome state.ApplyOutcome) {
+func finishLast(t *testing.T, step applyStep, outcome applyOutcome) {
 	t.Helper()
-	if next, err := step.Finish(t.Context(), outcome); err != nil || next != nil {
+	if next, err := step.finish(t.Context(), outcome, nil); err != nil || next != nil {
 		t.Fatalf("expected terminal result, more work = %v, error = %v", next != nil, err)
 	}
 }
@@ -185,7 +184,7 @@ func TestApplyReservationAcrossRuntimes(t *testing.T) {
 		t.Fatal("closed a live owner's attempt")
 	}
 	requireConflict(t, f.db, second, "environment_in_progress", claim.ID())
-	finishLast(t, beginStep(t, claim), state.ApplySucceeded)
+	finishLast(t, beginStep(t, claim), applySucceeded)
 	f.checkSteps(t, claim.ID(), "succeeded", false, "volume:web pending", "volume:web success")
 	verify("already_applied")
 	requireConflict(t, f.open(t), first, "already_applied", claim.ID())
@@ -202,7 +201,7 @@ func TestApplyRaceHasOneOwnerAndOneCompletion(t *testing.T) {
 	f := newApplyFixture(t)
 	approved := f.approved(t, f.First)
 	type attempt struct {
-		claim state.ApplyClaim
+		claim ApplyClaim
 		err   error
 	}
 	const workers = 8
@@ -212,16 +211,16 @@ func TestApplyRaceHasOneOwnerAndOneCompletion(t *testing.T) {
 		db := f.open(t)
 		go func() {
 			<-start
-			claim, err := state.ReserveVolumeApply(t.Context(), db, approved)
+			claim, err := ReserveVolumeApply(t.Context(), db, approved)
 			results <- attempt{claim, err}
 		}()
 	}
 	close(start)
-	var winner state.ApplyClaim
-	var conflicts []*state.ApplyConflict
+	var winner ApplyClaim
+	var conflicts []*ApplyConflict
 	for range workers {
 		r := <-results
-		var conflict *state.ApplyConflict
+		var conflict *ApplyConflict
 		switch {
 		case r.err == nil && r.claim.ID() != "" && winner.ID() == "":
 			winner = r.claim
@@ -240,20 +239,20 @@ func TestApplyRaceHasOneOwnerAndOneCompletion(t *testing.T) {
 		}
 	}
 
-	starts := make(chan state.ApplyStep, workers)
+	starts := make(chan applyStep, workers)
 	for range workers {
 		go func() {
-			step, err := winner.Begin(t.Context())
-			if (err == nil) != (step.Action().ID == "volume:web") {
+			step, err := winner.begin(t.Context(), nil)
+			if (err == nil) != (step.action.ID == "volume:web") {
 				t.Errorf("inconsistent step after competing starts: %v", err)
 			}
 			starts <- step
 		}()
 	}
-	var step state.ApplyStep
+	var step applyStep
 	started := 0
 	for range workers {
-		if s := <-starts; s.Action().ID != "" {
+		if s := <-starts; s.action.ID != "" {
 			started++
 			step = s
 		}
@@ -264,7 +263,7 @@ func TestApplyRaceHasOneOwnerAndOneCompletion(t *testing.T) {
 	completions := make(chan error, workers)
 	for range workers {
 		go func() {
-			next, err := step.Finish(t.Context(), state.ApplySucceeded)
+			next, err := step.finish(t.Context(), applySucceeded, nil)
 			if next != nil {
 				t.Error("last step released extra work")
 			}
@@ -280,7 +279,7 @@ func TestApplyRaceHasOneOwnerAndOneCompletion(t *testing.T) {
 	if accepted != 1 {
 		t.Fatalf("%d completions accepted", accepted)
 	}
-	if _, err := step.Finish(t.Context(), state.ApplyNoEffect); err == nil {
+	if _, err := step.finish(t.Context(), applyNoEffect, nil); err == nil {
 		t.Fatal("late failure overwrote success")
 	}
 	var count int
@@ -313,15 +312,15 @@ func TestApplyRetryPreservesEarlierAttempts(t *testing.T) {
 	approved := f.approved(t, f.First)
 	first := claimApply(t, f.db, approved)
 	independent := claimApply(t, f.db, f.approved(t, f.Independent))
-	finishLast(t, beginStep(t, independent), state.ApplySucceeded)
+	finishLast(t, beginStep(t, independent), applySucceeded)
 	step := beginStep(t, first)
-	finishLast(t, step, state.ApplyNoEffect)
+	finishLast(t, step, applyNoEffect)
 	second := claimApply(t, f.db, approved)
-	if _, err := step.Finish(t.Context(), state.ApplySucceeded); first.ID() == second.ID() || err == nil {
+	if _, err := step.finish(t.Context(), applySucceeded, nil); first.ID() == second.ID() || err == nil {
 		t.Fatal("late success accepted after a retry")
 	}
 	requireConflict(t, f.db, approved, "plan_in_progress", second.ID())
-	finishLast(t, beginStep(t, second), state.ApplyInterrupted)
+	finishLast(t, beginStep(t, second), applyInterrupted)
 	requireConflict(t, f.db, approved, "outcome_unknown", second.ID())
 	var retry struct{ Reason, ID string }
 	f.typescript(t, map[string]any{"operation": "reserve", "id": f.First}, &retry)
@@ -345,7 +344,7 @@ func TestApplyLostClaimCannotComplete(t *testing.T) {
 	if _, err := f.db.Exec("UPDATE runs SET plan = json_set(plan, '$.owner.host', 'other-host') WHERE id = ?", claim.ID()); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := step.Finish(t.Context(), state.ApplySucceeded); err == nil {
+	if _, err := step.finish(t.Context(), applySucceeded, nil); err == nil {
 		t.Fatal("a stale owner completed another worker's attempt")
 	}
 	requireConflict(t, f.db, approved, "plan_in_progress", claim.ID())
@@ -379,7 +378,7 @@ func TestApplyRejectsStaleOrUnapprovedPlans(t *testing.T) {
 			} else if _, err := f.db.Exec(mutation); err != nil {
 				t.Fatal(err)
 			}
-			if claim, err := state.ReserveVolumeApply(t.Context(), f.db, approved); err == nil || claim.ID() != "" {
+			if claim, err := ReserveVolumeApply(t.Context(), f.db, approved); err == nil || claim.ID() != "" {
 				t.Fatal("stale or unapproved plan reserved")
 			}
 			var count int
@@ -394,11 +393,11 @@ func TestApplySuccessWithConflictingScopeStillPreventsReplay(t *testing.T) {
 	f := newApplyFixture(t)
 	approved := f.approved(t, f.First)
 	claim := claimApply(t, f.db, approved)
-	finishLast(t, beginStep(t, claim), state.ApplySucceeded)
+	finishLast(t, beginStep(t, claim), applySucceeded)
 	if _, err := f.db.Exec("UPDATE runs SET environment_id = ? WHERE id = ?", f.Other, claim.ID()); err != nil {
 		t.Fatal(err)
 	}
-	if next, err := state.ReserveVolumeApply(t.Context(), f.db, approved); err == nil || next.ID() != "" {
+	if next, err := ReserveVolumeApply(t.Context(), f.db, approved); err == nil || next.ID() != "" {
 		t.Fatal("a prior success was hidden by inconsistent scope")
 	}
 }
@@ -416,7 +415,7 @@ func TestApplyRunningUnderConflictingProjectPreventsReplay(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if next, err := state.ReserveVolumeApply(t.Context(), f.db, approved); err == nil || next.ID() != "" || strings.Contains(err.Error(), claim.ID()) {
+	if next, err := ReserveVolumeApply(t.Context(), f.db, approved); err == nil || next.ID() != "" || strings.Contains(err.Error(), claim.ID()) {
 		t.Fatal("conflicting running claim was ignored or disclosed")
 	}
 }
@@ -441,15 +440,15 @@ func TestApplyCancellationCannotClaimOrFinish(t *testing.T) {
 	approved := f.approved(t, f.First)
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	if claim, err := state.ReserveVolumeApply(ctx, f.db, approved); !errors.Is(err, context.Canceled) || claim.ID() != "" {
+	if claim, err := ReserveVolumeApply(ctx, f.db, approved); !errors.Is(err, context.Canceled) || claim.ID() != "" {
 		t.Fatal("cancelled attempt acquired work")
 	}
 	claim := claimApply(t, f.db, approved)
-	if step, err := claim.Begin(ctx); !errors.Is(err, context.Canceled) || step.Action().ID != "" {
+	if step, err := claim.begin(ctx, nil); !errors.Is(err, context.Canceled) || step.action.ID != "" {
 		t.Fatalf("cancelled attempt started work: %v", err)
 	}
 	step := beginStep(t, claim)
-	if _, err := step.Finish(ctx, state.ApplySucceeded); !errors.Is(err, context.Canceled) {
+	if _, err := step.finish(ctx, applySucceeded, nil); !errors.Is(err, context.Canceled) {
 		t.Fatalf("expected cancellation, got %v", err)
 	}
 	requireConflict(t, f.db, approved, "plan_in_progress", claim.ID())
@@ -463,7 +462,7 @@ func TestApplyUnreadableLockCannotFreeAnotherEnvironment(t *testing.T) {
 		if _, err := f.db.Exec("UPDATE runs SET plan = json_set(plan, '$.lockEnvironmentIds', json(?)) WHERE id = ?", damaged, other.ID()); err != nil {
 			t.Fatal(err)
 		}
-		if claim, err := state.ReserveVolumeApply(t.Context(), f.db, approved); err == nil || claim.ID() != "" {
+		if claim, err := ReserveVolumeApply(t.Context(), f.db, approved); err == nil || claim.ID() != "" {
 			t.Fatalf("accepted damaged lock %s", damaged)
 		}
 	}

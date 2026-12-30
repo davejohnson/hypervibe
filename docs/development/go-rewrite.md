@@ -28,6 +28,7 @@ Check mistakes that span different boundaries.
 | An agent reuses a browser approval after the plan changed | Check the native plan digest, owner, age and attempt history | Edit a warning outside the action list, swap profiles and try the same approval after a stop |
 | Two clients start the same approved work | Reserve one attempt in the shared runs table and check ownership at completion | Race separate connections and replay late results |
 | A worker stops after making part of a change | Save intent before releasing a step and commit the last result with the run status | Exit a worker at three points and retry the same plan from both runtimes |
+| An agent treats a returned disk ID as success | Save the ID and read the exact attachment before advancing | Remove the verification read and the wrong-service test catches a second write |
 
 The first two cases run against both the packaged runtime and the Go candidate.
 The remaining cases compare volume planning, approvals, reservations and recovery.
@@ -286,9 +287,10 @@ original owner and the exact receipt history. A success releases the next
 change or completes the attempt in the same transaction.
 
 A stop before starting work or a confirmed failure with no effects allows
-another attempt. If an earlier change succeeded, stopping or failing leaves
-the Go run pending. TypeScript can record that same history as failed or
-blocked. Both runtimes inspect the receipts before retrying. A successful
+another attempt with fresh consent. If an earlier change succeeded,
+stopping or failing leaves the Go run pending. TypeScript can record that
+same history as failed or blocked. Both runtimes inspect the receipts
+before retrying. A successful
 step or an unresolved write prevents reuse of the volume plan. Check the
 environment and plan again.
 
@@ -303,8 +305,38 @@ receipts and uses the existing TypeScript interruption marker.
 The [crash tests](../../go/internal/state/apply_receipts_integration_test.go)
 exit a worker after a first success, after starting another step and after
 the last success. Go and TypeScript read the resulting SQLite history.
-All outcomes are synthetic. A receipt records the worker's report. It cannot
-establish what a provider actually did. No live writes have been tested.
+All outcomes are synthetic. A receipt alone cannot establish what a
+provider actually did.
+
+### Verifying volume writes
+
+The [Go executor](../../go/internal/state/volume_execution.go) accepts a
+reserved browser approval and a driver scoped to the reviewed provider and
+account. Only tests supply a driver. Go checks the desired mount, native
+service and [local bindings](../../go/internal/state/volume_binding.go).
+It requires a fresh observation of absence before starting a write.
+
+| Evidence | SQLite state | What can happen next |
+| --- | --- | --- |
+| Pending receipt and intent committed together | `creating` | Dispatch once. An unknown outcome blocks automatic retry even on a new plan |
+| Driver confirms no attempt | Previous bindings restored with a failure receipt | Review again, keeping any completed components |
+| Driver returns an ID | `identified` | Read the exact attachment. On interruption, a fresh review can finalize a single disk locally |
+| Same target and ID, ready and clear of deletion | `bound` and success receipt committed together | Start the next independent step or finish |
+
+The [execution tests](../../go/internal/state/volume_execution_integration_test.go)
+stop a worker during dispatch and before verification. TypeScript reads
+the saved bindings, blocks an unresolved create and plans recovery for
+an acknowledged disk. Go completes that recovery with a read-only driver.
+Changing the environment name or saved plan during verification once let
+the candidate report success. The final transaction now checks both again.
+An unrelated edit during dispatch could also lose a returned ID. If the
+owner and full volume intent still match, Go saves the ID alongside the
+edit and stops for a new review. A changed identity cannot be overwritten.
+
+This covers one local mount, including a new set of independent components.
+Existing staged bindings and tracked repository exports block execution.
+There is no writable CLI or MCP command, live provider test or evidence
+of application-level filesystem durability.
 
 ## Check both interfaces
 

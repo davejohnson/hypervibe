@@ -40,27 +40,25 @@ func checkReceiptCapacity(changes []planner.ComponentDecision) error {
 	return nil
 }
 
-type ApplyStep struct {
+type applyStep struct {
 	claim  ApplyClaim
 	action planner.VolumeAction
 }
 
-func (s ApplyStep) Action() planner.VolumeAction { return s.action }
-
-// Begin releases only the next approved action, and only after its intent
+// Release only the next approved action, and only after its intent
 // is durable. Copies of the same claim compete for the same receipt prefix.
-func (c ApplyClaim) Begin(ctx context.Context) (ApplyStep, error) {
+func (c ApplyClaim) begin(ctx context.Context, edit *bindingEdit) (applyStep, error) {
 	if c.db == nil || len(c.remaining) == 0 {
-		return ApplyStep{}, errors.New("missing apply claim")
+		return applyStep{}, errors.New("missing apply claim")
 	}
 	action, ok := c.remaining[0].Decision.Action()
 	if !ok {
-		return ApplyStep{}, errors.New("missing approved volume change")
+		return applyStep{}, errors.New("missing approved volume change")
 	}
-	if err := c.record(ctx, "pending", "running", nil); err != nil {
-		return ApplyStep{}, err
+	if err := c.record(ctx, "pending", "running", nil, edit); err != nil {
+		return applyStep{}, err
 	}
-	return ApplyStep{claim: c, action: action}, nil
+	return applyStep{claim: c, action: action}, nil
 }
 
 // Abort can only stop between steps. A partial apply requires a fresh plan.
@@ -68,7 +66,7 @@ func (c ApplyClaim) Abort(ctx context.Context) error {
 	if c.db == nil {
 		return errors.New("missing apply claim")
 	}
-	return c.record(ctx, "", c.failureStatus(), nil)
+	return c.record(ctx, "", c.failureStatus(), nil, nil)
 }
 
 func (c ApplyClaim) failureStatus() string {
@@ -80,31 +78,31 @@ func (c ApplyClaim) failureStatus() string {
 	return "failed"
 }
 
-type ApplyOutcome string
+type applyOutcome string
 
 const (
-	ApplySucceeded   ApplyOutcome = "succeeded"
-	ApplyNoEffect    ApplyOutcome = "no_effect"   // confirmed no effect for this action
-	ApplyInterrupted ApplyOutcome = "interrupted" // effect unknown
+	applySucceeded   applyOutcome = "succeeded"
+	applyNoEffect    applyOutcome = "no_effect"   // confirmed no effect for this action
+	applyInterrupted applyOutcome = "interrupted" // effect unknown
 )
 
-// Finish returns a new claim only when another approved change remains.
+// Return a new claim only when another approved change remains.
 // The last receipt and the terminal run status commit together.
-func (s ApplyStep) Finish(ctx context.Context, outcome ApplyOutcome) (*ApplyClaim, error) {
+func (s applyStep) finish(ctx context.Context, outcome applyOutcome, edit *bindingEdit) (*ApplyClaim, error) {
 	c := s.claim
 	if c.db == nil {
 		return nil, errors.New("missing apply step")
 	}
 	switch outcome {
-	case ApplyInterrupted:
-		return nil, c.record(ctx, "", "failed", new(interruptedApply))
-	case ApplyNoEffect:
-		return nil, c.record(ctx, "failure", c.failureStatus(), nil)
-	case ApplySucceeded:
+	case applyInterrupted:
+		return nil, c.record(ctx, "", "failed", new(interruptedApply), edit)
+	case applyNoEffect:
+		return nil, c.record(ctx, "failure", c.failureStatus(), nil, edit)
+	case applySucceeded:
 		if len(c.remaining) == 1 {
-			return nil, c.record(ctx, "success", "succeeded", nil)
+			return nil, c.record(ctx, "success", "succeeded", nil, edit)
 		}
-		if err := c.record(ctx, "success", "running", nil); err != nil {
+		if err := c.record(ctx, "success", "running", nil, edit); err != nil {
 			return nil, err
 		}
 		c.remaining = c.remaining[1:]
@@ -114,7 +112,7 @@ func (s ApplyStep) Finish(ctx context.Context, outcome ApplyOutcome) (*ApplyClai
 	}
 }
 
-func (c *ApplyClaim) record(ctx context.Context, event, status string, message *string) error {
+func (c *ApplyClaim) record(ctx context.Context, event, status string, message *string, edit *bindingEdit) error {
 	before, err := json.Marshal(c.receipts)
 	if err != nil {
 		return fmt.Errorf("encode previous receipts: %w", err)
@@ -144,7 +142,7 @@ func (c *ApplyClaim) record(ctx context.Context, event, status string, message *
 		return errors.New("apply step already consumed")
 	}
 	err = c.store(ctx, applyUpdate{before: string(before), after: string(after), status: status,
-		completed: completed, message: message, begin: event == "pending"})
+		completed: completed, message: message, event: event, edit: edit})
 	if err != nil {
 		c.spent.Store(false)
 		return err
@@ -156,8 +154,9 @@ func (c *ApplyClaim) record(ctx context.Context, event, status string, message *
 type applyUpdate struct {
 	before, after, status string
 	completed, message    *string
-	begin                 bool
+	event                 string
 	recovery              *applyDocument
+	edit                  *bindingEdit
 }
 
 func (c applyAttempt) store(ctx context.Context, u applyUpdate) error {
@@ -166,17 +165,6 @@ func (c applyAttempt) store(ctx context.Context, u applyUpdate) error {
 		return fmt.Errorf("begin apply receipt: %w", err)
 	}
 	defer tx.Rollback()
-	if u.begin {
-		plan, err := savedVolumePlan(ctx, tx, c.scope)
-		if err != nil {
-			return err
-		}
-		if c.browser {
-			if err := recheckConsent(ctx, tx, c.scope, plan); err != nil {
-				return err
-			}
-		}
-	}
 	if u.recovery != nil {
 		if err := c.checkRecoveryPlan(ctx, tx, *u.recovery); err != nil {
 			return err
@@ -194,6 +182,29 @@ func (c applyAttempt) store(ctx context.Context, u applyUpdate) error {
 	}
 	if n, err := result.RowsAffected(); err != nil || n != 1 {
 		return errors.New("apply claim lost or step already recorded")
+	}
+	if u.edit != nil {
+		if u.event == "" || u.event == "failure" {
+			if err := u.edit.settleIntent(ctx, tx, c.scope); err != nil {
+				return err
+			}
+		}
+		if err := u.edit.store(ctx, tx, c.scope); err != nil {
+			return err
+		}
+	}
+	// Starting work and accepting success require the same reviewed plan.
+	// Evidence of an interrupted write must survive a later plan change.
+	if u.event == "pending" || u.event == "success" {
+		plan, err := savedVolumePlan(ctx, tx, c.scope)
+		if err != nil {
+			return err
+		}
+		if u.event == "pending" && c.browser {
+			if err := recheckConsent(ctx, tx, c.scope, plan); err != nil {
+				return err
+			}
+		}
 	}
 	var stored bool
 	err = tx.QueryRowContext(ctx, `
