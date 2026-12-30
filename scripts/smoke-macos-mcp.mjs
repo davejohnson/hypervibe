@@ -141,6 +141,7 @@ try {
     assert(setup, 'Missing contextual connection setup');
     const form = new URL(setup.recommendedSetupUrl);
     assert.equal(form.origin, 'https://app.sendgrid.com');
+    assert.equal(form.pathname, '/settings/api_keys');
     assert(setup.setupDocsUrl?.startsWith('https://'), 'Missing setupDocsUrl');
     assert(JSON.stringify(result.content).includes(form.href), 'Human output dropped the prepared form URL');
 

@@ -3,7 +3,11 @@ import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { expect, it, vi } from 'vitest';
+import { afterEach, expect, it, vi } from 'vitest';
+import {
+  registerCloudflarePluginForTest,
+  unregisterCloudflarePluginForTest,
+} from '../../../../test/cloudflare-plugin-fixture.js';
 import '../../../../application/providers.js';
 import { createCommandRegistry } from '../../../../application/commands.js';
 import { createCommandContext } from '../../../../application/context.js';
@@ -13,7 +17,12 @@ import { ensureEngineBinary } from '../install.js';
 import * as runner from '../runner.js';
 import { stubFastTestEncryption } from './live-engine.fixture.js';
 
+afterEach(() => {
+  unregisterCloudflarePluginForTest();
+});
+
 it('uses the pinned Cloudflare provider to create, adopt and edit Turnstile widgets through reviewed plans', async () => {
+  await registerCloudflarePluginForTest();
   const dir = mkdtempSync(path.join(tmpdir(), 'hv-widget-contract-'));
   const account = 'a'.repeat(32), token = 'fixture-cloudflare-token';
   const adoptedId = '0x4AAAAAAAadopted';

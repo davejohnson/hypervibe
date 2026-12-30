@@ -11,9 +11,14 @@ import { SqliteAdapter } from '../../../db/sqlite.adapter.js';
 import * as emailRoutingTofu from '../../../providers/cloudflare/tofu/email-routing.js';
 import { ensureEngineBinary } from '../install.js';
 import * as runner from '../runner.js';
+import {
+  registerCloudflarePluginForTest,
+  unregisterCloudflarePluginForTest,
+} from '../../../../test/cloudflare-plugin-fixture.js';
 import { stubFastTestEncryption } from './live-engine.fixture.js';
 
 afterEach(() => {
+  unregisterCloudflarePluginForTest();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
   vi.unstubAllEnvs();
@@ -21,6 +26,7 @@ afterEach(() => {
 });
 
 it('uses the pinned Cloudflare provider to enable Email Routing DNS, manage destinations/rules/catch-all, and upgrade legacy bindings', async () => {
+  await registerCloudflarePluginForTest();
   const dir = mkdtempSync(path.join(tmpdir(), 'hv-email-routing-contract-'));
   const accountId = 'a'.repeat(32);
   const zoneId = 'b'.repeat(32);

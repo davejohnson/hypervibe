@@ -48,15 +48,20 @@ import { registerCommandRegistry } from '../../interfaces/mcp/adapter.js';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import {
+  registerCloudflarePluginForTest,
+  unregisterCloudflarePluginForTest,
+} from '../../test/cloudflare-plugin-fixture.js';
 
 let directory: string;
-beforeEach(() => {
+beforeEach(async () => {
   directory = mkdtempSync(path.join(tmpdir(), 'hv-launch-plan-'));
   SqliteAdapter.resetInstance();
   SqliteAdapter.getInstance(path.join(directory, 'test.db')).migrate();
+  await registerCloudflarePluginForTest();
   vi.stubGlobal('fetch', vi.fn(() => { throw new Error('Network forbidden in saved-plan regression'); }));
 });
-afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); vi.unstubAllEnvs(); SqliteAdapter.resetInstance(); rmSync(directory, { recursive: true, force: true }); });
+afterEach(() => { unregisterCloudflarePluginForTest(); vi.restoreAllMocks(); vi.unstubAllGlobals(); vi.unstubAllEnvs(); SqliteAdapter.resetInstance(); rmSync(directory, { recursive: true, force: true }); });
 function fixture(secrets: Record<string, unknown> = {}) {
   const ctx = createCommandContext();
   const project = ctx.repos.projects.create({ name: 'saved-launch', defaultPlatform: 'cloudrun' });

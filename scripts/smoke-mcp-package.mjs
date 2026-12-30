@@ -109,6 +109,7 @@ try {
         assert(setup, 'Missing connection setup details');
         const form = new URL(setup.recommendedSetupUrl);
         assert.equal(form.origin, 'https://app.sendgrid.com');
+        assert.equal(form.pathname, '/settings/api_keys');
         assert(setup.setupDocsUrl?.startsWith('https://'), 'Missing setupDocsUrl');
         assert(JSON.stringify(response.content).includes(form.href));
 
