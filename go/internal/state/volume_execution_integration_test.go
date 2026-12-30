@@ -87,6 +87,31 @@ func TestVolumeExecutionRequiresDurableEvidence(t *testing.T) {
 	f.checkSteps(t, claim.ID(), "succeeded", false, "volume:web pending", "volume:web success")
 }
 
+func TestVolumeExecutionPreservesLocalPluginData(t *testing.T) {
+	f := newBrowserFixture(t, "scoped")
+	claim := f.executionClaim(t, f.First, "")
+	// The checkout size limit must not prevent SQLite from saving an acknowledged ID.
+	plugin := `"plugin": { "revision": 9007199254740993, "local": "` + strings.Repeat("x", 1<<20) + `" }`
+	f.edit(t, database, `UPDATE environments SET platform_bindings='{' || ? || ',' || substr(platform_bindings,2) WHERE id=?`, plugin, f.EnvironmentID)
+	driver := testDriver()
+	driver.WriteIfAbsent = func(_ context.Context, change VolumeChange) (VolumeWrite, error) {
+		return change.Attempt().Acknowledged("disk-1"), nil
+	}
+	if err := claim.Execute(t.Context(), driver); err != nil {
+		t.Fatal(err)
+	}
+	var stored string
+	if err := f.db.QueryRow("SELECT platform_bindings FROM environments WHERE id=?", f.EnvironmentID).Scan(&stored); err != nil {
+		t.Fatal(err)
+	}
+	if f.volume(t, false).Web.Identity != (volumeIdentity{planner.Bound, "disk-1"}) {
+		t.Fatal("lost the acknowledged disk")
+	}
+	if !strings.Contains(stored, plugin) {
+		t.Fatal("saving the disk rewrote unrelated plugin data")
+	}
+}
+
 func TestVolumeExecutionStopsAtFirstUnverifiedComponent(t *testing.T) {
 	f := newBrowserFixture(t, "scoped")
 	claim := f.executionClaim(t, f.Staged, "")

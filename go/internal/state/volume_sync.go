@@ -138,7 +138,7 @@ func (s *volumeSync) render(m retainedMount) ([]byte, error) {
 		return nil, err
 	}
 	parent := jsontext.Pointer("/environments").AppendToken(s.scope.Environment).AppendToken("platformBindings")
-	return replaceVolumes(s.base, parent, s.scope.Service, m)
+	return s.replaceVolumes(s.base, parent, m)
 }
 
 func (s *volumeSync) prepare(ctx context.Context, db *sql.DB) error {
@@ -227,7 +227,7 @@ func (s *volumeSync) prepare(ctx context.Context, db *sql.DB) error {
 	}
 	after := record
 	if !local.equal(merged) {
-		raw, err := replaceVolumes([]byte(record.bindings), "", q.Service, merged)
+		raw, err := s.replaceVolumes([]byte(record.bindings), "", merged)
 		if err != nil {
 			return err
 		}

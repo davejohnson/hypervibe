@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
-	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"errors"
 	"io/fs"
@@ -191,14 +190,9 @@ func (m *volumeMount) advance(component string, state planner.BindingState, id s
 		}
 		m.binding.Components[component] = identity
 	}
-	raw, err := json.Marshal(map[string]retainedMount{m.name: m.binding})
+	after, err := patchVolumes([]byte(m.document), "", m.name, m.binding)
 	if err != nil {
-		return nil, errors.New("cannot encode volume identity")
-	}
-	m.platform["serviceVolumes"] = jsontext.Value(raw)
-	after, err := json.Marshal(m.platform)
-	if err != nil {
-		return nil, errors.New("cannot encode environment bindings")
+		return nil, err
 	}
 	edit := &bindingEdit{before: m.document, after: string(after), spec: m.spec}
 	m.document = edit.after

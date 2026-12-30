@@ -9,9 +9,19 @@ import (
 	"os"
 )
 
+// Sync is bounded by the checkout file limit. Saving an acknowledged ID
+// in SQLite must still work when private local settings exceed that limit.
+func (s *volumeSync) replaceVolumes(raw []byte, parent jsontext.Pointer, m retainedMount) ([]byte, error) {
+	out, err := patchVolumes(raw, parent, s.scope.Service, m)
+	if len(out) > 1<<20 {
+		return nil, errors.New("oversized volume export")
+	}
+	return out, err
+}
+
 // Patch only the verified serviceVolumes object. The rest of each document
 // stays byte-for-byte local to its own store, including unknown plugin fields.
-func replaceVolumes(raw []byte, parent jsontext.Pointer, name string, m retainedMount) ([]byte, error) {
+func patchVolumes(raw []byte, parent jsontext.Pointer, name string, m retainedMount) ([]byte, error) {
 	opts := []json.Options{json.Deterministic(true)}
 	if parent != "" {
 		opts = append(opts, jsontext.WithIndent("  "), jsontext.WithIndentPrefix("        "))
@@ -51,8 +61,8 @@ func replaceVolumes(raw []byte, parent jsontext.Pointer, name string, m retained
 	}
 	out := append(bytes.Clone(raw[:start]), data...)
 	out = append(out, raw[end:]...)
-	if len(out) > 1<<20 || !jsontext.Value(out).IsValid() {
-		return nil, errors.New("invalid or oversized volume export")
+	if !jsontext.Value(out).IsValid() {
+		return nil, errors.New("invalid volume bindings")
 	}
 	return out, nil
 }
