@@ -1,5 +1,5 @@
 /**
- * When a release counts as unhealthy from its HTTP health check, on every cloud.
+ * Default for clouds where private endpoints are checked without credentials.
  *
  * A path the app declared must answer below 400. Without one the check falls back
  * to "/", which many APIs answer with 404, so only a server error fails. A private
@@ -21,8 +21,28 @@ export function supportsPrivateCloudRunOidcProbe(service: {
   public?: boolean;
   gcpIap?: boolean;
 }): boolean {
-  return service.workloadKind !== 'worker' && service.public === false && !service.gcpIap;
+  return (service.workloadKind ?? 'web') === 'web' && service.public === false && !service.gcpIap;
 }
+
+/** A declared path must answer even when the service is private. An undeclared root can legitimately be missing. */
+export function cloudRunHealthProbe(service: {
+  workloadKind?: string; public?: boolean; gcpIap?: boolean; healthCheckPath?: string;
+}) {
+  const strict = service.healthCheckPath !== undefined;
+  return { path: service.healthCheckPath ?? '/', strict, oidc: strict && supportsPrivateCloudRunOidcProbe(service) };
+}
+
+// Only the provider's native service origin may receive a service-audience token.
+export const CLOUD_RUN_ORIGIN = /^https:\/\/[a-z0-9-]+(?:\.[a-z0-9-]+)*\.run\.app$/;
+
+export async function cloudRunHealthHeaders(adapter: { engineIdToken(audience: string): Promise<string> }, origin: string) {
+  if (!CLOUD_RUN_ORIGIN.test(origin)) throw new Error('A native Cloud Run service URL is required for an OIDC identity token.');
+  const token = await adapter.engineIdToken(origin);
+  if (!token.trim()) throw new Error('Google returned an empty OIDC identity token.');
+  return { Authorization: `Bearer ${token}` };
+}
+
+export const CLOUD_RUN_REDIRECT = 'The health check was redirected. This does not verify the app response behind Google sign-in.';
 
 export function healthCheckFailed(status: number, strict: boolean): boolean {
   return status >= (strict ? 400 : 500);

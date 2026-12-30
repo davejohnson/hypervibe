@@ -8,6 +8,8 @@ import type { Service } from '../entities/service.entity.js';
 import { hostingWorkloadTarget, parseHostingBindings } from '../ports/hosting.port.js';
 import { ownedEdgeEndpoint } from '../plan/domain-handoff.js';
 import { adapterFactory } from './adapter.factory.js';
+import { cloudRunHealthHeaders } from './release-health.js';
+import { redactExactValues } from '../../utils/redact-exact-values.js';
 
 const serviceRepo = new ServiceRepository();
 
@@ -336,7 +338,7 @@ function parseJsonPreview(text: string, contentType: string | null): unknown | u
 
 export type PrivateCloudRunHealthAuthResult =
   | { ok: true; headers: Record<string, string> }
-  | { ok: false; error: string };
+  | { ok: false; error: string; hint?: string };
 
 type IdTokenProviderAdapter = {
   engineIdToken: (audience: string) => Promise<string>;
@@ -360,25 +362,16 @@ export async function resolvePrivateCloudRunHealthAuth(params: {
   project: Project;
   environment: Environment;
   baseUrl: string;
+  service: string;
+  deploymentHealth: ProjectDeploymentHealth | undefined;
 }): Promise<PrivateCloudRunHealthAuthResult> {
-  let audience: string;
-  try {
-    const parsed = new URL(params.baseUrl);
-    if (parsed.protocol !== 'https:') {
-      return {
-        ok: false,
-        error: 'Private Cloud Run OIDC identity tokens can only be sent to https:// service URLs.',
-      };
-    }
-    audience = parsed.origin;
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    return {
-      ok: false,
-      error: `Private Cloud Run health check could not parse service URL for OIDC identity token audience: ${message}`,
-    };
+  const observed = params.deploymentHealth?.environments
+    .find(env => env.provider === 'cloudrun' && env.environment === params.environment.name)
+    ?.services.find(service => service.service === params.service);
+  if (!observed || observed.state === 'unknown' || observed.url !== params.baseUrl) {
+    return { ok: false, error: 'Cloud Run could not confirm the saved address for this service. No health request was sent.',
+      hint: 'Check the service and its current address with hv_status.' };
   }
-
   const resolved = await adapterFactory.getProviderAdapter('cloudrun', params.project, undefined, {
     environment: params.environment,
   });
@@ -397,23 +390,10 @@ export async function resolvePrivateCloudRunHealthAuth(params: {
   }
 
   try {
-    const idToken = await resolved.adapter.engineIdToken(audience);
-    if (!idToken.trim()) {
-      return {
-        ok: false,
-        error: 'Private Cloud Run health check received an empty OIDC identity token.',
-      };
-    }
-    return {
-      ok: true,
-      headers: { Authorization: `Bearer ${idToken}` },
-    };
+    return { ok: true, headers: await cloudRunHealthHeaders(resolved.adapter, params.baseUrl) };
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    return {
-      ok: false,
-      error: `Private Cloud Run health check failed to mint an OIDC identity token: ${message}`,
-    };
+    return { ok: false, error: `Private Cloud Run health check failed to mint an OIDC identity token: ${message}` };
   }
 }
 
@@ -430,6 +410,8 @@ export async function runHttpCheck(params: {
   maxResponseBytes?: number;
 }): Promise<HealthCheckResult> {
   const startedAt = Date.now();
+  const bearer = params.headers?.Authorization?.replace(/^Bearer /, '');
+  const secrets = bearer ? [bearer] : [];
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), params.timeoutMs);
 
@@ -452,11 +434,12 @@ export async function runHttpCheck(params: {
         body = Buffer.concat(chunks).toString('utf8');
       } else body = await fetchResponse.text();
     }
-    const bodyPreview = body.slice(0, params.bodyPreviewBytes);
+    // The endpoint can echo a token across the preview boundary.
+    const bodyPreview = redactExactValues(body, secrets).slice(0, params.bodyPreviewBytes);
     const json = parseJsonPreview(body, fetchResponse.headers.get('content-type'));
     const ok = fetchResponse.status >= params.expectedStatusMin && fetchResponse.status <= params.expectedStatusMax;
 
-    return {
+    return redactExactValues({
       name: params.name,
       url: params.url,
       ok,
@@ -473,7 +456,7 @@ export async function runHttpCheck(params: {
       ...(json !== undefined ? { json } : {}),
       ...(bodyPreview ? { bodyPreview } : {}),
       ...(body.length > params.bodyPreviewBytes ? { bodyTruncated: true } : {}),
-    };
+    }, secrets);
   } catch (error) {
     const latencyMs = Date.now() - startedAt;
     const message = error instanceof Error && error.name === 'AbortError'
@@ -484,7 +467,7 @@ export async function runHttpCheck(params: {
       url: params.url,
       ok: false,
       latencyMs,
-      error: message,
+      error: redactExactValues(message, secrets),
     };
   } finally {
     clearTimeout(timer);

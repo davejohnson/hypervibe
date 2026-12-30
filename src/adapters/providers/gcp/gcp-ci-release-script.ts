@@ -1,3 +1,5 @@
+import { CLOUD_RUN_ORIGIN } from '../../../domain/services/release-health.js';
+
 /**
  * The program a generated GitHub Actions release runs on Google Cloud: switch one
  * Cloud Run workload to a new image under its etag, wait for the rollout, and
@@ -15,6 +17,22 @@ const isJob = kind === 'jobs';
 const current = await (await call(base)).json();
 const containers = ((isJob ? current.template?.template?.containers : current.template?.containers) ?? []).map((c) => ({ ...c }));
 if (containers.length !== 1) throw new Error('Workload must have exactly one container.');
+const authSa = process.env.HYPERVIBE_HEALTH_AUTH_SA;
+let healthToken;
+if (authSa) {
+  if (kind !== 'services' || !healthPath || !${CLOUD_RUN_ORIGIN}.test(current.uri)) throw new Error('Expected a native Cloud Run service URL for the health check.');
+  // The federated GitHub principal can impersonate the release account. Its access token cannot impersonate itself.
+  const federated = process.env.HYPERVIBE_HEALTH_FEDERATED_TOKEN;
+  if (!federated) throw new Error('Missing Google federation credentials for the private health check.');
+  const idRes = await fetch('https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/' + encodeURIComponent(authSa) + ':generateIdToken', {
+    method: 'POST', redirect: 'error', signal: AbortSignal.timeout(30000),
+    headers: { Authorization: 'Bearer ' + federated, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ audience: current.uri, includeEmail: true }),
+  });
+  if (!idRes.ok) throw new Error('Could not mint OIDC identity token for ' + healthPath + ' (HTTP ' + idRes.status + ')');
+  healthToken = (await idRes.json()).token;
+  if (typeof healthToken !== 'string' || !healthToken.trim()) throw new Error('IAM Credentials returned no OIDC identity token for ' + healthPath);
+}
 containers[0].image = image;
 // Services and workers get their start command with the image ('-' keeps what is there, '' means the image's own).
 if (!isJob && startCommand !== '-') {
@@ -60,21 +78,15 @@ if (isJob && process.env.HYPERVIBE_RUN_JOB === '1') {
   process.exit(0);
 }
 if (!isJob && healthPath) {
-  const headers = {};
-  const authSa = process.env.HYPERVIBE_HEALTH_AUTH_SA;
-  if (authSa) {
-    const idRes = await call('https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/' + encodeURIComponent(authSa) + ':generateIdToken', {
-      method: 'POST', body: JSON.stringify({ audience: after.uri, includeEmail: true }),
-    });
-    if (!idRes.ok) throw new Error('Could not mint OIDC identity token for ' + healthPath + ' (HTTP ' + idRes.status + ')');
-    const idToken = (await idRes.json()).token;
-    if (!idToken) throw new Error('IAM Credentials returned no OIDC identity token for ' + healthPath);
-    headers.Authorization = 'Bearer ' + idToken;
+  const url = new URL(healthPath, after.uri);
+  if (authSa && (after.uri !== current.uri || url.origin !== current.uri)) {
+    throw new Error('The Cloud Run service URL changed during release.');
   }
-  const response = await fetch(new URL(healthPath, after.uri), { redirect: 'manual', ...(authSa ? { headers } : {}) });
-  // Mirrors healthCheckFailed in release-health.ts: a declared path on a public service, or an authenticated private probe, must answer below 400.
+  const response = await fetch(url, { redirect: 'manual', signal: AbortSignal.timeout(30000),
+    ...(authSa ? { headers: { Authorization: 'Bearer ' + healthToken } } : {}) });
   if (response.status >= ((process.env.HYPERVIBE_HEALTH_STRICT === '1' || Boolean(authSa)) ? 400 : 500)) throw new Error(healthPath + ' returned HTTP ' + response.status);
   console.log('Health ' + healthPath + ': HTTP ' + response.status);
+  if (response.status >= 300 && response.status < 400) console.log('The health check was redirected. The app response was not verified.');
 }
 // The receipt can identify this instance even when the Cloud Run name is reused.
 if (process.env.GITHUB_OUTPUT && typeof current.uid === 'string' && /^[0-9a-f-]{36}$/i.test(current.uid) && current.uid === after.uid && current.name === resourceName && current.etag) {

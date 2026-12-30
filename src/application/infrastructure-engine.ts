@@ -26,7 +26,7 @@ import { classifyWakerReadError, type WakerReadFailure } from './waker-read-erro
 import { checkHmacCreateAccess, publishNewHmacKey, retireStorageHmacKey } from '../adapters/providers/gcp/gcp-hmac-key.js';
 import { releaseRepository, repositorySourceArchive } from './repository-source.js';
 import { canonicalJsonSha256 } from '../lib/canonical-json.js';
-import { healthCheckFailed, strictHealthCheck, supportsPrivateCloudRunOidcProbe } from '../domain/services/release-health.js';
+import { CLOUD_RUN_REDIRECT, cloudRunHealthHeaders, cloudRunHealthProbe, healthCheckFailed, strictHealthCheck } from '../domain/services/release-health.js';
 import { EnvironmentRepository } from '../adapters/db/repositories/environment.repository.js';
 import { releaseWorkloadChanges, retainedReleaseIdentities, unknownReleaseIdentity, releaseAddress, type GcpReleaseIdentity } from './gcp-release-identities.js';
 import type { OpenTofuEngine } from '../adapters/engine/opentofu/engine.js';
@@ -3615,37 +3615,38 @@ async function releaseGcpImage(context: EngineContext, name: string, serviceSpec
     kind === 'jobs' ? undefined : options.start, options.cutover, options.reviewed,
     kind === 'services' && isQueueOnDemandWorker(serviceSpec) ? { resumeFallbackSchedule: true } : undefined);
   const result: EngineReleaseResult = { service: name, imageUri, ...released };
-  if (released.status === 'released' && released.url && serviceSpec.workloadKind !== 'worker') {
-    const path = serviceSpec.healthCheckPath ?? '/';
-    const privateDeclaredHealth = Boolean(serviceSpec.healthCheckPath) && supportsPrivateCloudRunOidcProbe(serviceSpec);
-    try {
-      const headers: Record<string, string> = {};
-      let authenticatedPrivateProbe = false;
-      if (privateDeclaredHealth && typeof context.adapter.engineIdToken === 'function') {
-        const idToken = await context.adapter.engineIdToken(released.url);
-        headers.Authorization = `Bearer ${idToken}`;
-        authenticatedPrivateProbe = true;
+  if (released.status === 'released' && kind === 'services' && serviceSpec.workloadKind !== 'worker') {
+    const { path, strict, oidc } = cloudRunHealthProbe(serviceSpec);
+    if (!released.url) {
+      if (!strict) return result;
+      return { ...result, status: 'unknown', message: 'Cloud Run did not provide a service URL to verify the declared health check.' };
+    }
+    let headers;
+    if (oidc) {
+      try {
+        headers = await cloudRunHealthHeaders(context.adapter, released.url);
+      } catch {
+        return { ...result, status: 'failed', health: { status: 0, path },
+          message: `The new release is ready, but Google authentication failed for the private health check at ${path}.` };
       }
+    }
+    try {
       const response = await fetchWithRetry(new URL(path, released.url), {
         redirect: 'manual',
-        ...(authenticatedPrivateProbe ? { headers } : {}),
+        headers,
         signal: AbortSignal.timeout(30_000),
       });
       result.health = { status: response.status, path };
-      const strict = authenticatedPrivateProbe || strictHealthCheck(serviceSpec);
       if (healthCheckFailed(response.status, strict)) {
         result.status = 'failed';
         result.message = `The new release is serving, but ${path} returned HTTP ${response.status}.`;
+      } else if (serviceSpec.gcpIap && response.status >= 300 && response.status < 400) {
+        result.message = `${released.message} ${CLOUD_RUN_REDIRECT}`;
       }
-    } catch (error) {
+    } catch {
       result.health = { status: 0, path };
-      if (privateDeclaredHealth && error instanceof Error && error.message.includes('OIDC identity token')) {
-        result.status = 'failed';
-        result.message = `The new release is ready, but ${error.message}`;
-      } else {
-        result.status = 'unknown';
-        result.message = `The new release is ready, but ${path} could not be reached to verify health.`;
-      }
+      result.status = 'unknown';
+      result.message = `The new release is ready, but ${path} could not be reached to verify health.`;
     }
   }
   return result;

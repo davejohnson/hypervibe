@@ -24,12 +24,11 @@ export { estimateMonthlyCost, estimateAwsMonthlyCost, estimateAzureMonthlyCost, 
 import { browserApprovedRunActions } from './browser-approved-run.js';
 import { environmentDomains, environmentHttpsRoutes, sharedDatabaseSpecProblems } from '../domain/services/infrastructure-engine-selection.js';
 import { getGitHubAdapter } from '../domain/services/github-ops.service.js';
-import { strictHealthCheck, supportsPrivateCloudRunOidcProbe } from '../domain/services/release-health.js';
-import { getPluginConnectHandler, getPluginServiceExtension } from '../plugin/registry.js';
+import { cloudRunHealthProbe } from '../domain/services/release-health.js';
+import { getPluginConnectHandler } from '../plugin/registry.js';
 import { createPluginConnectContext } from '../plugin/runtime-context.js';
 import { environmentUsesCloudflare, missingCloudflarePluginMessage } from '../domain/plan/cloudflare-plugin.contract.js';
 import { hasActiveCloudflareIntegration } from '../domain/registry/cloudflare-integration.registry.js';
-import { engineKey } from '../adapters/providers/gcp/tofu/gcp-engine.backend.js';
 import { firstProviderSpecValidationFailure } from '../domain/services/provider-spec-validation.js';
 import type { CommandContext } from './context.js';
 import { buildTokenKey, collectOutsideKeys, type CollectResult } from './engine-secrets.js';
@@ -775,43 +774,6 @@ export function ciReleaseCommand(environmentSpec: EnvironmentSpec, releaseJob: s
   return { job: releaseJob, service: migrationService.name };
 }
 
-function extensionGrantsCiInvoker(
-  service: EnvironmentSpec['services'][string],
-  name: string,
-  resource: string,
-  target: { region: string; gcpProjectId: string; releaseIdentity?: string },
-): boolean {
-  if (!target.releaseIdentity || !service.extensions) return false;
-  const expectedMember = `serviceAccount:${target.releaseIdentity}`;
-  for (const [extName, rawConfig] of Object.entries(service.extensions)) {
-    const registered = getPluginServiceExtension(extName);
-    if (!registered?.extension.gcpCloudRun) continue;
-    const parsed = registered.extension.configSchema.safeParse(rawConfig);
-    if (!parsed.success) continue;
-    const patch = registered.extension.gcpCloudRun({
-      projectId: target.gcpProjectId,
-      region: target.region,
-      serviceKey: engineKey(name),
-      logicalName: name,
-      resourceName: resource,
-      workload: 'web',
-      public: service.public ?? true,
-      cpu: service.cpu,
-      memory: service.memory,
-      minInstances: service.minInstances,
-      maxInstances: service.maxInstances,
-      concurrency: service.concurrency,
-      alwaysOn: service.alwaysOn,
-      healthCheckPath: service.healthCheckPath,
-      config: parsed.data,
-    });
-    if (patch.invokerMembers?.some((invoker) => invoker.member === expectedMember)) {
-      return true;
-    }
-  }
-  return false;
-}
-
 /** What the release workflow updates: every bound service, scheduled job and worker pool. */
 export function ciReleaseTargets(environmentSpec: EnvironmentSpec, bindings: Record<string, WorkloadAddress> | undefined,
   target: { region: string; gcpProjectId: string; environmentName: string; imageRepository?: string; releaseIdentity?: string }) {
@@ -819,19 +781,14 @@ export function ciReleaseTargets(environmentSpec: EnvironmentSpec, bindings: Rec
     const address = hostingWorkloadTarget(bindings?.[name]);
     if (!address) return [];
     const { kind, resource } = address;
-    const authHealthIdentity = kind === 'services'
-      && Boolean(service.healthCheckPath)
-      && supportsPrivateCloudRunOidcProbe(service)
-      && extensionGrantsCiInvoker(service, name, resource, target)
-      ? target.releaseIdentity
-      : undefined;
+    const probe = kind === 'services' && service.workloadKind !== 'worker' ? cloudRunHealthProbe(service) : undefined;
     return [{
       name, resource, kind,
-      ...(kind === 'services' && service.workloadKind !== 'worker' ? {
-        healthPath: service.healthCheckPath ?? '/',
-        ...(strictHealthCheck(service) || authHealthIdentity ? { strictHealth: true } : {}),
-        ...(authHealthIdentity ? { authHealthIdentity } : {}),
-      } : {}),
+      ...(probe && {
+        healthPath: probe.path,
+        ...(probe.strict && { strictHealth: true }),
+        ...(probe.oidc && { authHealthIdentity: target.releaseIdentity }),
+      }),
       ...(kind !== 'jobs' && service.startCommand ? { startCommand: service.startCommand } : {}),
       image: `${target.region}-docker.pkg.dev/${target.gcpProjectId}/${target.imageRepository ?? GCP_ARTIFACT_REPOSITORY}/${target.environmentName}-${name}`.toLowerCase(),
     }];

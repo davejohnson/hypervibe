@@ -437,6 +437,7 @@ describe('Plugin API v2 serviceExtensions and @hypervibe/plugin-gcp-gpu', () => 
           GCP_PROJECT: 'demo-project',
           GCP_REGION: 'us-central1',
           HYPERVIBE_HEALTH_AUTH_SA: releaseIdentity,
+          HYPERVIBE_HEALTH_FEDERATED_TOKEN: 'federated',
         },
         exit: () => undefined,
       };
@@ -455,7 +456,7 @@ describe('Plugin API v2 serviceExtensions and @hypervibe/plugin-gcp-gpu', () => 
     await expect(runPrivateRelease(200, 403)).rejects.toThrow('Could not mint OIDC identity token');
 
     // IAP-protected private services reject Cloud Run service-audience OIDC tokens (HTTP 401)
-    // and must never receive HYPERVIBE_HEALTH_AUTH_SA or strictHealth in CI release targets.
+    // but a declared health path must still fail on an HTTP error.
     const iapSpec = projectSpecSchema.parse({
       version: 1,
       project: 'iap-ci-test',
@@ -481,7 +482,7 @@ describe('Plugin API v2 serviceExtensions and @hypervibe/plugin-gcp-gpu', () => 
     );
     expect(iapTargets[0]).toMatchObject({ name: 'web', healthPath: '/api/health' });
     expect(iapTargets[0]?.authHealthIdentity).toBeUndefined();
-    expect(iapTargets[0]?.strictHealth).toBeUndefined();
+    expect(iapTargets[0]?.strictHealth).toBe(true);
   });
 
   it('mints Google OIDC identity tokens for private Cloud Run health checks on CloudRunAdapter and fails loudly on denial', async () => {

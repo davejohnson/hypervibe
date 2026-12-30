@@ -192,6 +192,22 @@ repository.
 
 ## Google Cloud release identity
 
+For a declared Cloud Run web health path, direct release, rollback, generated
+GitHub releases and `hv_health` treat HTTP 4xx and 5xx as failures. A private
+service uses its native URL as the identity token audience. The workflow
+refreshes GitHub federation before that service and uses the federated token
+to request an ID token for the existing release account. This uses the
+[Workload Identity User](https://docs.cloud.google.com/iam/docs/service-account-permissions)
+and [Cloud Run Developer](https://docs.cloud.google.com/iam/docs/roles-permissions/run)
+grants below, independent of service extensions. No new grants are needed.
+
+[Google IAP](https://docs.cloud.google.com/run/docs/securing/identity-aware-proxy-cloud-run)
+uses a different audience. Leave the request unauthenticated and redirects
+unfollowed. A sign-in redirect allows the rollout to finish but cannot prove
+the app works for a signed-in user. Existing workflow files keep their prior
+behavior until the generated update is published. Recorded older workflows
+remain eligible for rollback against the same workload and release command.
+
 The project-shared OpenTofu plan grants the release account `roles/run.developer`
 and `roles/artifactregistry.writer` in the Google Cloud project. It grants
 `roles/iam.serviceAccountUser` on the runtime service account and
