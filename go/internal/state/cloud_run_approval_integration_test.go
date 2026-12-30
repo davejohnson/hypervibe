@@ -18,6 +18,11 @@ import (
 
 func cloudRunFixture(t *testing.T, variant string) (*applyFixture, cloudrun.Target) {
 	t.Helper()
+	return seedCloudRun(t, map[string]string{"variant": variant})
+}
+
+func seedCloudRun(t *testing.T, input map[string]string) (*applyFixture, cloudrun.Target) {
+	t.Helper()
 	dir, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -29,11 +34,11 @@ func cloudRunFixture(t *testing.T, variant string) (*applyFixture, cloudrun.Targ
 	}
 	f := &applyFixture{dir: dir, script: script}
 	var target cloudrun.Target
-	f.typescript(t, map[string]string{"variant": variant}, &target)
+	f.typescript(t, input, &target)
 	return f, target
 }
 
-func recordedChanges(_ context.Context, data []byte) (jsontext.Value, error) {
+func recordedChanges(_ context.Context, _ cloudrun.InspectionScope, data []byte) (jsontext.Value, error) {
 	return data, nil
 }
 
@@ -65,7 +70,7 @@ func TestCloudRunApproval(t *testing.T) {
 			v := target
 			v.Generations = maps.Clone(target.Generations)
 			tc.change(&v)
-			err := reader.CheckCloudRunApproval(t.Context(), v, func(context.Context, []byte) (jsontext.Value, error) {
+			err := reader.CheckCloudRunApproval(t.Context(), v, func(context.Context, cloudrun.InspectionScope, []byte) (jsontext.Value, error) {
 				t.Fatal("inspected a plan for the wrong target")
 				return nil, nil
 			})
@@ -81,7 +86,7 @@ func TestCloudRunApproval(t *testing.T) {
 		{"access", `"anyone on the internet"`, `"unknown"`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			err := reader.CheckCloudRunApproval(t.Context(), target, func(_ context.Context, raw []byte) (jsontext.Value, error) {
+			err := reader.CheckCloudRunApproval(t.Context(), target, func(_ context.Context, _ cloudrun.InspectionScope, raw []byte) (jsontext.Value, error) {
 				if !bytes.Contains(raw, []byte(tc.before)) {
 					t.Fatal("fixture no longer exercises case")
 				}
@@ -93,7 +98,7 @@ func TestCloudRunApproval(t *testing.T) {
 		})
 	}
 	t.Run("inspector failure", func(t *testing.T) {
-		err := reader.CheckCloudRunApproval(t.Context(), target, func(context.Context, []byte) (jsontext.Value, error) {
+		err := reader.CheckCloudRunApproval(t.Context(), target, func(context.Context, cloudrun.InspectionScope, []byte) (jsontext.Value, error) {
 			return nil, errors.New("private-provider-output")
 		})
 		if err == nil || strings.Contains(err.Error(), "private-provider-output") {
@@ -150,7 +155,7 @@ func TestCloudRunRejectsConflictingBindings(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			f.edit(t, database, "UPDATE environments SET platform_bindings=json_set(platform_bindings,?,json(?))", tc.path, tc.value)
 			defer f.edit(t, database, "UPDATE environments SET platform_bindings=json_remove(platform_bindings,?)", tc.path)
-			if err := reader.CheckCloudRunApproval(t.Context(), target, func(context.Context, []byte) (jsontext.Value, error) {
+			if err := reader.CheckCloudRunApproval(t.Context(), target, func(context.Context, cloudrun.InspectionScope, []byte) (jsontext.Value, error) {
 				t.Fatal("inspected a plan for conflicting bindings")
 				return nil, nil
 			}); err == nil {
@@ -181,7 +186,7 @@ func TestCloudRunPrivateFiles(t *testing.T) {
 		}
 		reject := func() {
 			t.Helper()
-			if err := reader.CheckCloudRunApproval(t.Context(), target, func(context.Context, []byte) (jsontext.Value, error) {
+			if err := reader.CheckCloudRunApproval(t.Context(), target, func(context.Context, cloudrun.InspectionScope, []byte) (jsontext.Value, error) {
 				t.Fatal("inspected an unverified file")
 				return nil, nil
 			}); err == nil || strings.Contains(err.Error(), f.dir) {
@@ -249,10 +254,10 @@ func TestCloudRunApprovalChangesDuringInspection(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			f, target := cloudRunFixture(t, "")
 			inspected := false
-			err := NewReader().CheckCloudRunApproval(t.Context(), target, func(ctx context.Context, raw []byte) (jsontext.Value, error) {
+			err := NewReader().CheckCloudRunApproval(t.Context(), target, func(ctx context.Context, scope cloudrun.InspectionScope, raw []byte) (jsontext.Value, error) {
 				inspected = true
 				tc.change(t, f, target)
-				return recordedChanges(ctx, raw)
+				return recordedChanges(ctx, scope, raw)
 			})
 			if !inspected || err == nil {
 				t.Fatalf("late change, inspected=%t: %v", inspected, err)

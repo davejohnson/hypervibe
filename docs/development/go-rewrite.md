@@ -38,6 +38,7 @@ Check mistakes that span different boundaries.
 | Two agents claim the same disk | Match the provider receipt to the account, native target and apply run | Disable that comparison and a replay gives both checkouts a success receipt |
 | An unknown scaling block hides a potential charge | Treat an unknown parent as a change to its cost settings | Ignore the parent in a disposable build and the Cloud Run comparison catches a missing charge flag and approval |
 | A saved plan keeps a reviewed address but changes the operation | Compare each operation with the inspected plan, including changes without a separate confirmation | Remove the operation comparison in a disposable build and a browser-approved delete passes for a recorded port update |
+| An agent pairs an approval with a binary plan from another Google project | Check native project, location and service names in the plan against the resolved target | Trust the project from the plan in a disposable build and the real plan passes for a different project with identical resource addresses |
 
 The first two cases run against both the packaged runtime and the Go candidate.
 The remaining cases compare Cloud Run planning, volume planning, approvals,
@@ -241,13 +242,36 @@ including unchanged services, ordered operations, access changes, cost flags
 and the exact confirmations. The reader checks again for file, binding, run
 or approval changes during inspection.
 
-The [offline fixture](../../test/runtime/cloud-run-approval.mjs) uses the
-shipping configuration builder, recorder and browser approval code. The
+The [approval fixture](../../test/runtime/cloud-run-approval.mjs) uses the
+shipping configuration builder, recorder and browser approval code. Most
 [integration tests](../../go/internal/state/cloud_run_approval_integration_test.go)
-use synthetic service generations and store the value-free recording in
-place of a binary plan. Go has no production inspector, apply permission or
-CLI or MCP entry point for this check. Mixed plans, project-backed state and
-reviews whose native digest cannot be reproduced are refused.
+use synthetic service generations and the value-free recording. The
+[native test](../../go/internal/state/cloud_run_native_integration_test.go)
+uses a disposable key and the shipping encryption settings to save the
+pinned engine's binary plan. It checks the original approval, a different
+operation, a different target project and the wrong key.
+
+### Inspecting the private binary plan
+
+The [Go adapter](../../go/internal/opentofu/inspect.go) runs on Linux and
+macOS. It needs the existing installer and a private, initialized provider
+workspace. The trusted caller must also supply the local state passphrase.
+The adapter checks the selected versions and runs `tofu show -json` on a
+private copy of the verified bytes. Only the inspection command receives the
+encryption settings. It gets an isolated home and temporary directory.
+Inspection allows 30 seconds in total and 8 MiB of output per command. The adapter
+removes its temporary copy on success or failure.
+
+The [parser](../../go/internal/opentofu/cloud_run.go) accepts pinned plan
+format 1.2 for bound Cloud Run services and their public invokers. It
+checks the project, region, service names and any concrete service IDs on
+both sides of each change. A public grant must give everyone only the
+unconditional invoker role. The planner receives paths, operation names and
+fixed access labels.
+State moves, imports, mixed providers, project-backed state and incomplete
+evidence stop inspection. The check has no CLI, MCP or apply entry point.
+The binary test uses localhost responses and synthetic identities. It
+establishes no live cloud access.
 
 ### Planning a retained service volume
 
@@ -633,10 +657,14 @@ With repository dependencies and the candidate built, run
 node node_modules/typescript/bin/tsc -p tsconfig.build.json --noCheck --declaration false --declarationMap false --sourceMap false --outDir .build/runtime-source
 cp package.json .build/package.json
 cp -R templates .build/
-go -C go test -race -count=1 -tags=integration ./...
+go -C go test -race -count=1 -tags=integration,opentofu ./...
 node test/runtime/sqlite.mjs .build/hypervibe
 node test/runtime/project.mjs .build/hypervibe
 ```
+
+The `opentofu` tag runs the pinned binary test on Linux and macOS. The
+installer may download OpenTofu and the locked Google provider on a cold
+machine. The test uses the existing engine test cache when available.
 
 ## Order of work
 
