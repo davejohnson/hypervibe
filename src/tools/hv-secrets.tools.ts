@@ -9,6 +9,7 @@ import { CREDENTIAL_HANDOFF, commandError, commandErrorFromUnknown, commandSucce
 import type { Environment } from '../domain/entities/environment.entity.js';
 import type { Project } from '../domain/entities/project.entity.js';
 import type { Service } from '../domain/entities/service.entity.js';
+import { missingOptionalProviderPlugin } from '../domain/registry/optional-provider-plugins.js';
 import { secretManagerRegistry } from '../domain/registry/secretmanager.registry.js';
 import { collectSecretStrings, redactExactValues } from '../utils/redact-exact-values.js';
 import { redactSensitiveString } from '../utils/redact-sensitive-string.js';
@@ -31,6 +32,16 @@ async function managerAdapter(
   provider: string,
   project?: string
 ) {
+  const missingPlugin = missingOptionalProviderPlugin(
+    provider,
+    (name) => `Reading ${name} secrets`
+  );
+  if (missingPlugin) {
+    throw new HvError('UNSUPPORTED', missingPlugin.message, {
+      details: { pluginMissing: true, package: missingPlugin.packageName },
+      hint: missingPlugin.message,
+    });
+  }
   if (!secretManagerRegistry.has(provider)) {
     const available = secretManagerRegistry.names();
     throw new HvError('VALIDATION', `Unknown secret manager provider "${provider}".`, {

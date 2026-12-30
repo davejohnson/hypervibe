@@ -1,11 +1,14 @@
 import { createHash } from 'node:crypto';
 import type {
-  StripeAdapter,
-  StripePrice,
   StripeMode,
+  StripePrice,
   StripeProduct,
   StripeWebhookEndpoint,
-} from '../../adapters/providers/stripe/stripe.adapter.js';
+} from '../plan/stripe-plugin.contract.js';
+import {
+  resolveStripeTransportThroughRegistry,
+  type StripeTransport,
+} from '../registry/stripe-integration.registry.js';
 import { EnvironmentRepository } from '../../adapters/db/repositories/environment.repository.js';
 import { ServiceRepository } from '../../adapters/db/repositories/service.repository.js';
 import type { Environment } from '../entities/environment.entity.js';
@@ -22,7 +25,7 @@ import type {
 } from '../spec/spec.schema.js';
 import { removeHostingEnvVars, syncHostingEnvVars } from './hosting-env.service.js';
 import { formatConnectionGuidance } from './connection-guidance.js';
-import { getStripeAdapter } from './stripe-ops.service.js';
+import { redactSensitiveString } from '../../utils/redact-sensitive-string.js';
 
 /** Planning reads the whole catalog: a product past the first page exists and must not be planned as missing. */
 const CATALOG_READ_LIMIT = 10_000;
@@ -104,6 +107,7 @@ export type StripeEnvironmentResolution =
     success: false;
     stripeEnvironment: string;
     error: string;
+    pluginMissing?: true;
   };
 
 export type StripeIntegrationResolution =
@@ -120,6 +124,7 @@ export type StripeIntegrationResolution =
     success: false;
     stripeEnvironment: string;
     error: string;
+    pluginMissing?: true;
   };
 
 function asRecord(value: unknown): Record<string, unknown> | null {
@@ -396,19 +401,24 @@ export async function resolveStripeEnvironmentValues(params: {
   verifiedConnection?: boolean;
 }): Promise<StripeEnvironmentResolution> {
   const target = stripeEnvironmentName(params.environmentName, params.spec);
-  const stripe = getStripeAdapter(target, {
+  const stripe = await resolveStripeTransportThroughRegistry(target, {
     verifiedOnly: params.verifiedConnection === true,
     mode: params.spec.mode,
     ...retainedStripeSettings(parseStripeBindings(params.environment ?? null)),
   });
   if ('error' in stripe) {
-    return { success: false, stripeEnvironment: target, error: stripe.error };
+    return {
+      success: false,
+      stripeEnvironment: target,
+      error: redactSensitiveString(stripe.error),
+      ...(stripe.pluginMissing ? { pluginMissing: true as const } : {}),
+    };
   }
 
   try {
     const values: Record<string, string> = {};
     if (params.spec.credentials) {
-      const credentials = stripe.adapter.getRuntimeCredentials(stripe.mode);
+      const credentials = stripe.transport.getRuntimeCredentials(stripe.mode);
       values[params.spec.credentials.secretKeyEnvVar] = credentials.secretKey;
       if (params.spec.credentials.publishableKeyEnvVar) {
         if (!credentials.publishableKey) {
@@ -424,8 +434,8 @@ export async function resolveStripeEnvironmentValues(params: {
 
     if (params.spec.catalog) {
       const observedCatalog = params.observedCatalog ?? {
-        products: await stripe.adapter.listProducts(stripe.mode, 100, true),
-        prices: await stripe.adapter.listPrices(stripe.mode, 100, true),
+        products: await stripe.transport.listProducts(stripe.mode, 100, true),
+        prices: await stripe.transport.listPrices(stripe.mode, 100, true),
       };
       Object.assign(values, resolveStripeCatalogEnvValues(
         params.spec.catalog,
@@ -445,7 +455,7 @@ export async function resolveStripeEnvironmentValues(params: {
     return {
       success: false,
       stripeEnvironment: target,
-      error: `Failed to observe Stripe environment "${target}": ${error instanceof Error ? error.message : String(error)}`,
+      error: redactSensitiveString(`Failed to observe Stripe environment "${target}": ${error instanceof Error ? error.message : String(error)}`),
     };
   }
 }
@@ -460,13 +470,18 @@ export async function resolveStripeIntegrationState(params: {
   const target = params.spec
     ? stripeEnvironmentName(params.environmentName, params.spec)
     : bindings.environment?.trim() || params.environmentName;
-  const stripe = getStripeAdapter(target, {
+  const stripe = await resolveStripeTransportThroughRegistry(target, {
     verifiedOnly: params.verifiedConnection === true,
     mode: params.spec?.mode,
     ...retainedStripeSettings(bindings),
   });
   if ('error' in stripe) {
-    return { success: false, stripeEnvironment: target, error: stripe.error };
+    return {
+      success: false,
+      stripeEnvironment: target,
+      error: redactSensitiveString(stripe.error),
+      ...(stripe.pluginMissing ? { pluginMissing: true as const } : {}),
+    };
   }
 
   const desiredUrls = new Set(
@@ -481,13 +496,13 @@ export async function resolveStripeIntegrationState(params: {
       || Object.keys(bindings.catalog.products).length > 0;
     const [products, prices, webhookEndpoints] = await Promise.all([
       needsCatalogObservation
-        ? stripe.adapter.listProducts(stripe.mode, CATALOG_READ_LIMIT, true)
+        ? stripe.transport.listProducts(stripe.mode, CATALOG_READ_LIMIT, true)
         : Promise.resolve([]),
       needsCatalogObservation
-        ? stripe.adapter.listPrices(stripe.mode, CATALOG_READ_LIMIT, true)
+        ? stripe.transport.listPrices(stripe.mode, CATALOG_READ_LIMIT, true)
         : Promise.resolve([]),
       needsWebhookObservation
-        ? stripe.adapter.listWebhookEndpoints(stripe.mode)
+        ? stripe.transport.listWebhookEndpoints(stripe.mode)
         : Promise.resolve([]),
     ]);
     const runtime = params.spec
@@ -514,7 +529,7 @@ export async function resolveStripeIntegrationState(params: {
     return {
       success: false,
       stripeEnvironment: target,
-      error: `Failed to observe Stripe environment "${target}" webhooks: ${error instanceof Error ? error.message : String(error)}`,
+      error: redactSensitiveString(`Failed to observe Stripe environment "${target}" webhooks: ${error instanceof Error ? error.message : String(error)}`),
     };
   }
 }
@@ -1214,7 +1229,7 @@ export async function planStripeEnvironmentSync(params: {
 }): Promise<{
   actions: PlanAction[];
   warnings: string[];
-  blocked: Array<{ provider: string; reason: string; scope: string; policy: 'hard' }>;
+  blocked: Array<{ category?: 'prerequisite'; provider: string; reason: string; scope?: string; policy: 'hard' }>;
   fingerprint?: string;
 }> {
   const stripeSpec = params.environmentSpec.payments?.stripe;
@@ -1245,12 +1260,13 @@ export async function planStripeEnvironmentSync(params: {
     verifiedConnection: true,
   });
   const warnings: string[] = [];
-  const blocked: Array<{ provider: string; reason: string; scope: string; policy: 'hard' }> = [];
+  const blocked: Array<{ category?: 'prerequisite'; provider: string; reason: string; scope?: string; policy: 'hard' }> = [];
   if (!resolved.success) {
     warnings.push(resolved.error);
     blocked.push({
+      ...(resolved.pluginMissing ? { category: 'prerequisite' as const } : {}),
       provider: 'stripe',
-      scope: stripeEnvironment,
+      ...(resolved.pluginMissing ? {} : { scope: stripeEnvironment }),
       policy: 'hard',
       reason: resolved.error,
     });
@@ -1458,7 +1474,7 @@ export async function applyStripeCatalogAction(params: {
       error: String(metadata.blockedReason),
     };
   }
-  const stripe = getStripeAdapter(plannedEnvironment, {
+  const stripe = await resolveStripeTransportThroughRegistry(plannedEnvironment, {
     verifiedOnly: true, mode: stripeSpec?.mode, ...retainedStripeSettings(bindings),
   });
   if ('error' in stripe) {
@@ -1497,11 +1513,11 @@ export async function applyStripeCatalogAction(params: {
           error: 'Its price archive actions must complete before the product can be archived.',
         };
       }
-      const live = await stripe.adapter.getProduct(stripe.mode, productId);
+      const live = await stripe.transport.getProduct(stripe.mode, productId);
       if (live?.active) {
-        await stripe.adapter.updateProduct(stripe.mode, productId, { active: false });
+        await stripe.transport.updateProduct(stripe.mode, productId, { active: false });
       }
-      const verified = await stripe.adapter.getProduct(stripe.mode, productId);
+      const verified = await stripe.transport.getProduct(stripe.mode, productId);
       if (verified?.active) {
         return {
           success: false,
@@ -1533,11 +1549,11 @@ export async function applyStripeCatalogAction(params: {
           error: 'The desired price or its durable provider binding changed. Re-run hv_plan.',
         };
       }
-      const live = await stripe.adapter.getPrice(stripe.mode, priceId);
+      const live = await stripe.transport.getPrice(stripe.mode, priceId);
       if (live?.active) {
-        await stripe.adapter.updatePrice(stripe.mode, priceId, { active: false });
+        await stripe.transport.updatePrice(stripe.mode, priceId, { active: false });
       }
-      const verified = await stripe.adapter.getPrice(stripe.mode, priceId);
+      const verified = await stripe.transport.getPrice(stripe.mode, priceId);
       if (verified?.active) {
         return {
           success: false,
@@ -1571,7 +1587,7 @@ export async function applyStripeCatalogAction(params: {
           error: 'The desired product, provider identity, or local binding changed. Re-run hv_plan.',
         };
       }
-      const live = await stripe.adapter.getProduct(stripe.mode, productId);
+      const live = await stripe.transport.getProduct(stripe.mode, productId);
       if (!live || (live.name !== productSpec.name
         && !(live.metadata.hypervibe_project === projectName
           && live.metadata.hypervibe_environment === plannedEnvironment
@@ -1584,7 +1600,7 @@ export async function applyStripeCatalogAction(params: {
       }
       const converged = catalogProductConfigMatches(live, productSpec)
         ? live
-        : await stripe.adapter.updateProduct(stripe.mode, productId, {
+        : await stripe.transport.updateProduct(stripe.mode, productId, {
           name: productSpec.name,
           description: productSpec.description ?? null,
           ...(productSpec.taxCode ? { tax_code: productSpec.taxCode } : {}),
@@ -1631,7 +1647,7 @@ export async function applyStripeCatalogAction(params: {
             error: 'Its durable provider binding changed. Re-run hv_plan.',
           };
         }
-        const live = await stripe.adapter.getProduct(stripe.mode, productId);
+        const live = await stripe.transport.getProduct(stripe.mode, productId);
         if (!live) {
           return {
             success: false,
@@ -1639,7 +1655,7 @@ export async function applyStripeCatalogAction(params: {
             error: 'Re-run hv_plan to review a replacement.',
           };
         }
-        product = await stripe.adapter.updateProduct(stripe.mode, productId, {
+        product = await stripe.transport.updateProduct(stripe.mode, productId, {
           name: productSpec.name,
           description: productSpec.description ?? null,
           ...(productSpec.taxCode ? { tax_code: productSpec.taxCode } : {}),
@@ -1663,7 +1679,7 @@ export async function applyStripeCatalogAction(params: {
               error: 'Its durable provider binding changed. Re-run hv_plan.',
             };
           }
-          const unexpectedlyLive = await stripe.adapter.getProduct(stripe.mode, plannedProductId);
+          const unexpectedlyLive = await stripe.transport.getProduct(stripe.mode, plannedProductId);
           if (unexpectedlyLive) {
             return {
               success: false,
@@ -1672,7 +1688,7 @@ export async function applyStripeCatalogAction(params: {
             };
           }
         }
-        product = await stripe.adapter.createProduct(stripe.mode, {
+        product = await stripe.transport.createProduct(stripe.mode, {
           name: productSpec.name,
           description: productSpec.description ?? null,
           ...(productSpec.taxCode ? { tax_code: productSpec.taxCode } : {}),
@@ -1728,7 +1744,7 @@ export async function applyStripeCatalogAction(params: {
           error: 'The desired price, product binding, provider identity, or price binding changed. Re-run hv_plan.',
         };
       }
-      const live = await stripe.adapter.getPrice(stripe.mode, priceId);
+      const live = await stripe.transport.getPrice(stripe.mode, priceId);
       if (!live || !catalogPriceMatches(live, productId, priceSpec)) {
         return {
           success: false,
@@ -1737,7 +1753,7 @@ export async function applyStripeCatalogAction(params: {
         };
       }
       if (!live.active) {
-        await stripe.adapter.updatePrice(stripe.mode, priceId, {
+        await stripe.transport.updatePrice(stripe.mode, priceId, {
           active: true,
           metadata: { ...live.metadata, ...ownership },
         });
@@ -1794,7 +1810,7 @@ export async function applyStripeCatalogAction(params: {
             error: 'Its durable provider binding changed. Re-run hv_plan.',
           };
         }
-        const live = await stripe.adapter.getPrice(stripe.mode, priceId);
+        const live = await stripe.transport.getPrice(stripe.mode, priceId);
         if (!live || !catalogPriceMatches(live, productId, priceSpec)) {
           return {
             success: false,
@@ -1802,7 +1818,7 @@ export async function applyStripeCatalogAction(params: {
             error: 'Its immutable configuration changed. Re-run hv_plan to review a replacement.',
           };
         }
-        price = await stripe.adapter.updatePrice(stripe.mode, priceId, {
+        price = await stripe.transport.updatePrice(stripe.mode, priceId, {
           active: true,
           metadata: { ...live.metadata, ...ownership },
         });
@@ -1824,7 +1840,7 @@ export async function applyStripeCatalogAction(params: {
             };
           }
         }
-        price = await stripe.adapter.createPrice(stripe.mode, {
+        price = await stripe.transport.createPrice(stripe.mode, {
           product: productId,
           active: true,
           currency: priceSpec.currency,
@@ -1874,7 +1890,7 @@ export async function applyStripeCatalogAction(params: {
     return {
       success: false,
       message: `Failed to converge Stripe catalog resource "${params.action.resource.name}"`,
-      error: error instanceof Error ? error.message : String(error),
+      error: redactSensitiveString(error instanceof Error ? error.message : String(error)),
     };
   }
 
@@ -2077,7 +2093,7 @@ function webhookSpecMatchesAction(
 }
 
 async function deleteStripeWebhookAndVerify(params: {
-  adapter: StripeAdapter;
+  adapter: StripeTransport;
   mode: 'sandbox' | 'live';
   endpointId: string;
 }): Promise<{ success: true; alreadyAbsent: boolean } | { success: false; error: string }> {
@@ -2101,7 +2117,7 @@ async function deleteStripeWebhookAndVerify(params: {
   } catch (error) {
     return {
       success: false,
-      error: error instanceof Error ? error.message : String(error),
+      error: redactSensitiveString(error instanceof Error ? error.message : String(error)),
     };
   }
 }
@@ -2151,7 +2167,7 @@ export async function applyStripeWebhookAction(params: {
     };
   }
 
-  const stripe = getStripeAdapter(plannedEnvironment, {
+  const stripe = await resolveStripeTransportThroughRegistry(plannedEnvironment, {
     verifiedOnly: true, mode: stripeSpec?.mode, ...retainedStripeSettings(currentBindings),
   });
   if ('error' in stripe) {
@@ -2183,7 +2199,7 @@ export async function applyStripeWebhookAction(params: {
     }
 
     const deleted = await deleteStripeWebhookAndVerify({
-      adapter: stripe.adapter,
+      adapter: stripe.transport,
       mode: stripe.mode,
       endpointId,
     });
@@ -2277,7 +2293,7 @@ export async function applyStripeWebhookAction(params: {
       };
     }
     try {
-      const endpoint = await stripe.adapter.getWebhookEndpoint(stripe.mode, endpointId);
+      const endpoint = await stripe.transport.getWebhookEndpoint(stripe.mode, endpointId);
       if (!endpoint) {
         return {
           success: false,
@@ -2293,7 +2309,7 @@ export async function applyStripeWebhookAction(params: {
         };
       }
       if (!webhookConfigMatches(endpoint, currentSpec)) {
-        await stripe.adapter.updateWebhookEndpoint(stripe.mode, endpointId, {
+        await stripe.transport.updateWebhookEndpoint(stripe.mode, endpointId, {
           url: currentSpec.url,
           enabled_events: normalizedEvents(currentSpec.events),
           description: `${params.project.name} - ${params.environment.name} (${name})`,
@@ -2325,7 +2341,7 @@ export async function applyStripeWebhookAction(params: {
       return {
         success: false,
         message: `Failed to adopt Stripe webhook "${name}"`,
-        error: error instanceof Error ? error.message : String(error),
+        error: redactSensitiveString(error instanceof Error ? error.message : String(error)),
       };
     }
   }
@@ -2348,7 +2364,7 @@ export async function applyStripeWebhookAction(params: {
       };
     }
     try {
-      const endpoint = await stripe.adapter.getWebhookEndpoint(stripe.mode, endpointId);
+      const endpoint = await stripe.transport.getWebhookEndpoint(stripe.mode, endpointId);
       if (!endpoint) {
         return {
           success: false,
@@ -2357,7 +2373,7 @@ export async function applyStripeWebhookAction(params: {
         };
       }
       if (!webhookConfigMatches(endpoint, currentSpec)) {
-        await stripe.adapter.updateWebhookEndpoint(stripe.mode, endpointId, {
+        await stripe.transport.updateWebhookEndpoint(stripe.mode, endpointId, {
           url: currentSpec.url,
           enabled_events: normalizedEvents(currentSpec.events),
           description: `${params.project.name} - ${params.environment.name} (${name})`,
@@ -2382,7 +2398,7 @@ export async function applyStripeWebhookAction(params: {
       return {
         success: false,
         message: `Failed to update Stripe webhook "${name}"`,
-        error: error instanceof Error ? error.message : String(error),
+        error: redactSensitiveString(error instanceof Error ? error.message : String(error)),
       };
     }
   }
@@ -2417,7 +2433,7 @@ export async function applyStripeWebhookAction(params: {
       };
     }
     let existing: StripeWebhookEndpoint | null;
-    try { existing = await stripe.adapter.getWebhookEndpoint(stripe.mode, endpointId); }
+    try { existing = await stripe.transport.getWebhookEndpoint(stripe.mode, endpointId); }
     catch {
       return {
         success: false,
@@ -2432,7 +2448,7 @@ export async function applyStripeWebhookAction(params: {
 
   let created: StripeWebhookEndpoint;
   try {
-    created = await stripe.adapter.createWebhookEndpoint(
+    created = await stripe.transport.createWebhookEndpoint(
       stripe.mode,
       currentSpec.url,
       normalizedEvents(currentSpec.events),
@@ -2450,13 +2466,13 @@ export async function applyStripeWebhookAction(params: {
     return {
       success: false,
       message: `Failed to create Stripe webhook "${name}"`,
-      error: error instanceof Error ? error.message : String(error),
+      error: redactSensitiveString(error instanceof Error ? error.message : String(error)),
     };
   }
 
   if (!created.secret) {
     const rollback = await deleteStripeWebhookAndVerify({
-      adapter: stripe.adapter,
+      adapter: stripe.transport,
       mode: stripe.mode,
       endpointId: created.id,
     });
@@ -2498,7 +2514,7 @@ export async function applyStripeWebhookAction(params: {
   });
   if (!synced.success) {
     const rollback = await deleteStripeWebhookAndVerify({
-      adapter: stripe.adapter,
+      adapter: stripe.transport,
       mode: stripe.mode,
       endpointId: created.id,
     });

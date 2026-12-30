@@ -101,10 +101,6 @@
     "src/domain/services/storage-plan.service.ts -> src/adapters/db/repositories/service.repository",
     "src/domain/services/stripe-env.service.ts -> src/adapters/db/repositories/environment.repository",
     "src/domain/services/stripe-env.service.ts -> src/adapters/db/repositories/service.repository",
-    "src/domain/services/stripe-env.service.ts -> src/adapters/providers/stripe/stripe.adapter",
-    "src/domain/services/stripe-ops.service.ts -> src/adapters/db/repositories/connection.repository",
-    "src/domain/services/stripe-ops.service.ts -> src/adapters/providers/stripe/stripe.adapter",
-    "src/domain/services/stripe-ops.service.ts -> src/adapters/secrets/secret-store",
     "src/domain/spec/spec.store.ts -> src/adapters/db/repositories/spec.repository",
     "src/domain/spec/spec.store.ts -> src/application/results"
   ],

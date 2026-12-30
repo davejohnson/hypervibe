@@ -9,7 +9,8 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { SqliteAdapter } from '../../adapters/db/sqlite.adapter.js';
 import { CommandRegistry } from '../commands.js';
 import { registerConnectionsTools } from '../../tools/connections.tools.js';
-import { getStripeAdapter } from '../../domain/services/stripe-ops.service.js';
+import { resolveStripeTransportThroughRegistry } from '../../domain/registry/stripe-integration.registry.js';
+import '../providers.js';
 import { createCommandContext } from '../context.js';
 import { engineGcpAdapter } from '../infrastructure-engine.js';
 import { resolveAwsEngineContext } from '../infrastructure-engine-aws.js';
@@ -121,10 +122,10 @@ it.each(['rejected', 'replaced', 'resource response', 'redirected', 'permission 
 it.each([['api_key_expired', 'failed'], ['permission_error', 'verified']])('handles Stripe %s during a catalog read', async (code, status) => {
   const secretKey = 'sk_test_private_fixture_key';
   const f = fixture('stripe', { secretKey });
-  const selected = getStripeAdapter('example/shop', { mode: 'sandbox' });
+  const selected = await resolveStripeTransportThroughRegistry('example/shop', { mode: 'sandbox' });
   if ('error' in selected) throw new Error(selected.error);
   vi.stubGlobal('fetch', () => Response.json({ error: { type: 'invalid_request_error', code, message: 'Stripe rejected ' + secretKey } }, { status: 401 }));
-  const products = selected.adapter.listProducts(selected.mode);
+  const products = selected.transport.listProducts(selected.mode);
   await expect(products).rejects.toThrow();
   expect(f.status()).toBe(status);
   await expect(products).rejects.not.toThrow(secretKey);
@@ -135,10 +136,10 @@ it('reports which key expired in a paired Stripe connection and leaves separatel
   const f = fixture('stripe', { sandboxSecretKey: 'sk_test_fixture', liveSecretKey: 'sk_live_fixture' });
   const [other] = f.ctx.repos.connections.upsertVerifiedBatch([{ provider: 'stripe', scope: 'example/other',
     credentialsEncrypted: f.ctx.secretStore.encryptObject({ secretKey: 'sk_test_other' }) }]);
-  const selected = getStripeAdapter('example/shop', { mode: 'live' });
+  const selected = await resolveStripeTransportThroughRegistry('example/shop', { mode: 'live' });
   if ('error' in selected) throw new Error(selected.error);
   vi.stubGlobal('fetch', () => Response.json({ error: { code: 'api_key_expired' } }, { status: 401 }));
-  await expect(selected.adapter.listProducts(selected.mode)).rejects.toThrow(/replace.*live.*key/i);
+  await expect(selected.transport.listProducts(selected.mode)).rejects.toThrow(/replace.*live.*key/i);
   expect(f.status()).toBe('failed');
   expect(f.ctx.repos.connections.findById(other!.id)?.status).toBe('verified');
 });

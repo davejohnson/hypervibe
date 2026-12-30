@@ -245,9 +245,15 @@ export function registerHvObservabilityTools(commands: CommandRegistrar, ctx: Co
           ...retainedStripeSettings(bindings),
         });
         if (!result.success) {
-          throw new HvError(result.code, result.error, result.code === 'MISSING_CONNECTION'
-            ? connectionFailureOptions(result, 'stripe', { project: project.name, scope: stripeEnvironment })
-            : undefined);
+          throw new HvError(
+            result.code,
+            result.error,
+            result.code === 'MISSING_CONNECTION'
+              ? connectionFailureOptions(result, 'stripe', { project: project.name, scope: stripeEnvironment })
+              : result.code === 'UNSUPPORTED'
+                ? { details: result.details, hint: result.error }
+                : undefined
+          );
         }
         return commandSuccess(
           {

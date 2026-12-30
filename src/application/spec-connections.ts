@@ -6,18 +6,9 @@ import { resolveDevOpsSelection } from '../domain/spec/devops-selection.js';
 import { connectionSetupDetails, connectionSetupOptions, connectionVerificationMessage } from '../domain/services/connection-guidance.js';
 import { HvError } from './results.js';
 import { devOpsProviderRegistry } from '../domain/registry/devops.registry.js';
-import { hasActiveCloudflareIntegration } from '../domain/registry/cloudflare-integration.registry.js';
-import {
-  cloudflareConnectionRequirementsForEnvironment,
-  missingCloudflarePluginMessage,
-} from '../domain/plan/cloudflare-plugin.contract.js';
-import { hasActiveSendGridIntegration } from '../domain/registry/sendgrid-integration.registry.js';
-import {
-  missingSendGridPluginMessage,
-  sendgridUsageReasonsForEnvironment,
-} from '../domain/plan/sendgrid-plugin.contract.js';
-import { hasActiveIosIntegration } from '../domain/registry/ios-integration.registry.js';
-import { missingAppStorePluginMessage } from '../domain/plan/ios-action.contract.js';
+import { cloudflareConnectionRequirementsForEnvironment } from '../domain/plan/cloudflare-plugin.contract.js';
+import { sendgridUsageReasonsForEnvironment } from '../domain/plan/sendgrid-plugin.contract.js';
+import { missingOptionalProviderPlugin } from '../domain/registry/optional-provider-plugins.js';
 import { providerRegistry } from '../domain/registry/provider.registry.js';
 import { hasSendGridEmail } from '../domain/services/infrastructure-engine-selection.js';
 import { stripeApiKeyMode, type StripeMode } from '../domain/plan/stripe-plugin.contract.js';
@@ -104,7 +95,7 @@ export function requiredConnectionChecklist(ctx: CommandContext, spec: ProjectSp
     const sendgridReasons = sendgridUsageReasonsForEnvironment(envSpec, trackedEnv);
     if (
       hasSendGridEmail(envSpec.email)
-      || (sendgridReasons.includes('persisted_email_binding') && !hasActiveSendGridIntegration())
+      || (sendgridReasons.includes('persisted_email_binding') && Boolean(missingOptionalProviderPlugin('sendgrid')))
     ) {
       add('sendgrid', envName, 'transactional email');
     }
@@ -142,31 +133,14 @@ export function requiredConnectionChecklist(ctx: CommandContext, spec: ProjectSp
   const items = Array.from(required.values())
     .sort((a, b) => a.provider.localeCompare(b.provider))
     .flatMap((entry): ChecklistItem[] => {
-      if (entry.provider === 'appstoreconnect' && !hasActiveIosIntegration()) {
+      const missingPlugin = missingOptionalProviderPlugin(entry.provider);
+      if (missingPlugin) {
         return [{
           provider: entry.provider,
           status: 'plugin_missing',
           ...(entry.scopeHints[0] ? { scope: entry.scopeHints[0] } : {}),
           ...summarizeUses(entry.uses),
-          guidance: missingAppStorePluginMessage(),
-        }];
-      }
-      if (entry.provider === 'cloudflare' && !hasActiveCloudflareIntegration()) {
-        return [{
-          provider: entry.provider,
-          status: 'plugin_missing',
-          ...(entry.scopeHints[0] ? { scope: entry.scopeHints[0] } : {}),
-          ...summarizeUses(entry.uses),
-          guidance: missingCloudflarePluginMessage(),
-        }];
-      }
-      if (entry.provider === 'sendgrid' && !hasActiveSendGridIntegration()) {
-        return [{
-          provider: entry.provider,
-          status: 'plugin_missing',
-          ...(entry.scopeHints[0] ? { scope: entry.scopeHints[0] } : {}),
-          ...summarizeUses(entry.uses),
-          guidance: missingSendGridPluginMessage(),
+          guidance: missingPlugin.message,
         }];
       }
       const connectionProviders = providerRegistry.connectionProviders(entry.provider);
