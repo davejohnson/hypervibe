@@ -29,6 +29,7 @@ Check mistakes that span different boundaries.
 | Two clients start the same approved work | Reserve one attempt in the shared runs table and check ownership at completion | Race separate connections and replay late results |
 | A worker stops after making part of a change | Save intent before releasing a step and commit the last result with the run status | Exit a worker at three points and retry the same plan from both runtimes |
 | An agent treats a returned disk ID as success | Save the ID and read the exact attachment before advancing | Remove the verification read and the wrong-service test catches a second write |
+| Recovery trusts a completed component that has since changed | Match the saved bindings and read each reviewed identity before continuing | Skip the fresh read and the changed-disk test catches a lookup of the next component |
 
 The first two cases run against both the packaged runtime and the Go candidate.
 The remaining cases compare volume planning, approvals, reservations and recovery.
@@ -248,8 +249,11 @@ approval. Any previous attempt retires browser consent, including a stop
 before the first step.
 
 The [decoder](../../go/internal/planner/saved_review.go) supports one
-mount with an explicit account ID, either a create, local finalization
-of an acknowledged disk or a set of independent component changes.
+mount with an explicit account ID. It accepts a create, local finalization
+of an acknowledged disk or a set of staged component changes. Every
+dependency must point to a preceding verified component with a retained
+ID. A shared prerequisite whose ID is missing from the saved review
+cannot authorize execution.
 Redacted confirmation IDs, missing account evidence, unrepresented
 prerequisites and unknown fields stop the read. The accepted JSON has
 fixed keys that sort identically in both runtimes. Extend the digest
@@ -290,9 +294,8 @@ A stop before starting work or a confirmed failure with no effects allows
 another attempt with fresh consent. If an earlier change succeeded,
 stopping or failing leaves the Go run pending. TypeScript can record that
 same history as failed or blocked. Both runtimes inspect the receipts
-before retrying. A successful
-step or an unresolved write prevents reuse of the volume plan. Check the
-environment and plan again.
+before retrying. A successful step or an unresolved write prevents reuse
+of the volume plan. Check the environment and plan again.
 
 Reservation alone never closes another worker's run in Go. The
 [recovery operation](../../go/internal/state/apply_recovery.go) accepts only
@@ -320,7 +323,7 @@ It requires a fresh observation of absence before starting a write.
 | --- | --- | --- |
 | Pending receipt and intent committed together | `creating` | Dispatch once. An unknown outcome blocks automatic retry even on a new plan |
 | Driver confirms no attempt | Previous bindings restored with a failure receipt | Review again, keeping any completed components |
-| Driver returns an ID | `identified` | Read the exact attachment. On interruption, a fresh review can finalize a single disk locally |
+| Driver returns an ID | `identified` | Read the exact attachment. On interruption, a fresh review can finalize the disk or component locally |
 | Same target and ID, ready and clear of deletion | `bound` and success receipt committed together | Start the next independent step or finish |
 
 The [execution tests](../../go/internal/state/volume_execution_integration_test.go)
@@ -333,10 +336,30 @@ An unrelated edit during dispatch could also lose a returned ID. If the
 owner and full volume intent still match, Go saves the ID alongside the
 edit and stops for a new review. A changed identity cannot be overwritten.
 
-This covers one local mount, including a new set of independent components.
-Existing staged bindings and tracked repository exports block execution.
-There is no writable CLI or MCP command, live provider test or evidence
-of application-level filesystem durability.
+### Resuming a partially completed mount
+
+The [recovery tests](../../go/internal/state/component_recovery_integration_test.go)
+stop a worker after it verifies the filesystem and starts networking.
+The [TypeScript planner](../../src/domain/services/service-volume-components.ts)
+reads the same SQLite bindings and prepares a new review. Go compares
+the full set of retained components, states and IDs with the review.
+Before each step it reads the previously bound components again.
+
+- A confirmed refusal leaves just the missing network write to perform.
+- An unresolved network write blocks recovery. An acknowledged network ID
+  can be finalized after a fresh read without another provider write.
+- Attachment requires another plan with both prerequisites already bound.
+  Only their exact, freshly verified IDs go to the attachment driver.
+  Both planners report no further work after attachment succeeds.
+
+The [upgrade fixture](../../test/runtime/apply-reservation.mjs) also
+starts with the TypeScript writer. When its network verification times
+out, Go finalizes the acknowledged ID without a write callback. TypeScript
+then reads both IDs unchanged and proposes only the attachment.
+
+This covers one local mount. Tracked repository exports still block
+execution. There is no writable CLI or MCP command, live provider test
+or evidence of application-level filesystem durability.
 
 ## Check both interfaces
 

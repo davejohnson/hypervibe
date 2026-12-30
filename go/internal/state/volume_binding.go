@@ -7,6 +7,7 @@ import (
 	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"errors"
+	"maps"
 	"strings"
 
 	"github.com/davejohnson/hypervibe/go/internal/planner"
@@ -84,18 +85,40 @@ func (c ApplyClaim) readMount(ctx context.Context, action planner.VolumeAction) 
 	if raw := m.platform["serviceVolumes"]; raw != nil && decodeDocument(raw, &retained) != nil {
 		return nil, errors.New("unreadable retained volumes")
 	}
-	if action.Operation == planner.FinalizeVolume {
-		prev := retained[m.name]
-		if len(retained) != 1 || prev.Provider != t.Provider || prev.Target != m.binding.Target ||
-			prev.Components != nil || prev.Identity != (volumeIdentity{planner.Identified, action.ExternalID}) {
-			return nil, errors.New("missing exact acknowledged volume")
-		}
-		m.binding = prev
-	} else if len(retained) != 0 {
-		// The review reader cannot yet attest to earlier components or other mounts.
-		return nil, errors.New("retained volumes prevent a new write")
+	expected := c.expectedComponents()
+	if len(retained) == 0 && len(expected) == 0 && action.Operation != planner.FinalizeVolume {
+		return m, nil
 	}
+	prev := retained[m.name]
+	if len(retained) != 1 || prev.Provider != t.Provider || prev.Target != m.binding.Target {
+		return nil, errors.New("missing or changed retained mount")
+	}
+	if t.Component != "" {
+		if prev.Identity != (volumeIdentity{State: "staged"}) || prev.Components == nil || !maps.Equal(prev.Components, expected) {
+			return nil, errors.New("retained components do not match the reviewed mount")
+		}
+	} else if action.Operation != planner.FinalizeVolume || prev.Components != nil ||
+		prev.Identity != (volumeIdentity{planner.Identified, action.ExternalID}) {
+		return nil, errors.New("missing exact acknowledged volume")
+	}
+	m.binding = prev
 	return m, nil
+}
+
+// An unresolved create, an omitted component or an unexpected identity
+// must never be interpreted as a new, unbound component.
+func (c ApplyClaim) expectedComponents() map[string]volumeIdentity {
+	expected := make(map[string]volumeIdentity)
+	for _, a := range c.bound {
+		expected[a.Target.Component] = volumeIdentity{planner.Bound, a.ExternalID}
+	}
+	for _, change := range c.remaining {
+		a, _ := change.Decision.Action()
+		if a.Target.Component != "" && a.Operation == planner.FinalizeVolume {
+			expected[a.Target.Component] = volumeIdentity{planner.Identified, a.ExternalID}
+		}
+	}
+	return expected
 }
 
 type bindingEdit struct {
