@@ -78,7 +78,7 @@ const CLOUDFLARE_PERMISSIONS: Array<{ name: string; why: string }> = [
   { name: 'Account Settings: Read', why: 'find the Cloudflare account the domain belongs to' },
 ];
 
-async function checkCloudflareToken(
+async function checkCloudflareZoneAndWorkers(
   token: string,
   domain: string,
   zoneScopeForDomain: ZoneScopeResolver
@@ -87,10 +87,6 @@ async function checkCloudflareToken(
   let zoneName: string;
   try {
     adapter.connect({ apiToken: token });
-    const verified = await adapter.verify();
-    if (!verified.success) {
-      return { ok: false, error: 'Cloudflare did not accept that token. Copy it again from Cloudflare and paste the whole value.' };
-    }
     const zone = await findCloudflareZone(adapter, domain, zoneScopeForDomain);
     if (!zone) {
       return {
@@ -232,7 +228,9 @@ export function createCloudflarePlugin(sdk: HypervibePluginSdk): HypervibePlugin
           const scope = zoneScopeForDomain(domain);
           const context: ConnectContext = { ...params.context, agent: params.context?.agent ?? ctx.requestingAgent() };
           const zone = escapeHtml(scope);
-          const setupUrl = cloudflareSetupUrl('user', { project: context.project, scope: domain });
+          const setupUrl = sdk.connectionSetupUrl
+            ? sdk.connectionSetupUrl(CLOUDFLARE_TOKEN_URLS.user, { project: context.project, scope: domain })
+            : cloudflareSetupUrl('user', { project: context.project, scope: domain });
 
           const result = await ctx.servePastePage({
             provider: 'cloudflare',
@@ -243,18 +241,34 @@ export function createCloudflarePlugin(sdk: HypervibePluginSdk): HypervibePlugin
             ...(params.waitMs !== undefined ? { waitMs: params.waitMs } : {}),
             ...(params.openBrowser ? { openBrowser: params.openBrowser } : {}),
             accept: async (token: string) => {
-              const checked = await checkCloudflareToken(token, domain, zoneScopeForDomain);
-              if (!checked.ok) return checked;
+              let verifiedZone = scope;
+              let extraRan = false;
+              let extraError: string | undefined;
               const saved = await ctx.saveVerifiedConnection({
                 provider: 'cloudflare',
                 scope,
                 credentials: { apiToken: token },
                 credentialsSource: 'local-connect-page',
+                verifyExtra: async () => {
+                  extraRan = true;
+                  const checked = await checkCloudflareZoneAndWorkers(token, domain, zoneScopeForDomain);
+                  if (!checked.ok) {
+                    extraError = checked.error;
+                    return checked;
+                  }
+                  verifiedZone = checked.zone;
+                  return { ok: true as const };
+                },
               });
               if (!saved.ok) {
-                return { ok: false as const, error: saved.error || 'Hypervibe could not save the connection. Try again.' };
+                if (extraError) return { ok: false as const, error: extraError };
+                if (extraRan) return { ok: false as const, error: saved.error || 'Hypervibe could not save the connection. Try again.' };
+                return {
+                  ok: false as const,
+                  error: 'Cloudflare did not accept that token. Copy it again from Cloudflare and paste the whole value.',
+                };
               }
-              return { ok: true as const, scope, message: `Hypervibe can now manage DNS for ${checked.zone}.` };
+              return { ok: true as const, scope, message: `Hypervibe can now manage DNS for ${verifiedZone}.` };
             },
             spec: {
               tabTitle: 'Connect Cloudflare',

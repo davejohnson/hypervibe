@@ -42,6 +42,10 @@ export interface HypervibePluginSdk {
   escapeHtml: (value: string) => string;
   contextRows: (context: ConnectContext) => Array<[string, string]>;
   dnsZoneScopeForDomain?: (domain: string) => string;
+  connectionSetupUrl?: (
+    template: string,
+    options?: { project?: string; scope?: string; accountId?: string; zoneId?: string }
+  ) => string;
 }
 
 export type HypervibePluginExport = HypervibePlugin | ((sdk: HypervibePluginSdk) => HypervibePlugin);
@@ -117,6 +121,8 @@ export interface PluginConnectContext extends PluginReadContext {
     scope?: string;
     credentials: Record<string, unknown>;
     credentialsSource?: string;
+    /** Optional additional live verification run after snapshotting the existing connection and before atomic commit. */
+    verifyExtra?: () => Promise<{ ok: true } | { ok: false; error: string }>;
   }): Promise<{ ok: true; id: string } | { ok: false; error: string }>;
   /**
    * Open Hypervibe's local 127.0.0.1 browser paste page for collecting plugin credentials privately.

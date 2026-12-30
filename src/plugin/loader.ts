@@ -17,6 +17,7 @@ import { promisify } from 'node:util';
 import { z } from 'zod';
 import { ensurePrivateDirectory, getDataDir, hardenPrivateFile, PRIVATE_FILE_MODE } from '../adapters/storage/paths.js';
 import { escapeHtml } from '../application/local-paste-page.js';
+import { connectionSetupUrl } from '../domain/services/connection-guidance.js';
 import { dnsZoneScopeForDomain } from '../domain/services/domain-scope.js';
 import { contextRows } from '../presentation/local-page-shell.js';
 import { redactSensitiveString } from '../utils/redact-sensitive-string.js';
@@ -38,6 +39,7 @@ export const PLUGIN_SDK: HypervibePluginSdk = {
   escapeHtml,
   contextRows,
   dnsZoneScopeForDomain,
+  connectionSetupUrl,
 };
 
 const pluginConfigEntrySchema = z.object({

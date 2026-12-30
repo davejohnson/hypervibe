@@ -102,16 +102,24 @@ try {
 
         // A prepared form link must arrive complete, in both structured and human output.
         const response = await client.callTool({ name: 'hv_connections', arguments: {
-          provider: 'cloudflare', action: 'verify', scope: 'example.com',
+          provider: 'sendgrid', action: 'verify',
         } });
         assert.equal(response.structuredContent?.ok, false);
         const setup = response.structuredContent?.error?.details?.connectionSetup;
         assert(setup, 'Missing connection setup details');
         const form = new URL(setup.recommendedSetupUrl);
-        assert.equal(form.origin, 'https://dash.cloudflare.com');
-        assert.equal(form.searchParams.get('name'), 'Hypervibe DNS and domains: example.com');
-        assert(form.searchParams.get('permissionGroupKeys'));
+        assert.equal(form.origin, 'https://app.sendgrid.com');
+        assert(setup.setupDocsUrl?.startsWith('https://'), 'Missing setupDocsUrl');
         assert(JSON.stringify(response.content).includes(form.href));
+
+        // Cloudflare is opt-in via @hypervibe/plugin-cloudflare; absent plugin fails closed with install guidance.
+        const cf = await client.callTool({ name: 'hv_connections', arguments: {
+          provider: 'cloudflare', action: 'verify', scope: 'example.com',
+        } });
+        assert.equal(cf.structuredContent?.ok, false);
+        assert.equal(cf.structuredContent?.error?.code, 'UNSUPPORTED');
+        assert.equal(cf.structuredContent?.error?.details?.pluginMissing, true);
+        assert.equal(cf.structuredContent?.error?.details?.package, '@hypervibe/plugin-cloudflare');
         assert.deepEqual(protocolErrors, [], 'The stdio channel must contain only valid MCP messages');
         results.push({ client: profile.name, version: profile.version, instructionsLength: instructions.length });
       })(), timeout]);

@@ -1381,21 +1381,38 @@ catch{return new Response("Temporarily unavailable for maintenance\\n",{status:5
       return false;
     }
     const candidate = response.result as Record<string, unknown>;
-    const isoWithOffset = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/;
     if (
       typeof candidate.domain_name !== 'string'
       || candidate.status !== 'active'
       || typeof candidate.created_at !== 'string'
-      || !isoWithOffset.test(candidate.created_at)
       || typeof candidate.expires_at !== 'string'
-      || !isoWithOffset.test(candidate.expires_at)
     ) {
       return false;
     }
-    const createdAt = Date.parse(candidate.created_at);
-    const expiresAt = Date.parse(candidate.expires_at);
-    return Number.isFinite(createdAt)
-      && Number.isFinite(expiresAt)
+    const parseStrictIsoWithOffset = (raw: string): number | undefined => {
+      const match = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?(Z|([+-])(\d{2}):(\d{2}))$/.exec(raw);
+      if (!match) return undefined;
+      const year = Number(match[1]);
+      const month = Number(match[2]);
+      const day = Number(match[3]);
+      const hour = Number(match[4]);
+      const minute = Number(match[5]);
+      const second = Number(match[6]);
+      if (month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59 || second > 59) return undefined;
+      const cal = new Date(Date.UTC(year, month - 1, day));
+      if (cal.getUTCFullYear() !== year || cal.getUTCMonth() !== month - 1 || cal.getUTCDate() !== day) return undefined;
+      if (match[8] !== 'Z') {
+        const offHour = Number(match[10]);
+        const offMin = Number(match[11]);
+        if (offHour > 23 || offMin > 59) return undefined;
+      }
+      const parsed = Date.parse(raw);
+      return Number.isFinite(parsed) ? parsed : undefined;
+    };
+    const createdAt = parseStrictIsoWithOffset(candidate.created_at);
+    const expiresAt = parseStrictIsoWithOffset(candidate.expires_at);
+    return createdAt !== undefined
+      && expiresAt !== undefined
       && candidate.domain_name.toLowerCase() === domainName
       && createdAt <= Date.now()
       && expiresAt > Date.now();

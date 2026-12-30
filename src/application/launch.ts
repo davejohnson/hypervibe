@@ -27,7 +27,7 @@ import { getGitHubAdapter } from '../domain/services/github-ops.service.js';
 import { strictHealthCheck, supportsPrivateCloudRunOidcProbe } from '../domain/services/release-health.js';
 import { getPluginConnectHandler, getPluginServiceExtension } from '../plugin/registry.js';
 import { createPluginConnectContext } from '../plugin/runtime-context.js';
-import { missingCloudflarePluginMessage } from '../domain/plan/cloudflare-plugin.contract.js';
+import { environmentUsesCloudflare, missingCloudflarePluginMessage } from '../domain/plan/cloudflare-plugin.contract.js';
 import { hasActiveCloudflareIntegration } from '../domain/registry/cloudflare-integration.registry.js';
 import { engineKey } from '../adapters/providers/gcp/tofu/gcp-engine.backend.js';
 import { firstProviderSpecValidationFailure } from '../domain/services/provider-spec-validation.js';
@@ -261,6 +261,9 @@ async function runLaunch(ctx: CommandContext, params: {
   if (domainProblem) return { status: 'blocked', message: domainProblem };
   const validation = firstProviderSpecValidationFailure(params.spec, params.environmentName);
   if (validation) return { status: 'blocked', message: validation.message, details: validation.details };
+  if (environmentUsesCloudflare(environmentSpec, existing) && !hasActiveCloudflareIntegration()) {
+    return { status: 'blocked', message: missingCloudflarePluginMessage('Launching an environment with Cloudflare') };
+  }
 
   if (params.confirmActions?.length && !params.planId) {
     return { status: 'blocked', message: 'Infrastructure approval requires the planId returned with those confirmActions. Run hv_launch without confirmation inputs to review a plan.' };

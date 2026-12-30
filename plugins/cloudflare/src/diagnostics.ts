@@ -60,7 +60,10 @@ export interface CloudflareTokenFormContext {
 function formLabel(value?: string): string | undefined {
   const cleaned = value?.replace(/[\r\n\t]+/g, ' ').replace(/\s+/g, ' ').trim();
   if (!cleaned || cleaned.length > 120) return undefined;
-  if (/(?:github_pat_|ghp_|gho_|ghu_|ghs_|ghr_|sk_|rk_|pk_|cfut_|cfat_|SG\.|AKIA|ASIA|AIza|-----BEGIN)/i.test(cleaned)) {
+  if (
+    /(?:github_pat_[A-Za-z0-9_]+|gh[pousr]_[A-Za-z0-9]+|glpat-[A-Za-z0-9_-]+|sk_(?:live|test)_[A-Za-z0-9]+|rk_(?:live|test)_[A-Za-z0-9]+|pk_(?:live|test)_[A-Za-z0-9]+|cf[ua]t_[A-Za-z0-9_-]+|SG\.[A-Za-z0-9._-]+|AIza[0-9A-Za-z_-]+|-----BEGIN)/i.test(cleaned)
+    || /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/.test(cleaned)
+  ) {
     return undefined;
   }
   return cleaned;

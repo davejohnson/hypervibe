@@ -26,8 +26,12 @@ import {
 } from '../../plugin/index.js';
 import { createCommandRegistry } from '../commands.js';
 import { createCommandContext } from '../context.js';
+import { launchEnvironment } from '../launch.js';
+import * as gcpBootstrap from '../../domain/services/gcp-bootstrap.service.js';
 import '../providers.js';
 import { requiredConnectionChecklist } from '../spec-connections.js';
+import { createPluginConnectContext } from '../../plugin/index.js';
+import { loadCloudflarePluginModule } from '../../test/cloudflare-plugin-fixture.js';
 
 const ZONE_ID = 'a'.repeat(32);
 const ACCOUNT_ID = 'b'.repeat(32);
@@ -247,5 +251,127 @@ describe('Cloudflare PR 6 opt-in plugin cutover', () => {
       scope: 'example.com',
     });
     expect(removedConn.ok).toBe(true);
+  });
+
+  it('blocks launch before GCP bootstrap when Cloudflare plugin is missing, preserves asia.example.com and scrubs glpat- in form links, rejects impossible calendar dates, and guards concurrent rotation during connect checks', async () => {
+    const ctx = createCommandContext();
+    const project = ctx.repos.projects.create({ name: 'cf-launch-early-block', defaultPlatform: 'cloudrun' });
+    const spec = projectSpecSchema.parse({
+      version: 1,
+      project: project.name,
+      environments: {
+        production: environmentSpecSchema.parse({
+          hosting: { provider: 'cloudrun', region: 'us-central1' },
+          domain: 'app.example.com',
+          dns: { provider: 'cloudflare', zone: { id: ZONE_ID, name: 'example.com', accountId: ACCOUNT_ID } },
+          services: { web: {} },
+        }),
+      },
+    });
+    new SpecStore().replace(project, spec);
+
+    // 1. Launch fails closed BEFORE requesting or running GCP bootstrap when plugin is absent.
+    const bootstrapSpy = vi.spyOn(gcpBootstrap, 'runGcpBootstrap');
+    const launched = await launchEnvironment(ctx, {
+      project,
+      spec,
+      specRevision: 1,
+      environmentName: 'production',
+    });
+    expect(launched).toMatchObject({
+      status: 'blocked',
+      message: expect.stringContaining(CLOUDFLARE_PLUGIN_PACKAGE),
+    });
+    expect(bootstrapSpy).not.toHaveBeenCalled();
+
+    // 2. Install plugin and verify form-link redaction + asia.example.com preservation.
+    await installPlugin(CLOUDFLARE_PLUGIN_DIR, { dataDir });
+    const { CloudflareAdapter } = await loadCloudflarePluginModule();
+    const entry = getPluginConnectHandler('cloudflare')!;
+    const connectCtx = createPluginConnectContext(ctx, entry.pluginName, entry.allowedProviders);
+
+    const asiaUrl = await new Promise<string>((resolve) => {
+      const serveSpy = vi.spyOn(connectCtx, 'servePastePage').mockImplementationOnce(async (params) => {
+        resolve(params.spec.link?.url ?? '');
+        return { status: 'waiting', provider: 'cloudflare', scope: 'example.com', url: 'http://127.0.0.1:1/connect/x', message: 'Waiting' };
+      });
+      void entry.provider.connect!(connectCtx, { scope: 'asia.example.com' }).finally(() => serveSpy.mockRestore());
+    });
+    expect(new URL(asiaUrl).searchParams.get('name')).toBe('Hypervibe DNS and domains: asia.example.com');
+
+    const gitlabLeakUrl = await new Promise<string>((resolve) => {
+      const serveSpy = vi.spyOn(connectCtx, 'servePastePage').mockImplementationOnce(async (params) => {
+        resolve(params.spec.link?.url ?? '');
+        return { status: 'waiting', provider: 'cloudflare', scope: 'example.com', url: 'http://127.0.0.1:1/connect/x', message: 'Waiting' };
+      });
+      void entry.provider.connect!(connectCtx, {
+        scope: 'glpat-secret1234567890abcd',
+        context: { project: 'glpat-secret1234567890abcd' },
+      }).finally(() => serveSpy.mockRestore());
+    });
+    expect(gitlabLeakUrl).not.toContain('glpat-secret1234567890abcd');
+
+    // 3. Registrar active-registration check rejects impossible calendar dates (2025-02-29).
+    const adapter = new CloudflareAdapter();
+    adapter.connect({ apiToken: 'cfut_calendar_test' });
+    vi.stubGlobal('fetch', vi.fn(async () => Response.json({
+      success: true,
+      errors: [],
+      messages: [],
+      result: {
+        domain_name: 'example.com',
+        status: 'active',
+        created_at: '2025-02-29T00:00:00Z',
+        expires_at: '2030-01-01T00:00:00Z',
+      },
+    })));
+    expect(await adapter.hasActiveRegistrarRegistration(ACCOUNT_ID, 'example.com')).toBe(false);
+
+    // 4. Concurrent rotation during zone/Workers verification cannot be overwritten by stale connect submission.
+    const existingConn = ctx.repos.connections.create({
+      provider: 'cloudflare',
+      scope: 'example.com',
+      credentialsEncrypted: ctx.secretStore.encryptObject({ apiToken: 'cfut_initial_token' }),
+    });
+    ctx.repos.connections.updateStatus(existingConn.id, 'verified');
+
+    vi.spyOn(CloudflareAdapter.prototype, 'verify').mockResolvedValue({ success: true });
+    vi.spyOn(CloudflareAdapter.prototype, 'findZoneByName').mockImplementation(async () => {
+      // Simulate another process rotating the saved Cloudflare token mid-verification.
+      ctx.repos.connections.updateCredentials(
+        existingConn.id,
+        ctx.secretStore.encryptObject({ apiToken: 'cfut_newer_rotated_token' })
+      );
+      return {
+        id: ZONE_ID,
+        name: 'example.com',
+        status: 'active',
+        paused: false,
+        type: 'full',
+        name_servers: ['ns1.cloudflare.com'],
+      };
+    });
+    vi.spyOn(CloudflareAdapter.prototype, 'listRecords').mockResolvedValue([]);
+    vi.spyOn(CloudflareAdapter.prototype, 'observeMaintenanceEdge').mockResolvedValue({
+      state: 'inactive',
+      hostname: 'app.example.com',
+      markerVerified: false,
+    });
+
+    let acceptFn: ((token: string) => Promise<{ ok: true; message: string } | { ok: false; error: string }>) | undefined;
+    vi.spyOn(connectCtx, 'servePastePage').mockImplementationOnce(async (params) => {
+      acceptFn = params.accept;
+      return { status: 'waiting', provider: 'cloudflare', scope: 'example.com', url: 'http://127.0.0.1:1/connect/x', message: 'Waiting' };
+    });
+    await entry.provider.connect!(connectCtx, { scope: 'app.example.com' });
+    expect(acceptFn).toBeTypeOf('function');
+    const acceptOutcome = await acceptFn!('cfut_stale_submission_token');
+    expect(acceptOutcome).toMatchObject({
+      ok: false,
+      error: expect.stringContaining('changed during verification'),
+    });
+    const persisted = ctx.repos.connections.findByProviderAndScope('cloudflare', 'example.com')!;
+    expect(ctx.secretStore.decryptObject<{ apiToken: string }>(persisted.credentialsEncrypted).apiToken)
+      .toBe('cfut_newer_rotated_token');
   });
 });

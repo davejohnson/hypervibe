@@ -134,16 +134,24 @@ try {
     assert(!JSON.stringify(github).includes('github.com/settings/'), 'GitHub setup must not offer a key form');
 
     const result = await client.callTool({ name: 'hv_connections', arguments: {
-      provider: 'cloudflare', action: 'describe', scope: 'example.com',
+      provider: 'sendgrid', action: 'describe',
     } });
     assert.equal(result.structuredContent?.ok, true);
     const setup = result.structuredContent?.data?.connectionSetup;
     assert(setup, 'Missing contextual connection setup');
     const form = new URL(setup.recommendedSetupUrl);
-    assert.equal(form.origin, 'https://dash.cloudflare.com');
-    assert.equal(form.searchParams.get('name'), 'Hypervibe DNS and domains: example.com');
-    assert(form.searchParams.get('permissionGroupKeys'), 'Missing prepared permissions');
+    assert.equal(form.origin, 'https://app.sendgrid.com');
+    assert(setup.setupDocsUrl?.startsWith('https://'), 'Missing setupDocsUrl');
     assert(JSON.stringify(result.content).includes(form.href), 'Human output dropped the prepared form URL');
+
+    // Cloudflare is opt-in via @hypervibe/plugin-cloudflare; absent plugin fails closed with install guidance.
+    const cf = await client.callTool({ name: 'hv_connections', arguments: {
+      provider: 'cloudflare', action: 'describe', scope: 'example.com',
+    } });
+    assert.equal(cf.structuredContent?.ok, false);
+    assert.equal(cf.structuredContent?.error?.code, 'UNSUPPORTED');
+    assert.equal(cf.structuredContent?.error?.details?.pluginMissing, true);
+    assert.equal(cf.structuredContent?.error?.details?.package, '@hypervibe/plugin-cloudflare');
     assert.deepEqual(protocolErrors, [], 'MCP stdout contained invalid protocol output');
   })(), timeout]);
   clearTimeout(timeoutId);
