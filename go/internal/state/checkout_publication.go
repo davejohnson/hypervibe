@@ -32,13 +32,12 @@ func (s *volumeSync) checkAdvance(ctx context.Context, record syncRecord, base s
 	if decodeDocument([]byte(record.bindings), &p) != nil {
 		return errors.New("invalid recorded environment")
 	}
-	reader := NewReader()
 	matches := func(commit string) (bool, error) {
 		raw, err := committedFile(ctx, s.dir, commit, bindingsPath, false)
 		if err != nil {
 			return false, err
 		}
-		past, err := reader.exportedPlatform(s.scope, s.spec, raw)
+		past, err := s.reader.exportedPlatform(s.scope, s.spec, raw)
 		if err != nil {
 			return false, err
 		}

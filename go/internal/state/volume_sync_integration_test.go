@@ -208,7 +208,7 @@ func preparedVolume(t *testing.T) (*applyFixture, *volumeSync) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { folder.Close() })
-	s := volumeSync{dir: dir, root: root, folder: folder, scope: q}
+	s := volumeSync{dir: dir, root: root, folder: folder, scope: q, reader: NewReader()}
 	if err := s.prepare(t.Context(), f.db); err != nil {
 		t.Fatal(err)
 	}

@@ -41,7 +41,6 @@ type retainedMount struct {
 
 type volumeMount struct {
 	name           string
-	platform       extraFields
 	binding        retainedMount
 	document, spec string
 }
@@ -88,44 +87,39 @@ func (c ApplyClaim) readMount(ctx context.Context, action planner.VolumeAction) 
 	}
 	var spec projectFile
 	var platform platform
-	if decodeDocument([]byte(m.spec), &spec) != nil || spec.Other["gitRemoteUrl"] != nil || decodeDocument([]byte(m.document), &platform) != nil ||
-		json.Unmarshal([]byte(m.document), &m.platform) != nil || m.platform["projectState"] != nil {
+	if decodeDocument([]byte(m.spec), &spec) != nil || spec.Other["gitRemoteUrl"] != nil || decodeDocument([]byte(m.document), &platform) != nil {
 		return nil, errors.New("unsupported volume environment")
 	}
 	t := action.Target
 	account := c.scope.AccountID
-	if !spec.Environments[name].wantsVolume(m.name, t) || !platform.matchesVolume(m.name, t) ||
+	if !spec.Environments[name].wantsVolume(m.name, t) ||
 		len(account) > 8192 || strings.ContainsAny(account, "\r\n") || strings.Contains(account, "://") {
 		return nil, errors.New("volume target no longer matches the environment")
+	}
+	m.binding, err = platform.retainedVolume(m.name, account, t, t.Component != "")
+	if err != nil {
+		return nil, err
 	}
 	return c.reviewedMount(m, action)
 }
 
 func (c ApplyClaim) reviewedMount(m *volumeMount, action planner.VolumeAction) (*volumeMount, error) {
 	t := action.Target
-	m.binding.Provider = t.Provider
-	m.binding.Target = resolvedVolume(t, c.scope.AccountID)
-	var retained map[string]retainedMount
-	if raw := m.platform["serviceVolumes"]; raw != nil && decodeDocument(raw, &retained) != nil {
-		return nil, errors.New("unreadable retained volumes")
-	}
 	expected := c.expectedComponents()
-	if len(retained) == 0 && len(expected) == 0 && action.Operation != planner.FinalizeVolume {
+	if m.binding.Identity.State == "" {
+		if len(expected) != 0 || action.Operation == planner.FinalizeVolume {
+			return nil, errors.New("missing retained mount")
+		}
+		m.binding = retainedMount{Provider: t.Provider, Target: resolvedVolume(t, c.scope.AccountID)}
 		return m, nil
 	}
-	prev := retained[m.name]
-	if len(retained) != 1 || prev.Provider != t.Provider || prev.Target != m.binding.Target {
-		return nil, errors.New("missing or changed retained mount")
-	}
 	if t.Component != "" {
-		if prev.Identity != (volumeIdentity{State: "staged"}) || prev.Components == nil || !maps.Equal(prev.Components, expected) {
+		if !maps.Equal(m.binding.Components, expected) {
 			return nil, errors.New("retained components do not match the reviewed mount")
 		}
-	} else if action.Operation != planner.FinalizeVolume || prev.Components != nil ||
-		prev.Identity != (volumeIdentity{planner.Identified, action.ExternalID}) {
+	} else if action.Operation != planner.FinalizeVolume || m.binding.Identity != (volumeIdentity{planner.Identified, action.ExternalID}) {
 		return nil, errors.New("missing exact acknowledged volume")
 	}
-	m.binding = prev
 	return m, nil
 }
 

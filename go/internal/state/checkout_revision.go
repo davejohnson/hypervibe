@@ -28,17 +28,6 @@ func checkoutObject(ctx context.Context, dir string, args ...string) ([]byte, er
 	return out, nil
 }
 
-func pinnedCheckout(ctx context.Context, dir, repository, commit string, spec, bindings []byte) error {
-	base, err := committedBindings(ctx, dir, repository, commit, spec, false)
-	if err != nil {
-		return err
-	}
-	if !bytes.Equal(base, bindings) {
-		return errors.New("checkout recovery file differs from reviewed revision")
-	}
-	return nil
-}
-
 var commitID = regexp.MustCompile(`^[0-9a-f]{40}([0-9a-f]{24})?$`)
 
 func checkoutDescendsFrom(ctx context.Context, dir, parent, commit string) bool {
