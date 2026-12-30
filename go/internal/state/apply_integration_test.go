@@ -21,15 +21,18 @@ import (
 
 type applyFixture struct {
 	ProjectID, EnvironmentID, First, Second, Other, Independent, Staged string
-	dir                                                                 string
+	dir, script                                                         string
 	db                                                                  *sql.DB
 }
 
 func (f *applyFixture) typescript(t *testing.T, request, reply any) {
 	t.Helper()
-	script, err := filepath.Abs("../../../test/runtime/apply-reservation.mjs")
-	if err != nil {
-		t.Fatal(err)
+	if f.script == "" {
+		script, err := filepath.Abs("../../../test/runtime/apply-reservation.mjs")
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.script = script
 	}
 	input, err := json.Marshal(request)
 	if err != nil {
@@ -37,7 +40,7 @@ func (f *applyFixture) typescript(t *testing.T, request, reply any) {
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "node", script)
+	cmd := exec.CommandContext(ctx, "node", f.script)
 	cmd.Dir = f.dir
 	cmd.Env = []string{"HOME=" + f.dir, "USERPROFILE=" + f.dir, "HYPERVIBE_DATA_DIR=" + f.dir}
 	cmd.Stdin = bytes.NewReader(input)

@@ -7,7 +7,10 @@ import (
 	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"errors"
+	"io/fs"
 	"maps"
+	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/davejohnson/hypervibe/go/internal/planner"
@@ -44,11 +47,36 @@ type volumeMount struct {
 	document, spec string
 }
 
+func resolvedVolume(t planner.VolumeTarget, account string) volumeTarget {
+	target := volumeTarget{ProjectID: t.ProjectID, EnvironmentID: t.EnvironmentID, ServiceID: t.ServiceID, MountPath: t.MountPath}
+	target.InstanceScope.AccountID = account
+	return target
+}
+
+func (p *platform) matchesVolume(name string, t planner.VolumeTarget) bool {
+	var projectID, environmentID string
+	return p.hasServiceID(name) && p.Services[name].ID == t.ServiceID && p.Provider == t.Provider &&
+		decodeDocument(p.Other["projectId"], &projectID) == nil && t.ProjectID == projectID &&
+		decodeDocument(p.Other["environmentId"], &environmentID) == nil && t.EnvironmentID == environmentID
+}
+
+func (env environmentInput) wantsVolume(name string, t planner.VolumeTarget) bool {
+	var desired struct {
+		MountPath string `json:"mountPath"`
+	}
+	return env.Hosting.Provider == t.Provider && decodeDocument(env.Services[name].Other["volume"], &desired) == nil &&
+		t.MountPath == desired.MountPath
+}
+
 func (c ApplyClaim) readMount(ctx context.Context, action planner.VolumeAction) (*volumeMount, error) {
+	if err := requireLocalVolumeWriter(); err != nil {
+		return nil, err
+	}
 	m := &volumeMount{name: action.ServiceName}
 	var name string
 	err := c.db.QueryRowContext(ctx, `
 		SELECT e.name, e.platform_bindings, s.document FROM environments e
+		JOIN projects p ON p.id = e.project_id AND p.git_remote_url IS NULL
 		JOIN project_specs s ON s.project_id = e.project_id AND s.revision = ?
 		WHERE e.project_id = ? AND e.id = ? AND typeof(e.platform_bindings) = 'text'
 		AND NOT EXISTS (SELECT 1 FROM environment_binding_sources WHERE environment_id = e.id)`,
@@ -58,29 +86,18 @@ func (c ApplyClaim) readMount(ctx context.Context, action planner.VolumeAction) 
 	}
 	var spec projectFile
 	var platform platform
-	if decodeDocument([]byte(m.spec), &spec) != nil || decodeDocument([]byte(m.document), &platform) != nil ||
+	if decodeDocument([]byte(m.spec), &spec) != nil || spec.Other["gitRemoteUrl"] != nil || decodeDocument([]byte(m.document), &platform) != nil ||
 		json.Unmarshal([]byte(m.document), &m.platform) != nil || m.platform["projectState"] != nil {
 		return nil, errors.New("unsupported volume environment")
 	}
-	env := spec.Environments[name]
-	var desired struct {
-		MountPath string `json:"mountPath"`
-	}
-	var projectID, environmentID string
 	t := action.Target
 	account := c.scope.AccountID
-	if decodeDocument(env.Services[m.name].Other["volume"], &desired) != nil ||
-		decodeDocument(platform.Other["projectId"], &projectID) != nil ||
-		decodeDocument(platform.Other["environmentId"], &environmentID) != nil ||
-		t.Provider != env.Hosting.Provider || t.Provider != platform.Provider ||
-		!platform.hasServiceID(m.name) || platform.Services[m.name].ID != t.ServiceID ||
-		t.MountPath != desired.MountPath || t.ProjectID != projectID || t.EnvironmentID != environmentID ||
+	if !spec.Environments[name].wantsVolume(m.name, t) || !platform.matchesVolume(m.name, t) ||
 		len(account) > 8192 || strings.ContainsAny(account, "\r\n") || strings.Contains(account, "://") {
 		return nil, errors.New("volume target no longer matches the environment")
 	}
 	m.binding.Provider = t.Provider
-	m.binding.Target = volumeTarget{ProjectID: t.ProjectID, EnvironmentID: t.EnvironmentID, ServiceID: t.ServiceID, MountPath: t.MountPath}
-	m.binding.Target.InstanceScope.AccountID = account
+	m.binding.Target = resolvedVolume(t, account)
 	var retained map[string]retainedMount
 	if raw := m.platform["serviceVolumes"]; raw != nil && decodeDocument(raw, &retained) != nil {
 		return nil, errors.New("unreadable retained volumes")
@@ -103,6 +120,32 @@ func (c ApplyClaim) readMount(ctx context.Context, action planner.VolumeAction) 
 	}
 	m.binding = prev
 	return m, nil
+}
+
+// A fresh checkout can have recovery evidence before SQLite records its
+// source. A local-only writer cannot keep that export in sync.
+func requireLocalVolumeWriter() error {
+	dir, err := workingDirectory()
+	if err != nil {
+		return err
+	}
+	for {
+		export, err := findCheckout(dir)
+		if err != nil || export == "" {
+			return err
+		}
+		// Sparse checkouts can hide the entire export. An empty .git
+		// directory has no history, but cannot hide a parent repository.
+		root := filepath.Dir(export)
+		entries, gitErr := os.ReadDir(filepath.Join(root, ".git"))
+		if _, err := os.Lstat(export); !errors.Is(err, fs.ErrNotExist) || gitErr != nil || len(entries) != 0 {
+			return errors.New("local volume writer cannot update a repository checkout")
+		}
+		dir = filepath.Dir(root)
+		if dir == root {
+			return nil
+		}
+	}
 }
 
 // An unresolved create, an omitted component or an unexpected identity
@@ -188,6 +231,11 @@ func (e *bindingEdit) settleIntent(ctx context.Context, tx *sql.Tx, scope planne
 }
 
 func (e *bindingEdit) store(ctx context.Context, tx *sql.Tx, scope planner.ReviewScope) error {
+	if e.spec != "" {
+		if err := requireLocalVolumeWriter(); err != nil {
+			return err
+		}
+	}
 	if e.before != e.after {
 		result, err := tx.ExecContext(ctx, `
 			UPDATE environments SET platform_bindings = ?, updated_at = ?
@@ -206,8 +254,8 @@ func (e *bindingEdit) store(ctx context.Context, tx *sql.Tx, scope planner.Revie
 		SELECT EXISTS(SELECT 1 FROM environments e
 			WHERE e.project_id = ? AND e.id = ? AND e.platform_bindings = ?
 			AND NOT EXISTS (SELECT 1 FROM environment_binding_sources WHERE environment_id = e.id)
-			AND (? = '' OR EXISTS (SELECT 1 FROM project_specs WHERE project_id = e.project_id
-				AND revision = ? AND document = ?)))`,
+			AND (? = '' OR EXISTS (SELECT 1 FROM project_specs s JOIN projects p ON p.id = s.project_id
+				WHERE s.project_id = e.project_id AND p.git_remote_url IS NULL AND s.revision = ? AND s.document = ?)))`,
 		scope.ProjectID, scope.EnvironmentID, e.after, e.spec, scope.SpecRevision, e.spec).Scan(&stored)
 	if err != nil || !stored {
 		return errors.New("volume binding or desired state changed")
