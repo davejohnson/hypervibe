@@ -3,6 +3,15 @@
   "version": "0.1.0",
   "description": "Opt-in Hypervibe plugin for SendGrid domain authentication, sender identity verification, Event Webhooks, Inbound Parse, and Email Logs",
   "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/davejohnson/hypervibe.git",
+    "directory": "plugins/sendgrid"
+  },
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org"
+  },
   "type": "module",
   "main": "./dist/index.js",
   "exports": {
