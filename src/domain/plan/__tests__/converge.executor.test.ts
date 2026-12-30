@@ -472,6 +472,34 @@ describe('ConvergeExecutor staleness', () => {
     expect(handler).toHaveBeenCalledOnce();
   });
 
+  it.each(['failed', 'blocked', 'pending'])('prevents volume replay after a %s result', async (status) => {
+    const confirmActions = ['volume:web:filesystem', 'volume:web:network'];
+    const planRunId = storePlan(confirmActions.map(id => action({
+      id, resource: { kind: 'volume', name: 'web', provider: 'fixture' },
+      requiresConfirm: true, billable: true, dataBearing: true,
+    })), { scope: 'service-volumes' });
+    const handler = vi.fn();
+    if (status !== 'pending') handler.mockResolvedValueOnce({ success: true });
+    handler.mockResolvedValue({ success: false, status });
+    const executor = new ConvergeExecutor();
+    const request = { planRunId, currentSpecRevision: 1, handler, confirmActions };
+    const first = await executor.execute(request);
+    expect(first.receipts.map(receipt => receipt.status)).toEqual(status === 'pending' ? ['pending', 'aborted'] : ['succeeded', status]);
+    const retry = await executor.execute(request);
+    expect(handler).toHaveBeenCalledTimes(status === 'pending' ? 1 : 2);
+    expect(retry).toMatchObject({ success: false, error: expect.stringMatching(/hv_status.*hv_plan/), receipts: [] });
+  });
+
+  it('keeps existing retries for non-volume plans with a successful step', async () => {
+    const planRunId = storePlan([action({ id: 'service:web' }), action({ id: 'service:worker' })]);
+    const handler = vi.fn().mockResolvedValueOnce({ success: true }).mockResolvedValueOnce({ success: false })
+      .mockResolvedValue({ success: true });
+    const executor = new ConvergeExecutor();
+    const request = { planRunId, currentSpecRevision: 1, handler };
+    expect((await executor.execute(request)).success).toBe(false);
+    expect((await executor.execute(request)).success).toBe(true);
+  });
+
   it('atomically rejects a concurrent apply of the same plan', async () => {
     const planId = storePlan([action({ id: 'service:web' })]);
     let finishFirst!: () => void;
