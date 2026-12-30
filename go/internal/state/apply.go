@@ -111,30 +111,24 @@ func ReserveVolumeApply(ctx context.Context, db *sql.DB, approved planner.Approv
 	if err != nil {
 		return ApplyClaim{}, fmt.Errorf("encode apply reservation: %w", err)
 	}
-	now := applyTime()
+	attempt := applyAttempt{db: db, scope: scope, browser: browser, id: id.String(), document: string(raw), started: applyTime()}
 	_, err = tx.ExecContext(ctx, `
 		INSERT INTO runs (id, project_id, environment_id, type, status, plan, receipts, started_at, created_at)
 		VALUES (?, ?, ?, 'apply', 'running', ?, '[]', ?, ?)`,
-		id.String(), scope.ProjectID, scope.EnvironmentID, string(raw), now, now)
+		attempt.id, scope.ProjectID, scope.EnvironmentID, attempt.document, attempt.started, attempt.started)
 	if err != nil {
 		return ApplyClaim{}, fmt.Errorf("reserve apply: %w", err)
 	}
 	// An ignored insert or a trigger that rewrites ownership must never
 	// hand a caller permission to start work.
-	var held bool
-	err = tx.QueryRowContext(ctx, `
-		SELECT EXISTS(SELECT 1 FROM runs WHERE id = ? AND project_id = ? AND environment_id = ?
-		  AND type = 'apply' AND status = 'running' AND completed_at IS NULL AND plan = ?
-		  AND started_at = ? AND receipts = '[]' AND error IS NULL)`,
-		id.String(), scope.ProjectID, scope.EnvironmentID, string(raw), now).Scan(&held)
-	if err != nil || !held {
-		return ApplyClaim{}, errors.New("apply reservation was not stored with its original owner")
+	if err := attempt.verifyStored(ctx, tx, applyUpdate{status: "running", after: "[]"}); err != nil {
+		return ApplyClaim{}, err
 	}
 	if err := tx.Commit(); err != nil {
 		return ApplyClaim{}, fmt.Errorf("commit apply reservation: %w", err)
 	}
 	return ApplyClaim{
-		applyAttempt: applyAttempt{db: db, scope: scope, browser: browser, id: id.String(), document: string(raw), started: now},
+		applyAttempt: attempt,
 		spent:        new(atomic.Bool), approved: approved, bound: approved.BoundComponents(), remaining: changes,
 	}, nil
 }
