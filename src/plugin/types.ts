@@ -15,6 +15,7 @@ import type {
   CloudflareTurnstileTransport,
   CloudflareWebDomainPostureResult,
 } from '../domain/registry/cloudflare-integration.registry.js';
+import type { SendGridClientResolution, SendGridTransport } from '../domain/registry/sendgrid-integration.registry.js';
 import type { AppStoreSubmissionClient } from '../domain/registry/ios-integration.registry.js';
 import type { EngineProviderRequirement } from '../domain/ports/infrastructure-engine.port.js';
 import type {
@@ -436,6 +437,21 @@ export interface HypervibePluginCloudflareIntegration {
   ) => Promise<CloudflareWebDomainPostureResult | { error: string; diagnostic?: import('../domain/errors/failure-diagnostic.js').FailureDiagnostic } | undefined>;
 }
 
+/**
+ * Narrow SendGrid API/email-logs transport integration (Plugin API v4).
+ * Core keeps email planners, signing/DNS verification policies, and apply orchestration.
+ */
+export interface HypervibePluginSendGridIntegration {
+  provider: 'sendgrid';
+  packageName?: string;
+  client: (
+    ctx: PluginReadContext,
+    scopeHints?: string[],
+    options?: { verifiedOnly?: boolean }
+  ) => SendGridClientResolution | Promise<SendGridClientResolution>;
+  clientForApiKey: (apiKey: string) => SendGridTransport;
+}
+
 export interface HypervibePlugin {
   apiVersion: HypervibePluginApiVersion;
   name: string;
@@ -451,6 +467,8 @@ export interface HypervibePlugin {
   iosIntegration?: HypervibePluginIosIntegration;
   /** Narrow Cloudflare API/observation/Registrar transport (requires apiVersion 4+). */
   cloudflareIntegration?: HypervibePluginCloudflareIntegration;
+  /** Narrow SendGrid API and Email Logs transport (requires apiVersion 4+). */
+  sendgridIntegration?: HypervibePluginSendGridIntegration;
   /** Short operating guidance appended to hypervibe://guidance only when this plugin is loaded. */
   skill?: string;
 }

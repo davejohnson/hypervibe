@@ -11,6 +11,7 @@ export {
   type HypervibePluginLogSource,
   type HypervibePluginProvider,
   type HypervibePluginSdk,
+  type HypervibePluginSendGridIntegration,
   type HypervibePluginServiceExtension,
   type PluginCommandContext,
   type PluginConnectContext,
@@ -122,4 +123,31 @@ export type {
   CloudflareWebDomainPostureResult,
 } from '../domain/registry/cloudflare-integration.registry.js';
 export type { ProviderInspectionRequest } from '../domain/registry/provider.registry.js';
+export type {
+  SendGridClientResolution,
+  SendGridTransport,
+} from '../domain/registry/sendgrid-integration.registry.js';
+export type {
+  CreateSendGridVerifiedSenderInput,
+  SendGridDnsRecord,
+  SendGridDnsRecords,
+  SendGridDomainAuthentication,
+  SendGridEmailLogEvent,
+  SendGridEmailLogMessage,
+  SendGridEmailLogs,
+  SendGridEmailLogsInput,
+  SendGridEmailLogStatus,
+  SendGridEventWebhookSettings,
+  SendGridInboundParseWebhook,
+  SendGridInboundSecurityPolicy,
+  SendGridLogsErrorCategory,
+  SendGridLogsValidation,
+  SendGridPermissionAudit,
+  SendGridScopeCapability,
+  SendGridSenderIdentityEvidence,
+  SendGridTraceLink,
+  SendGridTraceReceipt,
+  SendGridValidationResult,
+  SendGridVerifiedSender,
+} from '../domain/plan/sendgrid-plugin.contract.js';
 export type { CloudflareTurnstileWidget } from '../domain/spec/turnstile.js';

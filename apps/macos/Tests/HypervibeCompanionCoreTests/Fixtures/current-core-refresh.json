@@ -1765,6 +1765,38 @@
     },
     "hint": "Follow each returned connectionAction with hv_connections. For other missing connections use action=\"describe\" with the provider, project and scope."
   },
+  "sendgridUpgradeNeeds": {
+    "ok": true,
+    "data": {
+      "project": {
+        "id": "00000000-0000-4000-8000-000000000005",
+        "name": "companion-sendgrid-upgrade"
+      },
+      "connections": [
+        {
+          "provider": "cloudrun",
+          "environments": [
+            "production"
+          ],
+          "reasons": [
+            "hosting"
+          ],
+          "status": "missing"
+        },
+        {
+          "provider": "sendgrid",
+          "environments": [
+            "production"
+          ],
+          "reasons": [
+            "transactional email"
+          ],
+          "status": "verified"
+        }
+      ]
+    },
+    "hint": "Follow each returned connectionAction with hv_connections. For other missing connections use action=\"describe\" with the provider, project and scope."
+  },
   "cloudAccounts": {
     "ok": true,
     "data": {

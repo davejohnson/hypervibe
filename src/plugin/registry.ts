@@ -11,6 +11,10 @@ import {
   registerPluginIosIntegration,
   unregisterPluginIosIntegration,
 } from '../domain/registry/ios-integration.registry.js';
+import {
+  registerPluginSendGridIntegration,
+  unregisterPluginSendGridIntegration,
+} from '../domain/registry/sendgrid-integration.registry.js';
 import { providerRegistry } from '../domain/registry/provider.registry.js';
 import { secretManagerRegistry } from '../domain/registry/secretmanager.registry.js';
 import {
@@ -276,6 +280,9 @@ function validatePluginShape(plugin: unknown): asserts plugin is HypervibePlugin
   if (candidate.cloudflareIntegration !== undefined && apiVersion < 4) {
     throw new Error(`Plugin "${candidate.name}" declares cloudflareIntegration which requires apiVersion 4.`);
   }
+  if (candidate.sendgridIntegration !== undefined && apiVersion < 4) {
+    throw new Error(`Plugin "${candidate.name}" declares sendgridIntegration which requires apiVersion 4.`);
+  }
 }
 
 export function registerPlugin(plugin: HypervibePlugin, options: RegisterPluginOptions = {}): void {
@@ -291,6 +298,7 @@ export function registerPlugin(plugin: HypervibePlugin, options: RegisterPluginO
   const commands = plugin.commands ?? [];
   const iosIntegration = plugin.iosIntegration;
   const cloudflareIntegration = plugin.cloudflareIntegration;
+  const sendgridIntegration = plugin.sendgridIntegration;
   const providerNames = new Set<string>();
   for (const provider of providers) {
     if (!/^[a-z][a-z0-9-]{0,31}$/.test(provider.name)) {
@@ -407,6 +415,24 @@ export function registerPlugin(plugin: HypervibePlugin, options: RegisterPluginO
     }
     if (cloudflareIntegration.providerPin !== undefined) {
       assertAuthoritativeCloudflareProviderPin(cloudflareIntegration.providerPin, `Plugin "${name}"`);
+    }
+  }
+
+  if (sendgridIntegration !== undefined) {
+    if (!sendgridIntegration || typeof sendgridIntegration !== 'object' || Array.isArray(sendgridIntegration)) {
+      throw new Error(`Plugin "${name}" sendgridIntegration must be an object.`);
+    }
+    if (sendgridIntegration.provider !== 'sendgrid') {
+      throw new Error(`Plugin "${name}" sendgridIntegration must target provider "sendgrid".`);
+    }
+    if (!providerNames.has('sendgrid')) {
+      throw new Error(`Plugin "${name}" declares sendgridIntegration without declaring the "sendgrid" provider.`);
+    }
+    if (
+      typeof sendgridIntegration.client !== 'function'
+      || typeof sendgridIntegration.clientForApiKey !== 'function'
+    ) {
+      throw new Error(`Plugin "${name}" sendgridIntegration must implement client and clientForApiKey.`);
     }
   }
 
@@ -648,9 +674,32 @@ export function registerPlugin(plugin: HypervibePlugin, options: RegisterPluginO
           : {}),
       });
     }
+    if (sendgridIntegration) {
+      registerPluginSendGridIntegration({
+        owner: name,
+        isActive: isRegistrationActive,
+        client: async (scopeHints, options) => {
+          assertRegistrationActive();
+          const resolved = await sendgridIntegration.client(
+            createStandalonePluginReadContext(allowedProviders),
+            scopeHints,
+            options
+          );
+          assertRegistrationActive();
+          return 'transport' in resolved
+            ? { ...resolved, transport: guardTransport(resolved.transport) }
+            : resolved;
+        },
+        clientForApiKey: (apiKey) => {
+          assertRegistrationActive();
+          return guardTransport(sendgridIntegration.clientForApiKey(apiKey));
+        },
+      });
+    }
   } catch (error) {
     unregisterPluginIosIntegration(name);
     unregisterPluginCloudflareIntegration(name);
+    unregisterPluginSendGridIntegration(name);
     for (const providerName of registeredProviderNames) {
       providerRegistry.unregister(providerName);
       unregisterPluginConnectionGuidance(providerName);
@@ -710,6 +759,7 @@ export function unregisterPlugin(name: string): boolean {
   if (!existing) return false;
   unregisterPluginIosIntegration(name);
   unregisterPluginCloudflareIntegration(name);
+  unregisterPluginSendGridIntegration(name);
   for (const provider of existing.plugin.providers ?? []) {
     providerRegistry.unregister(provider.name);
     unregisterPluginConnectionGuidance(provider.name);

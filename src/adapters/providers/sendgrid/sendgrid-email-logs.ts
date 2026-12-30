@@ -1,5 +1,24 @@
 import { z } from 'zod';
+import type {
+  SendGridEmailLogEvent,
+  SendGridEmailLogMessage,
+  SendGridEmailLogs,
+  SendGridEmailLogsInput,
+  SendGridLogsErrorCategory,
+  SendGridLogsValidation,
+  SendGridTraceLink,
+} from '../../../domain/plan/sendgrid-plugin.contract.js';
 import { redactSensitiveString } from '../../../utils/redact-sensitive-string.js';
+
+export type {
+  SendGridEmailLogEvent,
+  SendGridEmailLogMessage,
+  SendGridEmailLogs,
+  SendGridEmailLogsInput,
+  SendGridLogsErrorCategory,
+  SendGridLogsValidation,
+  SendGridTraceLink,
+};
 
 const MAX_BYTES = 1024 * 1024;
 const TIMEOUT_MS = 15_000;
@@ -16,13 +35,6 @@ const inputSchema = z.object({
   limit: z.number().int().min(1).max(500).optional(),
 }).strict();
 
-export type SendGridEmailLogsInput = z.infer<typeof inputSchema>;
-export type SendGridLogsErrorCategory = 'invalid_input' | 'access_denied' | 'not_found' | 'rate_limited' | 'unavailable' | 'invalid_response' | 'budget_exhausted';
-export interface SendGridLogsValidation {
-  stage: 'response' | 'search-results' | 'message' | 'events';
-  reason: 'schema' | 'json' | 'identity_mismatch' | 'filter_mismatch' | 'unsafe_identity';
-  fields: string[];
-}
 const safeErrors: Record<SendGridLogsErrorCategory, string> = {
   invalid_input: 'SendGrid logs require a valid bounded search within the last 30 days, or an exact messageId without search filters. Recipient addresses containing quotes, backslashes or whitespace are unsupported.',
   access_denied: 'SendGrid Email Logs access is unavailable with this connection. Check the API key permissions and account or subuser scope; this response does not establish a billing requirement.',
@@ -39,28 +51,6 @@ export class SendGridLogsError extends Error {
     super(safeErrors[category]);
     this.name = 'SendGridLogsError';
   }
-}
-
-export interface SendGridEmailLogEvent {
-  event: string;
-  occurredAt: string | null;
-  smtpStatus?: string;
-  bounceClassification?: string;
-}
-export interface SendGridEmailLogMessage {
-  messageId: string;
-  status: z.infer<typeof statusSchema> | 'unknown';
-  createdAt: string | null;
-  events?: SendGridEmailLogEvent[];
-  eventsCoverage?: 'returned' | 'limited' | 'unknown';
-}
-export interface SendGridEmailLogs {
-  observedAt: string;
-  window: { since: string; until: string; field: 'message-created-at' } | null;
-  recipientFiltered: boolean;
-  errorsOnly: boolean;
-  messages: SendGridEmailLogMessage[];
-  truncated: boolean;
 }
 
 const messageSchema = z.object({
@@ -140,14 +130,6 @@ async function requestLogs(apiKey: string, endpoint: string, body?: Record<strin
     // Do not await an unresponsive upstream cancellation.
     void reader?.cancel().catch(() => undefined);
   }
-}
-
-export interface SendGridTraceLink {
-  messageId: string;
-  reference: string;
-  nonce: string;
-  project: string;
-  environment: string;
 }
 
 const traceArgs = z.object({ hv_reference: z.string(), hv_receipt_nonce: z.string(), hv_project: z.string(), hv_environment: z.string() });

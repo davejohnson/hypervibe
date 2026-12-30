@@ -2,87 +2,45 @@ import { sendGridCapabilityEvidence } from './sendgrid-capability-evidence.js';
 import { localConnectionRoleInputs } from '../../../domain/services/connection-roles.js';
 import { z } from 'zod';
 import { createPublicKey } from 'node:crypto';
+import {
+  SENDGRID_SCOPE_REQUIREMENTS,
+  assessSendGridScopes,
+  missingSendGridScopes,
+  type CreateSendGridVerifiedSenderInput,
+  type SendGridDnsRecord,
+  type SendGridDnsRecords,
+  type SendGridDomainAuthentication,
+  type SendGridEventWebhookSettings,
+  type SendGridInboundParseWebhook,
+  type SendGridInboundSecurityPolicy,
+  type SendGridPermissionAudit,
+  type SendGridScopeCapability,
+  type SendGridSenderIdentityEvidence,
+  type SendGridValidationResult,
+  type SendGridVerifiedSender,
+} from '../../../domain/plan/sendgrid-plugin.contract.js';
 import { providerRegistry } from '../../../domain/registry/provider.registry.js';
 import { readSendGridEmailLogs, readSendGridTraceReceipt, SendGridLogsError, type SendGridEmailLogsInput, type SendGridTraceLink } from './sendgrid-email-logs.js';
 
+export {
+  SENDGRID_SCOPE_REQUIREMENTS,
+  assessSendGridScopes,
+  missingSendGridScopes,
+  type CreateSendGridVerifiedSenderInput,
+  type SendGridDnsRecord,
+  type SendGridDnsRecords,
+  type SendGridDomainAuthentication,
+  type SendGridEventWebhookSettings,
+  type SendGridInboundParseWebhook,
+  type SendGridInboundSecurityPolicy,
+  type SendGridPermissionAudit,
+  type SendGridScopeCapability,
+  type SendGridSenderIdentityEvidence,
+  type SendGridValidationResult,
+  type SendGridVerifiedSender,
+};
+
 const SENDGRID_API_URL = 'https://api.sendgrid.com/v3';
-
-export interface SendGridSenderIdentityEvidence {
-  status: 'verified-domain' | 'verified-sender' | 'unverified' | 'unknown';
-  automaticSecurity?: boolean;
-  dns?: unknown;
-}
-
-export interface SendGridDomainAuthentication {
-  id: number;
-  domain: string;
-  subdomain: string;
-  username: string;
-  valid: boolean;
-  default: boolean;
-  legacy: boolean;
-  dns: SendGridDnsRecords;
-}
-
-export interface SendGridDnsRecords {
-  mail_cname?: SendGridDnsRecord;
-  dkim1?: SendGridDnsRecord;
-  dkim2?: SendGridDnsRecord;
-  mail_server?: SendGridDnsRecord;
-  subdomain_spf?: SendGridDnsRecord;
-}
-
-export interface SendGridDnsRecord {
-  host: string;
-  type: string;
-  data: string;
-  valid: boolean;
-}
-
-export interface SendGridValidationResult {
-  id: number;
-  valid: boolean;
-  validation_results: {
-    mail_cname?: { valid: boolean; reason?: string };
-    dkim1?: { valid: boolean; reason?: string };
-    dkim2?: { valid: boolean; reason?: string };
-  };
-}
-
-export interface SendGridEventWebhookSettings {
-  id?: string;
-  public_key?: string;
-  enabled: boolean;
-  url: string;
-  group_resubscribe: boolean;
-  delivered: boolean;
-  group_unsubscribe: boolean;
-  spam_report: boolean;
-  bounce: boolean;
-  deferred: boolean;
-  unsubscribe: boolean;
-  processed: boolean;
-  open: boolean;
-  click: boolean;
-  dropped: boolean;
-}
-
-/** Internal provider evidence; never return public keys through a command result. */
-export interface SendGridInboundParseWebhook {
-  hostname: string;
-  url: string;
-  spam_check: boolean;
-  send_raw: boolean;
-  /** Omission is unknown association evidence, not confirmation of no policy. */
-  security_policy?: string;
-}
-
-export interface SendGridInboundSecurityPolicy {
-  id: string;
-  name: string;
-  publicKey: string;
-  hasOAuth: boolean;
-}
 
 const sendGridPolicyId = z.string().regex(/^[a-zA-Z0-9_-]+$/);
 const sendGridParseHostname = z.string().max(253).regex(/^(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$/);
@@ -111,60 +69,6 @@ function readInboundSecurityPolicy(value: unknown): SendGridInboundSecurityPolic
   return { id: data.id, name: data.name, publicKey, hasOAuth: data.oauth !== undefined };
 }
 
-export const SENDGRID_SCOPE_REQUIREMENTS = {
-  mailSend: ['mail.send'],
-  domainAuthentication: ['whitelabel.read', 'whitelabel.create', 'whitelabel.update'],
-  senderVerification: ['user.email.read', 'user.email.create', 'user.email.update'],
-  eventWebhook: ['user.webhooks.event.settings.read', 'user.webhooks.event.settings.update'],
-  inboundParseRead: ['user.webhooks.parse.settings.read'],
-  inboundParseUpdate: ['user.webhooks.parse.settings.read', 'user.webhooks.parse.settings.update'],
-  inboundParse: [
-    'user.webhooks.parse.settings.read',
-    'user.webhooks.parse.settings.create',
-    'user.webhooks.parse.settings.delete',
-  ],
-} as const;
-
-export type SendGridScopeCapability = keyof typeof SENDGRID_SCOPE_REQUIREMENTS;
-
-export interface SendGridPermissionAudit {
-  scopes: string[];
-  hasMailSend: boolean;
-  canManageDomainAuthentication: boolean;
-  canManageSenderVerification: boolean;
-  canConfigureEventWebhook: boolean;
-  canConfigureInboundParse: boolean;
-  setupReady: boolean;
-  missingScopes: Record<SendGridScopeCapability, string[]>;
-  requiredAuthorizationPaths: Array<'domainAuthentication' | 'senderVerification'>;
-  recommendation: string;
-}
-
-export interface SendGridVerifiedSender {
-  id?: number | string;
-  nickname?: string;
-  from_email?: string;
-  from_name?: string;
-  reply_to?: string;
-  reply_to_name?: string;
-  verified?: boolean;
-  locked?: boolean;
-}
-
-export interface CreateSendGridVerifiedSenderInput {
-  nickname: string;
-  fromEmail: string;
-  replyTo: string;
-  fromName?: string;
-  replyToName?: string;
-  address?: string;
-  address2?: string;
-  city?: string;
-  state?: string;
-  zip?: string;
-  country?: string;
-}
-
 // Credentials schema for self-registration
 export const SendGridCredentialsSchema = z.object({
   apiKey: z.string().min(1, 'API key is required').refine(
@@ -183,56 +87,6 @@ export class SendGridApiError extends Error {
     super(message);
     this.name = 'SendGridApiError';
   }
-}
-
-function hasSendGridScope(scopeSet: Set<string>, requiredScope: string): boolean {
-  if (scopeSet.has(requiredScope) || scopeSet.has('*')) return true;
-
-  const segments = requiredScope.split('.');
-  for (let i = segments.length - 1; i >= 1; i -= 1) {
-    if (scopeSet.has(`${segments.slice(0, i).join('.')}.*`)) return true;
-  }
-
-  return false;
-}
-
-export function missingSendGridScopes(scopes: string[], requiredScopes: readonly string[]): string[] {
-  const scopeSet = new Set(scopes);
-  return requiredScopes.filter((scope) => !hasSendGridScope(scopeSet, scope));
-}
-
-export function assessSendGridScopes(scopes: string[]): SendGridPermissionAudit {
-  const missingScopes = {
-    mailSend: missingSendGridScopes(scopes, SENDGRID_SCOPE_REQUIREMENTS.mailSend),
-    domainAuthentication: missingSendGridScopes(scopes, SENDGRID_SCOPE_REQUIREMENTS.domainAuthentication),
-    senderVerification: missingSendGridScopes(scopes, SENDGRID_SCOPE_REQUIREMENTS.senderVerification),
-    eventWebhook: missingSendGridScopes(scopes, SENDGRID_SCOPE_REQUIREMENTS.eventWebhook),
-    inboundParse: missingSendGridScopes(scopes, SENDGRID_SCOPE_REQUIREMENTS.inboundParse),
-    inboundParseRead: missingSendGridScopes(scopes, SENDGRID_SCOPE_REQUIREMENTS.inboundParseRead),
-    inboundParseUpdate: missingSendGridScopes(scopes, SENDGRID_SCOPE_REQUIREMENTS.inboundParseUpdate),
-  };
-
-  const hasMailSend = missingScopes.mailSend.length === 0;
-  const canManageDomainAuthentication = missingScopes.domainAuthentication.length === 0;
-  const canManageSenderVerification = missingScopes.senderVerification.length === 0;
-  const canConfigureEventWebhook = missingScopes.eventWebhook.length === 0;
-  const canConfigureInboundParse = missingScopes.inboundParse.length === 0;
-  const setupReady = canManageDomainAuthentication || canManageSenderVerification;
-
-  return {
-    scopes,
-    hasMailSend,
-    canManageDomainAuthentication,
-    canManageSenderVerification,
-    canConfigureEventWebhook,
-    canConfigureInboundParse,
-    setupReady,
-    missingScopes,
-    requiredAuthorizationPaths: ['domainAuthentication', 'senderVerification'],
-    recommendation: setupReady
-      ? 'The SendGrid management key can authorize sender identities through at least one supported setup path. Supply a separate application sending key as a delegated runtime secret.'
-      : 'Create a separate SendGrid management key with either Domain Authentication permissions (whitelabel.read, whitelabel.create, whitelabel.update) or Sender Identity permissions (user.email.read, user.email.create, user.email.update). Setup does not require mail.send. Keep the application sending-only key separate.',
-  };
 }
 
 function missingSetupScopeSummary(permissions: SendGridPermissionAudit): string {

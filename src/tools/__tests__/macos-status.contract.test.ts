@@ -156,6 +156,28 @@ it('captures the other answers the companion refresh decodes', async () => {
     captures.cloudflareUpgradeNeeds = await commands.execute('hv_connections', { project: cfProject.name, view: 'requirements' });
     ctx.repos.connections.delete(cfConn.id);
     ctx.repos.projects.delete(cfProject.id);
+    // Upgraded Cloud Run + SendGrid email project with a saved verified SendGrid key (pre-extraction baseline).
+    const sgProject = ctx.repos.projects.create({ name: 'companion-sendgrid-upgrade', defaultPlatform: 'cloudrun' });
+    new ProjectSpecRepository().insert(sgProject.id, 1, projectSpecSchema.parse({
+      version: 1,
+      project: sgProject.name,
+      environments: {
+        production: {
+          hosting: { provider: 'cloudrun' },
+          services: { web: {} },
+          email: { enabled: true, sender: { address: 'hello@example.com' } },
+        },
+      },
+    }));
+    const sgConn = ctx.repos.connections.create({
+      provider: 'sendgrid',
+      scope: sgProject.name,
+      credentialsEncrypted: getSecretStore().encryptObject({ apiKey: 'SG.synthetic-upgrade-key' }),
+    });
+    ctx.repos.connections.updateStatus(sgConn.id, 'verified');
+    captures.sendgridUpgradeNeeds = await commands.execute('hv_connections', { project: sgProject.name, view: 'requirements' });
+    ctx.repos.connections.delete(sgConn.id);
+    ctx.repos.projects.delete(sgProject.id);
     vi.spyOn(cloudLogin, 'readLocalCloudAccounts').mockResolvedValue({
       aws: { status: 'signed_in', user: 'pat (session for Deploy)', accountId: '123456789012' },
       azure: { status: 'not_signed_in' }, gcp: { status: 'unknown' },
