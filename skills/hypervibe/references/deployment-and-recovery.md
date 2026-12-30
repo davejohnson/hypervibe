@@ -591,6 +591,26 @@ End with the practical outcome, exact public links where available, and any
 failed, skipped, pending, blocked, unsupported, or untested part. A command never
 attempted because a prerequisite failed is skipped, not failed.
 
+## Initial PostgreSQL import
+
+Use this only for a trusted local custom-format backup (`pg_dump -Fc`) and
+an idle, empty, dedicated Google Cloud SQL PostgreSQL database with restricted
+app access. Additional roles and default grants must be absent. Keep the app
+and other writers stopped throughout. Install a compatible `pg_restore` in
+the standard system or Homebrew location on the Hypervibe host. Allow space
+for a private temporary copy of the backup.
+
+1. Call `hv_plan` with explicit `project`, `env`, `scope="database-import"` and
+   `postgresArchive` set to the absolute path of a regular `.dump` file.
+2. Confirm the trusted source, digest, environment, Google project and instance
+   with the owner. Backups can execute SQL as the application database owner.
+   Use the exact approved `hv_apply` with no deployment inputs.
+3. Compare the table and row totals and key records with the original before
+   releasing. The import skips source ownership and access grants. It does
+   not include external files. If interrupted, inspect the live database
+   before planning again. A new import refuses existing data.
+
+
 ## Migrating between environments
 
 Use `hv_migrate` to move an app's data and settings between environments; it

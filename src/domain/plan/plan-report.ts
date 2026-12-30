@@ -222,6 +222,7 @@ export function makePlanReport(input: Omit<PlanReport, 'actions' | 'blocked' | '
 }
 
 const reviewTitles: Record<string, string> = {
+  'database-import': 'Import a PostgreSQL backup',
   full: 'Deployment plan', 'infrastructure-engine': 'Deployment plan',
   'managed-ci-bindings': 'Hosting setup, first step', 'hosting-bindings': 'Hosting setup, first step',
   'managed-ci-publication': 'Automatic deploy setup', 'managed-ci-credentials': 'Automatic deploy access',

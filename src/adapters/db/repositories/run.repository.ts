@@ -163,9 +163,9 @@ export class RunRepository {
   reserveApply(input: ReserveApplyInput): ReserveApplyResult {
     const db = getDb();
     return db.transaction((): ReserveApplyResult => {
-      // A volume plan has no resumable step. Even a failed or blocked run
-      // can contain a completed change or an unresolved write.
-      const prior = db.prepare<[string, string, string], { id: string; status: string; project_id: string; environment_id: string }>(`
+      // Only a preflight block can safely reuse an import review. A failed or blocked
+      // volume plan can also contain a completed change or an unresolved write.
+      const prior = db.prepare<[string, string, string, string], { id: string; status: string; project_id: string; environment_id: string }>(`
         SELECT id, status, project_id, environment_id
         FROM runs
         WHERE type = 'apply'
@@ -174,6 +174,9 @@ export class RunRepository {
           AND json_extract(plan, '$.planRunId') = ?
           AND CASE
             WHEN status = 'succeeded' OR (status = 'failed' AND error = ?) THEN 1
+            WHEN status IN ('failed','pending','cancelled') AND EXISTS (
+              SELECT 1 FROM runs p WHERE p.id = ? AND p.type = 'plan' AND json_extract(p.plan, '$.scope') = 'database-import'
+            ) THEN 1
             WHEN NOT EXISTS (
               SELECT 1 FROM runs p WHERE p.id = ? AND p.type = 'plan' AND json_extract(p.plan, '$.scope') = 'service-volumes'
             ) THEN 0
@@ -195,7 +198,7 @@ export class RunRepository {
             END
         ORDER BY status = 'succeeded' DESC, created_at ASC
         LIMIT 1
-      `).get(input.planRunId, INTERRUPTED_APPLY, input.planRunId);
+      `).get(input.planRunId, INTERRUPTED_APPLY, input.planRunId, input.planRunId);
       if (prior) {
         if (prior.project_id !== input.projectId || prior.environment_id !== input.environmentId) {
           throw new Error('Previous apply has inconsistent scope.');

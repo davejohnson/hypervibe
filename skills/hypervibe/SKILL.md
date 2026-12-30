@@ -187,6 +187,9 @@ redeploying). Ask the user only at its stop points:
   `scope="turnstile"`/`"turnstile-install"` for bot protection (never claim bot
   protection works until the app renders the widget and verifies tokens on the
   server). See [deployment and recovery](references/deployment-and-recovery.md#domains-dns-and-redirects).
+- **First import from a trusted local PostgreSQL backup** — For an empty,
+  dedicated Google database, use a separate [database import review](references/deployment-and-recovery.md#initial-postgresql-import).
+  Verify the restored data against the source before releasing the app.
 - **Migrations, shared DBs, teardown, renames, teammates:** Use `hv_migrate`
   directly (no separate transfer-access setup). Tear down cloud resources via
   `hv_plan scope="teardown"`, then `scope="shared-database" intent="remove"` if
