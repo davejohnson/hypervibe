@@ -139,7 +139,7 @@ func ReserveVolumeApply(ctx context.Context, db *sql.DB, approved planner.Approv
 	}, nil
 }
 
-type storedVolumePlan struct {
+type storedPlan struct {
 	Kind                string         `json:"kind"`
 	Scope               string         `json:"scope"`
 	EnvironmentName     string         `json:"environmentName"`
@@ -148,40 +148,41 @@ type storedVolumePlan struct {
 	LockEnvironmentIDs  jsontext.Value `json:"lockEnvironmentIds"`
 	LockResourceKeys    jsontext.Value `json:"lockResourceKeys"`
 	raw                 []byte
+	bindings            []byte
 	created             string
 	latest              int64
 }
 
-func readVolumePlan(ctx context.Context, tx *sql.Tx, projectID, environmentID, planID string) (storedVolumePlan, error) {
+func readScopedPlan(ctx context.Context, tx *sql.Tx, projectID, environmentID, planID, scope string) (storedPlan, error) {
 	var name string
-	var doc storedVolumePlan
+	var doc storedPlan
 	err := tx.QueryRowContext(ctx, `
-		SELECT e.name, r.plan, r.created_at, (SELECT max(revision) FROM project_specs WHERE project_id = r.project_id)
+		SELECT e.name, e.platform_bindings, r.plan, r.created_at, (SELECT max(revision) FROM project_specs WHERE project_id = r.project_id)
 		FROM runs r JOIN projects p ON p.id = r.project_id
 		JOIN environments e ON e.id = r.environment_id AND e.project_id = p.id
 		WHERE r.id = ? AND r.project_id = ? AND r.environment_id = ?
 		  AND r.type = 'plan' AND r.status = 'succeeded' AND typeof(r.plan) = 'text'
 		  AND EXISTS (SELECT 1 FROM schema_migrations WHERE version = 13)`,
-		planID, projectID, environmentID).Scan(&name, &doc.raw, &doc.created, &doc.latest)
+		planID, projectID, environmentID).Scan(&name, &doc.bindings, &doc.raw, &doc.created, &doc.latest)
 	if err != nil {
-		return storedVolumePlan{}, fmt.Errorf("check saved volume plan: %w", err)
+		return storedPlan{}, fmt.Errorf("check saved plan: %w", err)
 	}
-	if json.Unmarshal(doc.raw, &doc) != nil || doc.Kind != "hv_plan" || doc.Scope != "service-volumes" ||
+	if json.Unmarshal(doc.raw, &doc) != nil || doc.Kind != "hv_plan" || doc.Scope != scope ||
 		doc.EnvironmentName != name || doc.SpecRevision < 1 || doc.SpecRevision > doc.latest ||
 		len(doc.LockEnvironmentIDs) != 0 || len(doc.LockResourceKeys) != 0 {
-		return storedVolumePlan{}, errors.New("invalid saved volume plan or unsupported locks")
+		return storedPlan{}, errors.New("invalid saved plan or unsupported locks")
 	}
 	return doc, nil
 }
 
-func savedVolumePlan(ctx context.Context, tx *sql.Tx, scope planner.ReviewScope) (storedVolumePlan, error) {
-	doc, err := readVolumePlan(ctx, tx, scope.ProjectID, scope.EnvironmentID, scope.PlanID)
+func savedVolumePlan(ctx context.Context, tx *sql.Tx, scope planner.ReviewScope) (storedPlan, error) {
+	doc, err := readScopedPlan(ctx, tx, scope.ProjectID, scope.EnvironmentID, scope.PlanID, "service-volumes")
 	if err != nil {
-		return storedVolumePlan{}, err
+		return storedPlan{}, err
 	}
 	if sha256.Sum256(doc.raw) != scope.SavedPlanHash || doc.SpecRevision != scope.SpecRevision ||
 		doc.latest != scope.SpecRevision || doc.ObservedFingerprint != scope.StateRevision {
-		return storedVolumePlan{}, errors.New("saved volume plan changed")
+		return storedPlan{}, errors.New("saved volume plan changed")
 	}
 	return doc, nil
 }

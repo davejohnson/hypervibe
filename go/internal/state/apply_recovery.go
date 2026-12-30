@@ -43,7 +43,7 @@ func (c *ApplyConflict) MarkInterrupted(ctx context.Context) error {
 // A current plan can discover a dead worker after a spec edit. Verify the
 // original plan's own revision without granting it new work.
 func (r applyAttempt) checkRecoveryPlan(ctx context.Context, tx *sql.Tx, doc applyDocument) error {
-	plan, err := readVolumePlan(ctx, tx, r.scope.ProjectID, r.scope.EnvironmentID, doc.PlanID)
+	plan, err := readScopedPlan(ctx, tx, r.scope.ProjectID, r.scope.EnvironmentID, doc.PlanID, "service-volumes")
 	if err != nil {
 		return err
 	}

@@ -1,5 +1,5 @@
-// Package cloudrun previews the service actions in an observed OpenTofu plan.
-// It has no credentials, saved plan artifact or apply capability.
+// Package cloudrun previews service actions and checks saved OpenTofu reviews.
+// It has no credentials or apply capability.
 package cloudrun
 
 import (
