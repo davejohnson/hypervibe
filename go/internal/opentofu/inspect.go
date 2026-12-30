@@ -5,7 +5,6 @@ package opentofu
 
 import (
 	"context"
-	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
@@ -30,7 +29,7 @@ var localPassphrase = regexp.MustCompile(`^[A-Za-z0-9_-]{32,}$`)
 // CloudRunInspector borrows the selected local state's passphrase. The
 // profile owner resolves it. Never inherit encryption settings from the shell.
 func (w Workspace) CloudRunInspector(passphrase string) cloudrun.Inspect {
-	return func(ctx context.Context, scope cloudrun.InspectionScope, plan []byte) (jsontext.Value, error) {
+	return func(ctx context.Context, scope cloudrun.InspectionScope, plan []byte) (*cloudrun.Inspection, error) {
 		if !localPassphrase.MatchString(passphrase) {
 			return nil, errors.New("invalid OpenTofu state passphrase")
 		}
@@ -38,7 +37,7 @@ func (w Workspace) CloudRunInspector(passphrase string) cloudrun.Inspect {
 	}
 }
 
-func (w Workspace) inspect(ctx context.Context, scope cloudrun.InspectionScope, plan []byte, passphrase string) (parsed jsontext.Value, err error) {
+func (w Workspace) inspect(ctx context.Context, scope cloudrun.InspectionScope, plan []byte, passphrase string) (parsed *cloudrun.Inspection, err error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}

@@ -31,32 +31,37 @@ func target() cloudrun.InspectionScope {
 }
 
 func TestCloudRunUnknownScaling(t *testing.T) {
-	parsed, err := parseCloudRun(target(), []byte(example))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if bytes.Contains(parsed, []byte("private-")) || bytes.Contains(parsed, []byte("Google sign-in required")) {
-		t.Fatal("sensitive value disclosed")
-	}
-	var result struct {
-		Changes []observation `json:"changes"`
-	}
-	if json.Unmarshal(parsed, &result) != nil || len(result.Changes) != 1 || !result.Changes[0].Sensitive {
-		t.Fatal("missing sensitivity mark")
-	}
-	resources := jsontext.Value(`{"google_cloud_run_v2_service.web":{"kind":"service","actionId":"service:web","name":"web","billable":true,"costAttributes":["template.*.scaling.*.min_instance_count"]}}`)
-	input, err := json.Marshal(map[string]jsontext.Value{"parsed": parsed, "resources": resources})
-	if err != nil {
-		t.Fatal(err)
-	}
-	preview, err := cloudrun.Preview(input)
-	if err != nil || len(preview.Actions) != 1 {
-		t.Fatalf("preview: %v", err)
-	}
-	a := preview.Actions[0]
-	if !a.Billable || !a.RequiresConfirm || !slices.Contains(a.Fields, service+".template.0.scaling") ||
-		!slices.Equal(a.Access, []cloudrun.Access{{Field: service + ".web.iap_enabled", From: "existing access rule", To: "access rule changed, details not reviewed"}}) {
-		t.Fatal("unknown scaling or hidden sign-in change lost")
+	for _, tc := range []struct {
+		name, template string
+		billable       bool
+	}{
+		{"list index", `[{"scaling":true}]`, true},
+		{"numeric map key", `{"0":{"scaling":true}}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			parsed, err := parseCloudRun(target(), []byte(strings.Replace(example, `[{"scaling":true}]`, tc.template, 1)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			raw, err := json.Marshal(parsed)
+			if err != nil || bytes.Contains(raw, []byte("private-")) || bytes.Contains(raw, []byte("Google sign-in required")) {
+				t.Fatal("sensitive value disclosed")
+			}
+			if len(parsed.Changes) != 1 || parsed.Changes[0].Sensitive == nil || !*parsed.Changes[0].Sensitive {
+				t.Fatal("missing sensitivity mark")
+			}
+			preview, err := parsed.Preview(map[string]cloudrun.Resource{
+				service + ".web": {Kind: "service", ID: "service:web", Name: "web", Billable: true, CostAttributes: []string{"template.*.scaling.*.min_instance_count"}},
+			})
+			if err != nil || len(preview.Actions) != 1 {
+				t.Fatalf("preview: %v", err)
+			}
+			a := preview.Actions[0]
+			if a.Billable != tc.billable || !a.RequiresConfirm || !slices.Contains(a.Fields, service+".template.0.scaling") ||
+				!slices.Equal(a.Access, []cloudrun.Access{{Field: service + ".web.iap_enabled", From: "existing access rule", To: "access rule changed, details not reviewed"}}) {
+				t.Fatal("unknown scaling or hidden sign-in change lost")
+			}
+		})
 	}
 }
 
@@ -91,7 +96,7 @@ func TestCloudRunRejectsUnverifiedOutput(t *testing.T) {
 				t.Fatal("invalid test setup")
 			}
 			result, err := parseCloudRun(target(), []byte(raw))
-			if err == nil || len(result) > 0 || strings.Contains(err.Error(), "private-") {
+			if err == nil || result != nil || strings.Contains(err.Error(), "private-") {
 				t.Fatal("unverified output crossed the inspection boundary")
 			}
 		})
@@ -140,7 +145,7 @@ func TestCloudRunInvokerMasks(t *testing.T) {
 	scope := target()
 	scope.Services = map[string]string{invoker + ".web_public": "app"}
 	parsed, err := parseCloudRun(scope, []byte(raw))
-	if err == nil || len(parsed) != 0 {
+	if err == nil || parsed != nil {
 		t.Fatal("masked IAM update passed as a verified public grant")
 	}
 }
