@@ -32,6 +32,7 @@ Check mistakes that span different boundaries.
 | Recovery trusts a completed component that has since changed | Match the saved bindings and read each reviewed identity before continuing | Skip the fresh read and the changed-disk test catches a lookup of the next component |
 | A fresh checkout hides an interrupted create or downgrades a binding | Check the committed export and preserve newer local evidence | Replay an older export over a bound network and an attachment awaiting verification |
 | A retry overwrites an edit to the bindings file | Check the bytes displaced by the atomic exchange | Disable that check and the concurrent edit test loses the user's save |
+| The executor sends a create before its intent reaches the checkout | Verify both stores before dispatch | Skip the intent export in a disposable build and the failed-export test catches the driver call |
 
 The first two cases run against both the packaged runtime and the Go candidate.
 The remaining cases compare volume planning, approvals, reservations and recovery.
@@ -320,6 +321,8 @@ reserved browser approval and a driver scoped to the reviewed provider and
 account. Only tests supply a driver. Go checks the desired mount, native
 service and [local bindings](../../go/internal/state/volume_binding.go).
 It requires a fresh observation of absence before starting a write.
+The local-only executor uses the following transitions. Checkout execution
+also requires a verified export before each handoff.
 
 | Evidence | SQLite state | What can happen next |
 | --- | --- | --- |
@@ -420,6 +423,41 @@ coordinate editors that keep writing to an already open file descriptor.
 The Go CLI and MCP server remain read-only. TypeScript still owns
 repository-backed applies. Go does not commit or publish the file.
 These offline checks do not prove live provider or power-loss recovery.
+
+### Executing a reviewed mount in a checkout
+
+The internal [checkout executor](../../go/internal/state/checkout_execution.go)
+requires a browser-approved reservation and a separately resolved repository,
+commit, account and native target. The committed file and SQLite must
+already agree. It checks every reachable component, dependency and price
+against the review before the first write. The local-only executor continues
+to refuse Git checkouts.
+
+Go holds the directory lock through the attempt. Each SQLite transaction
+checks the run owner and exact receipt history. Provider calls run outside
+the transactions.
+
+| Checkpoint | Condition for advancing |
+| --- | --- |
+| Before dispatch | The intent fits the export, SQLite holds the pending receipt and intent, the file has been verified and the browser approval still matches |
+| Before verification | Both stores hold the acknowledged ID. A cancellation or checkout conflict still leaves the ID in SQLite |
+| Before another step or completion | A fresh observation confirmed the exact ID. SQLite retains the verified binding first. The success receipt commits with the verified export marker |
+| Confirmed refusal | Restore the previous bindings in both stores before recording the failure receipt. An unknown outcome keeps the intent |
+
+An interrupted export leaves the run without a success receipt. After the
+project is idle, sync can finish from the pinned file, the exact output or
+a byte-for-byte reproduction of the immediately preceding checkpoint.
+A pending marker cannot authorize removing a component or changing an ID.
+An unrelated apply may block the export while the original owner saves
+its result locally. Completing the export never repeats the provider call
+or grants permission to reuse the plan.
+
+The [checkout execution tests](../../go/internal/state/checkout_execution_integration_test.go)
+use the shipping browser review, SQLite and bindings reader with synthetic
+provider responses. They cover an interrupted export, lost ownership,
+changed pricing, a concurrent environment, explicit refusal, cancellation
+and subsequent recovery. When the disk is already verified, TypeScript
+proposes only the remaining network change.
 
 ## Check both interfaces
 

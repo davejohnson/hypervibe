@@ -126,6 +126,11 @@ func (c ApplyClaim) executeNext(ctx context.Context, driver VolumeDriver, m *vol
 	}
 	id := action.ExternalID
 	if action.Operation != planner.FinalizeVolume {
+		if c.checkout != nil {
+			if err := step.claim.record(ctx, "", "running", nil, &bindingEdit{publish: true, spec: m.spec}); err != nil {
+				return nil, step.interrupt(ctx, err)
+			}
+		}
 		id, err = step.write(ctx, driver, m, intent, prerequisites)
 		if err != nil {
 			return nil, err
@@ -138,11 +143,26 @@ func (c ApplyClaim) executeNext(ctx context.Context, driver VolumeDriver, m *vol
 	if err != nil {
 		return nil, step.interrupt(ctx, err)
 	}
-	next, err := step.finish(ctx, applySucceeded, bound)
+	next, err := step.complete(ctx, applySucceeded, bound)
 	if err != nil {
 		return nil, step.interrupt(ctx, err)
 	}
 	return next, nil
+}
+
+// A checkout success or confirmed refusal must not release this claim
+// until the verified binding or the restored prior state is on disk.
+func (s *applyStep) complete(ctx context.Context, outcome applyOutcome, edit *bindingEdit) (*ApplyClaim, error) {
+	if s.claim.checkout != nil {
+		if err := s.claim.record(ctx, "", "running", nil, edit); err != nil {
+			return nil, err
+		}
+		if edit.concurrentEdit {
+			return nil, errors.New("environment changed during volume dispatch")
+		}
+		edit = &bindingEdit{publish: true}
+	}
+	return s.finish(ctx, outcome, edit)
 }
 
 func (s applyStep) interrupt(ctx context.Context, cause error) error {
@@ -162,7 +182,7 @@ func (s *applyStep) write(ctx context.Context, driver VolumeDriver, m *volumeMou
 		local, cancel := settlement(ctx)
 		defer cancel()
 		restore := &bindingEdit{before: intent.after, after: intent.before}
-		if _, err := s.finish(local, applyNoEffect, restore); err != nil {
+		if _, err := s.complete(local, applyNoEffect, restore); err != nil {
 			return "", s.interrupt(ctx, err)
 		}
 		return "", errors.Join(errors.New("volume write was not attempted"), ctx.Err())
@@ -178,6 +198,9 @@ func (s *applyStep) write(ctx context.Context, driver VolumeDriver, m *volumeMou
 	edit.spec = ""
 	local, cancel := settlement(ctx)
 	err = s.claim.record(local, "", "running", nil, edit)
+	if err == nil && s.claim.checkout != nil && !edit.concurrentEdit {
+		err = s.claim.record(local, "", "running", nil, &bindingEdit{publish: true})
+	}
 	cancel()
 	if err != nil {
 		return "", s.interrupt(ctx, err)

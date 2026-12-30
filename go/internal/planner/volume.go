@@ -152,15 +152,21 @@ func planVolume(ctx context.Context, action VolumeAction, binding VolumeBinding,
 		return VolumeDecision{}
 	}
 
+	sharedPresent := binding.State == Unbound && shared && live.externalID != "" && live.Confirms(action.Target, live.externalID)
+	if !sharedPresent && !live.Confirms(action.Target, binding.ExternalID) {
+		return VolumeDecision{}
+	}
+	return VolumeDecision{action: bindingAction(action, binding, sharedPresent), observedID: live.externalID}
+}
+
+func bindingAction(action VolumeAction, binding VolumeBinding, sharedPresent bool) VolumeAction {
 	action.ExternalID = binding.ExternalID
 	switch {
-	case binding.State == Unbound && live.Confirms(action.Target, ""):
-		// Only confirmed absence permits the requested operation.
-	case binding.State == Unbound && shared && live.externalID != "" && live.Confirms(action.Target, live.externalID):
+	case sharedPresent:
 		// An existing shared prerequisite grants no ownership.
 		action.Operation = NoopVolume
-	case !live.Confirms(action.Target, binding.ExternalID):
-		return VolumeDecision{}
+	case binding.State == Unbound:
+		// Keep the registered operation for an absent resource.
 	case binding.State == Identified:
 		action.Operation = FinalizeVolume
 		if action.Target.Component == "" {
@@ -174,10 +180,10 @@ func planVolume(ctx context.Context, action VolumeAction, binding VolumeBinding,
 			action.Description = boundComponent
 		}
 	default:
-		return VolumeDecision{}
+		return VolumeAction{}
 	}
 	action.RequiresConfirm = action.Operation != NoopVolume
 	action.DataBearing = action.RequiresConfirm
 	action.Billable = action.Billable && action.RequiresConfirm
-	return VolumeDecision{action: action, observedID: live.externalID}
+	return action
 }
