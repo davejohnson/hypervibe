@@ -44,8 +44,8 @@ import { readEnvironmentBuildLogs } from '../application/environment-build-logs.
 import { boundHostingServices } from '../domain/services/hosting-env.service.js';
 import { CLOUD_RUN_REDIRECT, supportsPrivateCloudRunOidcProbe } from '../domain/services/release-health.js';
 
-function resolveEnvOrThrow(ctx: CommandContext, projectRef: string | undefined, envName: string | undefined) {
-  const project = ctx.resolveProjectOrThrow({ project: projectRef, readOnly: 'existing', bindings: { env: envName } });
+function resolveEnvOrThrow(ctx: CommandContext, projectRef: string | undefined, envName: string | undefined, source: string) {
+  const project = ctx.resolveProjectOrThrow({ project: projectRef, readOnly: 'existing', bindings: { env: envName, cloudPlacement: source === 'build' } });
   const environment = ctx.resolveEnvironmentOrThrow(project, envName);
   const bindings = environment.platformBindings as { provider?: string };
   const provider = detectProviderName(project.defaultPlatform, bindings.provider);
@@ -230,7 +230,7 @@ export function registerHvObservabilityTools(commands: CommandRegistrar, ctx: Co
           deploymentId,
           messageId, recipient, since, until,
         });
-        const { project, environment } = resolveEnvOrThrow(ctx, projectRef, env);
+        const { project, environment } = resolveEnvOrThrow(ctx, projectRef, env, source);
         const environmentSpec = new SpecStore().inspect(project)?.environments[environment.name];
         const bindings = parseStripeBindings(environment);
         const stripeEnvironment = environmentSpec?.payments?.stripe
@@ -258,7 +258,7 @@ export function registerHvObservabilityTools(commands: CommandRegistrar, ctx: Co
         );
       }
 
-      const { project, environment, bindings, provider } = resolveEnvOrThrow(ctx, projectRef, env);
+      const { project, environment, bindings, provider } = resolveEnvOrThrow(ctx, projectRef, env, source);
       let interval: ProviderRuntimeLogsRequest['window'];
       if (source === 'service' && provider === 'cloudrun' && (since !== undefined || until !== undefined)) {
         const instant = z.iso.datetime({ offset: true }).refine(text => !/\.\d{4}/.test(text)).transform(Date.parse);

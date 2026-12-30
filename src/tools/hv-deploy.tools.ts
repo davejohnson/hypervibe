@@ -148,7 +148,7 @@ export function registerHvDeployTools(commands: CommandRegistrar, ctx: CommandCo
     wrapCommandHandler(async ({ project: projectRef, env, cloud, services, envVars, envFile, includeEnvFile, secretRefs, redeployCurrent, resumeRunId, confirm }) => {
       // A plan-based deploy can select a shared provider project or a migration source.
       const project = ctx.resolveProjectOrThrow({ project: projectRef, bindings: {
-        env, independent: site => isEngineManaged(site) || isManualNativeDeploy(site.deploy),
+        env, cloudPlacement: true, independent: site => isEngineManaged(site) || isManualNativeDeploy(site.deploy),
       } });
 
       // Deploys are plan-gated: the spec is the source of truth for what runs.
@@ -429,7 +429,7 @@ export function registerHvDeployTools(commands: CommandRegistrar, ctx: CommandCo
           hint: 'Use toSha for an app release or toRunId for an enrolled manual stateless web service.',
         });
       }
-      const project = ctx.resolveProjectOrThrow({ project: projectRef, readOnly: action === 'preview', bindings: { env } });
+      const project = ctx.resolveProjectOrThrow({ project: projectRef, readOnly: action === 'preview', bindings: { env, cloudPlacement: true } });
       const environment = ctx.resolveEnvironmentOrThrow(project, env);
 
       if (toRunId && !services?.length && !sourceWorkflowRunId && !sourceArtifactId) {

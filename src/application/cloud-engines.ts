@@ -17,6 +17,8 @@ import type { Environment } from '../domain/entities/environment.entity.js';
 import { savedEngineTarget } from '../domain/plan/saved-engine-target.js';
 import type { DnsSpec } from '../domain/spec/dns.schema.js';
 import type { EnvironmentSpec, ProjectSpec } from '../domain/spec/spec.schema.js';
+import { gcpProjectSelection } from '../domain/spec/gcp-environment-defaults.js';
+import { awsAppDatabaseMembers } from '../domain/spec/database-defaults.js';
 import type { CommandContext } from './context.js';
 import type { EngineSecretStore, SecretStoreBlocked } from './engine-secrets.js';
 import type { EngineReleaseResult, InfrastructurePlanResult } from './infrastructure-engine.js';
@@ -81,6 +83,8 @@ export interface CloudEngine {
   id: 'gcp' | 'aws' | 'azure';
   /** `hosting.provider` value this engine serves. */
   hostingProvider: string;
+  /** Other environments whose saved identities select the target of an otherwise independent operation. */
+  bindingDependencies?(spec: ProjectSpec, name: string, records: ReadonlyMap<string, Record<string, unknown>>): string[];
   /**
    * What hv_migrate can move into this cloud: 'full' copies runtime settings and
    * data; 'settings' copies runtime settings only. Absent: not built yet.
@@ -155,6 +159,10 @@ const gcp: CloudEngine = {
   prepareRollback: async (ctx, params) => (await import('./infrastructure-engine.js')).prepareGcpRollback(ctx, params),
   costReview: gcpCostReview,
   id: 'gcp', hostingProvider: 'cloudrun', migration: 'full',
+  bindingDependencies(spec, name, records) {
+    const source = spec.environments[name]?.database?.hostEnvironment ?? gcpProjectSelection(spec, name, key => records.get(key)).source;
+    return source ? [source] : [];
+  },
   readSpend: async context => (await import('./gcp-spend.js')).gcpSpend(context),
   readAlarms: async context => (await import('./environment-spend.js')).gcpAlarms(context),
   readMetrics: async context => (await import('./environment-metrics.js')).gcpMetrics(context),
@@ -188,6 +196,10 @@ const aws: CloudEngine = {
   prepareRollback: async (ctx, params) => (await import('./infrastructure-engine-aws-release.js')).prepareAwsRollback(ctx, params),
   costReview: awsCostReview,
   id: 'aws', hostingProvider: 'aws', migration: 'settings',
+  bindingDependencies(spec, name, records) {
+    const members = awsAppDatabaseMembers(spec, records);
+    return members.includes(name) ? members : [];
+  },
   statelessRestore: {
     currentImage: (environment, spec, service) => {
       const binding = environment.platformBindings.aws as { imageUri?: string; webImageUri?: string } | undefined;

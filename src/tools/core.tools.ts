@@ -1558,7 +1558,7 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
     { project: projectField, env: envField, scope: z.literal('domain-adoption').optional().describe('Check and reverify the saved DNS adoption receipt for the source hostname.') },
     wrapCommandHandler(withSharedRecordNotes(async ({ project: projectRef, env, scope }, sharedNotes, versions) => {
       const project = ctx.resolveProjectOrThrow({ project: projectRef, readOnly: true, bindings: {
-        env, independent: site => !site.edgeDomain && !site.domainTarget && !site.database?.hostEnvironment,
+        env, cloudPlacement: true, independent: site => !site.edgeDomain && !site.domainTarget && !site.database?.hostEnvironment,
       } });
       const specResult = specStore.getForInspection(project);
       if (!specResult) {

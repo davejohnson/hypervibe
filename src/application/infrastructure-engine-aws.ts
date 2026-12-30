@@ -59,7 +59,7 @@ import { ConvergeExecutor, type PlanRunDocument } from '../domain/plan/converge.
 import type { PlanAction } from '../domain/plan/plan.types.js';
 import { engineSegmentOf, type EngineAuthentication, type EngineStateIdentity } from '../domain/ports/infrastructure-engine.port.js';
 import type { ProjectSpec } from '../domain/spec/spec.schema.js';
-import { awsDatabaseServerSettings, boundDatabasePlacement, dedicatedAuroraDefaults, effectiveDatabasePlacement, newServerVersionProblem, sharedDatabaseServerDefaults, unrecordedAwsAzureMajor, unrecordedVersionNote } from '../domain/spec/database-defaults.js';
+import { awsAppDatabaseMembers, awsDatabaseServerSettings, boundDatabasePlacement, dedicatedAuroraDefaults, effectiveDatabasePlacement, newServerVersionProblem, sharedDatabaseServerDefaults, unrecordedAwsAzureMajor, unrecordedVersionNote } from '../domain/spec/database-defaults.js';
 import { hasDedicatedAwsCluster, reviewSharedDatabasePlacements } from './new-database-settings.js';
 import { SpecStore } from '../domain/spec/spec.store.js';
 import { parseGitHubRepoFromRemote } from '../lib/git-remote.js';
@@ -528,17 +528,8 @@ export async function awsSecretStore(ctx: CommandContext, project: Project, envi
   }, key => `arn:aws:ssm:${context.connection.region}:${context.connection.accountId}:parameter${context.parameterPath}${key}`);
 }
 
-/** A saved tenant remains a member even if its database declaration was removed from Git. */
 function awsAppDatabaseEnvironments(ctx: CommandContext, project: Project, spec: ProjectSpec): string[] {
-  const records = new Map(ctx.repos.environments.findByProjectId(project.id).map(record => [record.name, awsBinding(record)]));
-  const members = new Set<string>();
-  for (const [name, binding] of records) {
-    if (!binding.tornDownAt && boundDatabasePlacement('aws', binding) === 'app') members.add(name);
-  }
-  for (const [name, env] of Object.entries(spec.environments)) {
-    if (env.hosting.provider === 'aws' && env.database && effectiveDatabasePlacement(env, records.get(name)) === 'app') members.add(name);
-  }
-  return [...members].sort();
+  return awsAppDatabaseMembers(spec, new Map(ctx.repos.environments.findByProjectId(project.id).map(record => [record.name, record.platformBindings])));
 }
 
 /** Resolve one Aurora version and scaling policy for the server being planned. */

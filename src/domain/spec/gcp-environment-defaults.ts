@@ -6,17 +6,22 @@ import type { ProjectSpec } from './spec.schema.js';
 type EnvironmentBindings = (name: string) => Record<string, unknown> | undefined;
 
 /** Reuse a known project without moving a bound environment. */
-export function gcpEnvironmentProject(spec: ProjectSpec, name: string, bindings: EnvironmentBindings): string | undefined {
+export function gcpProjectSelection(spec: ProjectSpec, name: string, bindings: EnvironmentBindings): { projectId?: string; source?: string } {
   const selected = spec.environments[name];
-  if (selected?.hosting.provider !== 'cloudrun') return;
-  if (selected.hosting.gcpProjectId || selected.database?.hostEnvironment) return selected.hosting.gcpProjectId;
+  if (selected?.hosting.provider !== 'cloudrun') return {};
+  if (selected.hosting.gcpProjectId || selected.database?.hostEnvironment) return { projectId: selected.hosting.gcpProjectId };
   const primary = primaryEnvironment(spec);
-  if (!primary || primary === name || spec.environments[primary]?.hosting.provider !== 'cloudrun') return;
+  if (!primary || primary === name || spec.environments[primary]?.hosting.provider !== 'cloudrun') return {};
   const projectId = recordedGcpProjectId(bindings(primary)) ?? spec.environments[primary].hosting.gcpProjectId;
   const current = bindings(name);
   const existingProject = recordedGcpProjectId(current);
   // An existing unpinned deployment keeps its repository connection, even for the same project.
-  if (!existingProject || (existingProject === projectId && current?.gcpRuntime !== undefined)) return projectId;
+  if (!existingProject || (existingProject === projectId && current?.gcpRuntime !== undefined)) return { projectId, source: primary };
+  return {};
+}
+
+export function gcpEnvironmentProject(spec: ProjectSpec, name: string, bindings: EnvironmentBindings): string | undefined {
+  return gcpProjectSelection(spec, name, bindings).projectId;
 }
 
 export function recordGcpProjectDefaults(spec: ProjectSpec, existing: ReadonlySet<string>, bindings: EnvironmentBindings) {

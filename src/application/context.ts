@@ -1,5 +1,6 @@
 import { SpecStore } from '../domain/spec/spec.store.js';
-import type { EnvironmentSpec } from '../domain/spec/spec.schema.js';
+import type { EnvironmentSpec, ProjectSpec } from '../domain/spec/spec.schema.js';
+import { cloudEngineFor } from './cloud-engines.js';
 import { commandEnvironment } from './command-environment.js';
 import { productionSource } from '../lib/production-source.js';
 import { ProjectRepository } from '../adapters/db/repositories/project.repository.js';
@@ -31,7 +32,12 @@ interface ProjectResolutionOptions {
   /** True verifies recorded state. 'existing' can initialize a checkout. 'identity' only locates a project and its workspace. */
   readOnly?: boolean | 'existing' | 'identity';
   /** Only for commands with a single destination. An omitted name selects the same primary as the command. */
-  bindings?: { env: string | undefined; independent?: (spec: EnvironmentSpec) => boolean; unverified?: Set<string> };
+  bindings?: {
+    env: string | undefined;
+    independent?: (spec: EnvironmentSpec) => boolean;
+    cloudPlacement?: boolean;
+    unverified?: Set<string>;
+  };
 }
 
 export interface Repos {
@@ -82,7 +88,7 @@ export function createCommandContext(): CommandContext {
     audit: new AuditRepository(),
   };
 
-  const firstHostingProvider = (spec: import('../domain/spec/spec.schema.js').ProjectSpec): string => {
+  const firstHostingProvider = (spec: ProjectSpec): string => {
     return Object.values(spec.environments)[0]?.hosting.provider ?? UNCONFIGURED_HOSTING_PROVIDER;
   };
 
@@ -127,7 +133,7 @@ export function createCommandContext(): CommandContext {
     project: Project,
     bindings: NonNullable<ReturnType<typeof readRepoBindingsFile>> | null,
     readOnly: ProjectResolutionOptions['readOnly'] = false,
-    target?: string,
+    targets?: ReadonlySet<string>,
     unverified?: Set<string>
   ): void => {
     if (!bindings) return;
@@ -152,10 +158,12 @@ export function createCommandContext(): CommandContext {
       hint: 'For an active local run, use hv_runs action="progress" with its runId. Check that you are in the checkout that started it. Reconcile the reviewed bindings before inspection.',
     });
     for (const [envName, { platformBindings }] of Object.entries(bindings.document.environments)) {
-      // Health also reports other deployments, but must never query a conflicting address.
-      const other = target !== undefined && target !== envName;
-      if (other && !(readOnly && unverified)) continue;
       const existing = repos.environments.findByProjectAndName(project.id, envName);
+      // Shared state can select the operator for another environment. Always validate changes to it.
+      const other = targets !== undefined && !targets.has(envName)
+        && isDeepStrictEqual(existing?.platformBindings.projectState, platformBindings.projectState);
+      // Health also reports other deployments, but must never query a conflicting address.
+      if (other && !(readOnly && unverified)) continue;
       if (!existing) {
         if (other) {
           unverified?.add(envName);
@@ -275,18 +283,28 @@ export function createCommandContext(): CommandContext {
       const setup = spec?.project === project.name ? spec : undefined;
       const name = scope && (scope.env?.trim() || (setup && commandEnvironment(setup)));
       const selected = name && setup?.environments[name];
-      const target = !scope?.independent || (selected && scope.independent(selected)) ? name : undefined;
+      const targets = name && (!scope?.independent || (selected && scope.independent(selected))) ? new Set([name]) : undefined;
+      if (scope?.cloudPlacement && targets && name && setup && bindings) {
+        const dependencies = cloudEngineFor(setup, name)?.bindingDependencies;
+        if (dependencies) {
+          // A changed record can add or remove a dependency. Check both sides before accepting either.
+          const records = new Map(repos.environments.findByProjectId(project.id).map(env => [env.name, env.platformBindings]));
+          for (const key of dependencies(setup, name, records)) targets.add(key);
+          for (const [key, value] of Object.entries(bindings.document.environments)) records.set(key, value.platformBindings);
+          for (const key of dependencies(setup, name, records)) targets.add(key);
+        }
+      }
       if (spec?.project === project.name && !project.gitRemoteUrl && !readOnly && origin && repositoryIdentity(origin)) {
         const id = project.id;
         return getDb().transaction(() => {
           const latest = repos.projects.findById(id)!;
           requireCheckoutOwner(origin, latest.gitRemoteUrl, spec.gitRemoteUrl);
           const owner = latest.gitRemoteUrl ? latest : repos.projects.update(id, { gitRemoteUrl: origin })!;
-          hydrateRepoBindings(owner, bindings, false, target);
+          hydrateRepoBindings(owner, bindings, false, targets);
           return owner;
         }).immediate();
       }
-      hydrateRepoBindings(project, bindings, readOnly, target, scope?.unverified);
+      hydrateRepoBindings(project, bindings, readOnly, targets, scope?.unverified);
     }
     return project;
   };
