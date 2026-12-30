@@ -1,6 +1,6 @@
 //go:build integration
 
-package state_test
+package state
 
 import (
 	"bytes"
@@ -10,8 +10,6 @@ import (
 	"os/exec"
 	"testing"
 	"time"
-
-	"github.com/davejohnson/hypervibe/go/internal/state"
 )
 
 func (f *applyFixture) checkSteps(t *testing.T, id, status string, interrupted bool, events ...string) {
@@ -24,7 +22,7 @@ func (f *applyFixture) checkSteps(t *testing.T, id, status string, interrupted b
 	// Closing a raw snapshot file in the writer process releases SQLite's
 	// POSIX locks. Inspect from a separate process just like the Go CLI.
 	output := f.worker(t, "inspect", id, 0)
-	var run state.Run
+	var run Run
 	if err := json.NewDecoder(bytes.NewReader(output)).Decode(&run); err != nil {
 		t.Fatalf("read Go run history: %v", err)
 	}
@@ -47,12 +45,12 @@ const (
 	startNetwork = "volume:web:network pending"
 )
 
-func finishDisk(t *testing.T, first state.ApplyStep) *state.ApplyClaim {
+func finishDisk(t *testing.T, first applyStep) *ApplyClaim {
 	t.Helper()
-	if first.Action().ID != "volume:web:filesystem" {
+	if first.action.ID != "volume:web:filesystem" {
 		t.Fatal("wrong first change")
 	}
-	next, err := first.Finish(t.Context(), state.ApplySucceeded)
+	next, err := first.finish(t.Context(), applySucceeded, nil)
 	if err != nil || next == nil {
 		t.Fatalf("missing second change: %v", err)
 	}
@@ -60,7 +58,7 @@ func finishDisk(t *testing.T, first state.ApplyStep) *state.ApplyClaim {
 }
 
 func TestApplyReceiptOrder(t *testing.T) {
-	for _, outcome := range []state.ApplyOutcome{state.ApplySucceeded, state.ApplyNoEffect} {
+	for _, outcome := range []applyOutcome{applySucceeded, applyNoEffect} {
 		t.Run(string(outcome), func(t *testing.T) {
 			f := newApplyFixture(t)
 			approved := f.approved(t, f.Staged)
@@ -69,25 +67,25 @@ func TestApplyReceiptOrder(t *testing.T) {
 			if err := claim.Abort(t.Context()); err == nil {
 				t.Fatal("old claim released a pending step")
 			}
-			if next, err := first.Finish(t.Context(), ""); err == nil || next != nil {
+			if next, err := first.finish(t.Context(), "", nil); err == nil || next != nil {
 				t.Fatal("empty result released a step")
 			}
 			next := finishDisk(t, first)
-			if again, err := claim.Begin(t.Context()); err == nil || again.Action().ID != "" {
+			if again, err := claim.begin(t.Context(), nil); err == nil || again.action.ID != "" {
 				t.Fatal("restarted a completed change")
 			}
 			second := beginStep(t, *next)
-			if second.Action().ID != "volume:web:network" {
+			if second.action.ID != "volume:web:network" {
 				t.Fatal("wrong second change")
 			}
-			for _, late := range []state.ApplyOutcome{state.ApplyNoEffect, state.ApplySucceeded, state.ApplyInterrupted} {
-				if duplicate, err := first.Finish(t.Context(), late); err == nil || duplicate != nil {
+			for _, late := range []applyOutcome{applyNoEffect, applySucceeded, applyInterrupted} {
+				if duplicate, err := first.finish(t.Context(), late, nil); err == nil || duplicate != nil {
 					t.Fatalf("late %s changed an active sibling", late)
 				}
 			}
 			finishLast(t, second, outcome)
 			status, last, reason := "succeeded", "success", "already_applied"
-			if outcome == state.ApplyNoEffect {
+			if outcome == applyNoEffect {
 				status, last, reason = "pending", "failure", "outcome_unknown"
 			}
 			f.checkSteps(t, claim.ID(), status, false, startDisk, endDisk, startNetwork, "volume:web:network "+last)
@@ -114,7 +112,7 @@ func TestApplyBeginRequiresStoredIntent(t *testing.T) {
 			if _, err := f.db.Exec(mutation); err != nil {
 				t.Fatal(err)
 			}
-			if step, err := claim.Begin(t.Context()); err == nil || step.Action().ID != "" {
+			if step, err := claim.begin(t.Context(), nil); err == nil || step.action.ID != "" {
 				t.Fatal("unverified intent authorized work")
 			}
 			var untouched bool
@@ -177,7 +175,7 @@ func TestApplyWorker(t *testing.T) {
 			t.Fatal("expected disposable worker directory")
 		}
 		if point == "inspect" {
-			run, err := state.NewReader().Run(t.Context(), "test-app", "staging", os.Getenv("HV_TEST_RUN"))
+			run, err := NewReader().Run(t.Context(), "test-app", "staging", os.Getenv("HV_TEST_RUN"))
 			if err != nil || run == nil {
 				t.Fatalf("inspect run: %v", err)
 			}
@@ -187,13 +185,16 @@ func TestApplyWorker(t *testing.T) {
 			return
 		}
 		f.dir = dir
+		if point == "during write" || point == "before verification" {
+			f.exitDuringExecution(t, point)
+		}
 		f.db = f.open(t)
 		claim := claimApply(t, f.db, f.approved(t, f.Staged))
 		next := finishDisk(t, beginStep(t, claim))
 		if point != "first result" {
 			second := beginStep(t, *next)
 			if point == "last result" {
-				finishLast(t, second, state.ApplySucceeded)
+				finishLast(t, second, applySucceeded)
 			}
 		}
 		// Exit without running any cleanup, including SQLite close.
@@ -290,7 +291,7 @@ func TestApplyRejectsLostPendingReceipt(t *testing.T) {
 	if _, err := f.db.Exec("UPDATE runs SET receipts = json_set(receipts,'$[0].step','volume:other') WHERE id = ?", claim.ID()); err != nil {
 		t.Fatal(err)
 	}
-	if next, err := step.Finish(t.Context(), state.ApplySucceeded); err == nil || next != nil {
+	if next, err := step.finish(t.Context(), applySucceeded, nil); err == nil || next != nil {
 		t.Fatal("a mismatched receipt allowed completion")
 	}
 	requireConflict(t, f.db, approved, "plan_in_progress", claim.ID())
@@ -305,7 +306,7 @@ func TestApplyTruncatedHistoryCannotReviveAClaim(t *testing.T) {
 	if _, err := f.db.Exec("UPDATE runs SET receipts = '[]' WHERE id = ?", claim.ID()); err != nil {
 		t.Fatal(err)
 	}
-	if step, err := copy.Begin(t.Context()); err == nil || step.Action().ID != "" {
+	if step, err := copy.begin(t.Context(), nil); err == nil || step.action.ID != "" {
 		t.Fatal("deleted receipt revived the old claim")
 	}
 	if copy.Abort(t.Context()) == nil {
@@ -330,7 +331,7 @@ func TestApplyEarlierTypeScriptSuccessBlocksReplay(t *testing.T) {
 func TestApplyTypeScriptCanRetryAfterNoEffect(t *testing.T) {
 	f := newApplyFixture(t)
 	claim := claimApply(t, f.db, f.approved(t, f.First))
-	finishLast(t, beginStep(t, claim), state.ApplyNoEffect)
+	finishLast(t, beginStep(t, claim), applyNoEffect)
 	f.checkSteps(t, claim.ID(), "failed", false, "volume:web pending", "volume:web failure")
 	var retry struct{ Reason, ID string }
 	f.typescript(t, map[string]string{"operation": "reserve", "id": f.First}, &retry)
@@ -367,7 +368,7 @@ func TestApplyRecoveryAfterSpecChange(t *testing.T) {
 	if _, err := f.db.Exec("UPDATE runs SET plan = json_set(plan, '$.specRevision', 2) WHERE id = ?", f.Second); err != nil {
 		t.Fatal(err)
 	}
-	if stale, err := state.ReserveVolumeApply(t.Context(), f.db, f.approved(t, f.Staged)); err == nil || stale.ID() != "" {
+	if stale, err := ReserveVolumeApply(t.Context(), f.db, f.approved(t, f.Staged)); err == nil || stale.ID() != "" {
 		t.Fatal("stale plan got work")
 	}
 	current := f.approved(t, f.Second)
@@ -385,7 +386,7 @@ func TestApplyUnresolvedIntentBlocksBothRuntimes(t *testing.T) {
 			f := newApplyFixture(t)
 			approved := f.approved(t, f.Staged)
 			claim := claimApply(t, f.db, approved)
-			finishLast(t, beginStep(t, claim), state.ApplyNoEffect)
+			finishLast(t, beginStep(t, claim), applyNoEffect)
 			mutation := "json_set(receipts, '$[1].step', 'volume:web:network')"
 			if scenario == "duplicate intent" {
 				mutation = "json_array(receipts -> 0, receipts -> 0, receipts -> 1)"

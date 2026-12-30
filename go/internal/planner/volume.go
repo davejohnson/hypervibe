@@ -55,6 +55,18 @@ func (t VolumeTarget) Present(externalID string, status VolumeStatus) VolumeObse
 	return VolumeObservation{target: t, externalID: externalID, ready: ready}
 }
 
+// Confirms requires positive absence for an empty ID and a ready attachment
+// for a retained ID. An unknown observation proves neither.
+func (v VolumeObservation) Confirms(target VolumeTarget, externalID string) bool {
+	if v.target != target {
+		return false
+	}
+	if externalID == "" {
+		return v.absent
+	}
+	return v.ready && v.externalID == externalID && strings.TrimSpace(externalID) != ""
+}
+
 type VolumeOperation string
 
 const (
@@ -68,6 +80,7 @@ const (
 // acknowledged identity locally and must never issue another provider create.
 type VolumeAction struct {
 	ID              string
+	ServiceName     string
 	Description     string
 	Target          VolumeTarget
 	ExternalID      string
@@ -126,7 +139,7 @@ func PlanVolume(ctx context.Context, name string, target VolumeTarget, binding V
 	if !target.validMount(name) || !binding.validFor(target) || binding.State == Creating {
 		return VolumePlan{steps: []ComponentDecision{step}}
 	}
-	step.Decision = planVolume(ctx, VolumeAction{ID: id, Target: target, Operation: CreateVolume, Billable: true}, binding, false, observe)
+	step.Decision = planVolume(ctx, VolumeAction{ID: id, ServiceName: name, Target: target, Operation: CreateVolume, Billable: true}, binding, false, observe)
 	return VolumePlan{steps: []ComponentDecision{step}}
 }
 
@@ -135,20 +148,18 @@ func planVolume(ctx context.Context, action VolumeAction, binding VolumeBinding,
 		return VolumeDecision{}
 	}
 	live, err := observe(ctx, action.Target, binding.ExternalID)
-	if err != nil || ctx.Err() != nil || live.target != action.Target || binding.State == Creating {
+	if err != nil || ctx.Err() != nil || binding.State == Creating {
 		return VolumeDecision{}
 	}
 
 	action.ExternalID = binding.ExternalID
 	switch {
-	case live.absent && binding.State == Unbound:
+	case binding.State == Unbound && live.Confirms(action.Target, ""):
 		// Only confirmed absence permits the requested operation.
-	case !live.ready || strings.TrimSpace(live.externalID) == "":
-		return VolumeDecision{}
-	case binding.State == Unbound && shared:
+	case binding.State == Unbound && shared && live.externalID != "" && live.Confirms(action.Target, live.externalID):
 		// An existing shared prerequisite grants no ownership.
 		action.Operation = NoopVolume
-	case live.externalID != binding.ExternalID:
+	case !live.Confirms(action.Target, binding.ExternalID):
 		return VolumeDecision{}
 	case binding.State == Identified:
 		action.Operation = FinalizeVolume

@@ -10,13 +10,13 @@ import (
 func TestApplyNoAuthorityFromZeroValues(t *testing.T) {
 	ctx := t.Context()
 	var claim ApplyClaim
-	if step, err := claim.Begin(ctx); err == nil || step.Action().ID != "" {
+	if step, err := claim.begin(ctx, nil); err == nil || step.action.ID != "" {
 		t.Fatal("missing claim authorized work")
 	}
 	if err := claim.Abort(ctx); err == nil {
 		t.Fatal("missing claim accepted a stop")
 	}
-	if next, err := (ApplyStep{}).Finish(ctx, ApplySucceeded); err == nil || next != nil {
+	if next, err := (applyStep{}).finish(ctx, applySucceeded, nil); err == nil || next != nil {
 		t.Fatal("missing step accepted a result")
 	}
 	invented := ApplyConflict{Reason: "plan_in_progress", RunID: "guessed"}

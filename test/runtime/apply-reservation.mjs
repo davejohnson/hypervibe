@@ -8,7 +8,7 @@ import { ProjectRepository } from '../../.build/runtime-source/adapters/db/repos
 import { EnvironmentRepository } from '../../.build/runtime-source/adapters/db/repositories/environment.repository.js';
 import { ProjectSpecRepository } from '../../.build/runtime-source/adapters/db/repositories/spec.repository.js';
 import { RunRepository } from '../../.build/runtime-source/adapters/db/repositories/run.repository.js';
-import { planServiceVolumes } from '../../.build/runtime-source/domain/services/service-volume.service.js';
+import { parseServiceVolumeBindings, planServiceVolumes } from '../../.build/runtime-source/domain/services/service-volume.service.js';
 
 const input = JSON.parse(readFileSync(0, 'utf8'));
 assert.equal(process.env.HOME, process.cwd());
@@ -19,10 +19,13 @@ assert.ok(input.operation === 'seed' ? !files.length : files.includes('hypervibe
 function seed(runs) {
   const projectId = new ProjectRepository().create({ name: 'test-app' }).id;
   const environments = new EnvironmentRepository();
-  const environmentId = environments.importRecorded({ projectId, name: 'staging' }).id;
-  const other = environments.importRecorded({ projectId, name: 'other' }).id;
   const provider = 'fixture';
   const service = input.review === 'redacted' ? 'github_pat_example' : 'web';
+  const environmentId = environments.importRecorded({ projectId, name: 'staging', platformBindings: {
+    provider, projectId: 'native-project', environmentId: 'staging',
+    services: { [service]: { serviceId: 'service-1', untouched: 1 } }, unrelated: { keep: true },
+  } }).id;
+  const other = environments.importRecorded({ projectId, name: 'other' }).id;
   const environmentSpec = { hosting: { provider }, services: { [service]: { workloadKind: 'web', volume: { mountPath: '/data' } } } };
   new ProjectSpecRepository().insert(projectId, 1, { environments: { staging: environmentSpec, other: environmentSpec } });
   function plan(environmentId, name, staged = false) {
@@ -58,7 +61,7 @@ async function approve(runs, fixture) {
   const { LocalReviewCatalog } = await import('../../.build/runtime-source/adapters/storage/local-review-catalog.js');
   const { browserApprovedRunActions } = await import('../../.build/runtime-source/application/browser-approved-run.js');
   const catalog = new LocalReviewCatalog();
-  for (const id of [fixture.first, fixture.staged]) {
+  for (const id of fixture.staged ? [fixture.first, fixture.staged] : [fixture.first]) {
     const item = catalog.get(id);
     assert.equal(item.status, 'Awaiting approval');
     catalog.approve(id, item.approval.digest);
@@ -70,6 +73,36 @@ async function approve(runs, fixture) {
     }
     assert.deepEqual(confirmed, run.plan.actions.map(action => action.id));
   }
+}
+
+function bindings(runs) {
+  const environment = new EnvironmentRepository().findById(input.environmentId);
+  const saved = parseServiceVolumeBindings(environment);
+  assert.ok(saved);
+  const { unrelated, services } = environment.platformBindings;
+  assert.deepEqual(unrelated, { keep: true });
+  assert.deepEqual(services, { web: { serviceId: 'service-1', untouched: 1 } });
+  const web = saved.web;
+  if (!web || web.state === 'staged') return { web };
+
+  const { projectId, environmentId, plan } = runs.findById(input.id);
+  assert.equal(environment.id, environmentId);
+  const { target } = plan.actions[0].metadata;
+  assert.deepEqual(web.target, target);
+  const observation = web.externalId
+    ? { state: 'present', externalId: web.externalId, pendingDeletion: false }
+    : { state: 'absent' };
+  const observed = { serviceVolumes: { web: { provider: 'fixture', target, observation } } };
+  const environmentSpec = { hosting: { provider: 'fixture' }, services: { web: { volume: { mountPath: '/data' } } } };
+  const { actions: [action] } = planServiceVolumes({ environment, environmentSpec, observed });
+  if (input.recover) {
+    assert.equal(action.metadata.operation, 'serviceVolumeFinalize');
+    assert.equal(action.verified, true);
+    const first = runs.create({ projectId, environmentId, type: 'plan', plan: { ...plan, actions: [action] } }).id;
+    runs.updateStatus(first, 'succeeded');
+    return { web, first, projectId };
+  }
+  return { web, next: action.verified ? action.type : 'blocked' };
 }
 
 function inspect(runs) {
@@ -100,10 +133,10 @@ function reserve(runs) {
 try {
   initializeDatabase();
   const runs = new RunRepository();
-  const operations = { seed, reserve, inspect };
+  const operations = { seed, reserve, inspect, bindings };
   assert.ok(Object.hasOwn(operations, input.operation));
   const result = operations[input.operation](runs);
-  if (input.operation === 'seed' && input.review) await approve(runs, result);
+  if ((input.operation === 'seed' && input.review) || (input.operation === 'bindings' && input.recover)) await approve(runs, result);
   process.stdout.write(JSON.stringify(result));
 } finally {
   SqliteAdapter.resetInstance();
