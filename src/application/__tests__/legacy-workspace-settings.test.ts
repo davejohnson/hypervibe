@@ -226,7 +226,7 @@ it('can read logs on a fresh checkout and preserves the recorded bindings on lat
     environments: { staging: { platformBindings: { provider: 'aws', environmentId: region } } } });
   writeFileSync(bindingsFile, JSON.stringify(bindings('us-east-1')));
   const input = { env: 'staging', source: 'stripe-webhooks' };
-  expect(await call('hv_logs', input)).toMatchObject({ ok: false, error: { code: 'MISSING_CONNECTION' } });
+  expect(await call('hv_logs', input)).toMatchObject({ ok: false, error: { code: 'UNSUPPORTED' } });
   const project = ctx.repos.projects.findByName('site')!;
   const saved = ctx.repos.environments.findByProjectAndName(project.id, 'staging')!;
   expect(saved.platformBindings).toMatchObject({ environmentId: 'us-east-1' });
@@ -271,7 +271,7 @@ it('keeps a conflicting preview out of independent site operations and out of pr
   expect.soft(adapter.mock.calls.map(call => call[3]?.environment?.name)).toEqual(['staging']);
   expect.soft(http).toHaveBeenCalledTimes(1);
   expect.soft(await call('hv_status')).toMatchObject({ ok: true, data: { environment: 'staging' } });
-  expect.soft(await call('hv_logs', { env: 'staging', source: 'stripe-webhooks' })).toMatchObject({ ok: false, error: { code: 'MISSING_CONNECTION' } });
+  expect.soft(await call('hv_logs', { env: 'staging', source: 'stripe-webhooks' })).toMatchObject({ ok: false, error: { code: 'UNSUPPORTED' } });
   expect.soft(await call('hv_deploy', { env: 'staging' })).toMatchObject({ ok: false, error: { message: expect.stringContaining('no AWS access') } });
   expect(await call('hv_plan', { env: 'staging' })).toMatchObject({ ok: false, error: { message: expect.stringMatching(/bindings differ/i) } });
   expect(preview()).toEqual(original);
@@ -355,7 +355,7 @@ it.each(['aws', 'cloudrun'])('checks %s placement dependencies without importing
   expect(status, JSON.stringify(status.error)).toMatchObject({ ok: true });
   save(replacement, 'us-west-2');
   expect.soft(await call('hv_logs', { env: 'staging', source: 'stripe-webhooks' })).toMatchObject({
-    ok: false, error: { code: 'MISSING_CONNECTION' },
+    ok: false, error: { code: 'UNSUPPORTED' },
   });
   for (const command of ['hv_deploy', 'hv_rollback']) {
     expect.soft(await call(command, { env: 'staging' })).toMatchObject({ ok: false,

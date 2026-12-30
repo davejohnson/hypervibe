@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { StripeAdapter, StripeApiError } from './stripe.adapter.js';
+import { StripeAdapter, StripeApiError } from '../src/stripe.adapter.js';
 
 function adapter(): StripeAdapter {
   const stripe = new StripeAdapter();

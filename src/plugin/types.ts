@@ -53,6 +53,10 @@ export interface HypervibePluginSdk {
   redactSensitiveString?: (value: string) => string;
   /** Shared host-owned exact-value redactor for scrubbing live credentials from messages/payloads. */
   redactExactValues?: <T>(value: T, secrets: Iterable<string>) => T;
+  /** Current workspace directory (respects MCP workspace roots when active). */
+  primaryWorkspaceDirectory?: () => string;
+  /** Shared `.env` file parser for secret-manager and local-credential plugins. */
+  parseEnvFile?: (filePath: string) => Record<string, string>;
 }
 
 export type HypervibePluginExport = HypervibePlugin | ((sdk: HypervibePluginSdk) => HypervibePlugin);

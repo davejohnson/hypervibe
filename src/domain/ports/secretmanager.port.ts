@@ -2,7 +2,6 @@ import { z } from 'zod';
 
 export const SECRET_MANAGER_PROVIDERS = [
   'aws-secrets',
-  'stripe-projects',
 ] as const;
 
 export type BuiltinSecretManagerProvider = (typeof SECRET_MANAGER_PROVIDERS)[number];
@@ -145,10 +144,4 @@ export const AwsSecretsCredentialsSchema = z.object({
   }
 });
 
-/** Stripe Projects uses the authenticated local Stripe CLI session. */
-export const StripeProjectsCredentialsSchema = z.object({
-  authMode: z.literal('default').default('default'),
-}).strict();
-
 export type AwsSecretsCredentials = z.infer<typeof AwsSecretsCredentialsSchema>;
-export type StripeProjectsCredentials = z.infer<typeof StripeProjectsCredentialsSchema>;

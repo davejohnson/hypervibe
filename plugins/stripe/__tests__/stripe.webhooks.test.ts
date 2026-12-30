@@ -1,6 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { StripeAdapter } from './stripe.adapter.js';
-import { stripeWebhookCreationKey } from '../../../domain/services/stripe-env.service.js';
+import { StripeAdapter } from '../src/stripe.adapter.js';
 
 // #331: Stripe lists are paged (has_more + starting_after). One page is not the account.
 // #372: Stripe replays the original response for a repeated Idempotency-Key, which is how a
@@ -33,17 +32,5 @@ describe('Stripe webhook endpoints', () => {
     vi.stubGlobal('fetch', vi.fn(async (_input: string | URL, init: RequestInit) => { headers.push(init.headers as Record<string, string>); return Response.json({ ...endpoint(1), secret: 'whsec_example' }); }));
     await connected().createWebhookEndpoint('sandbox', 'https://app.example/hook/1', ['invoice.paid'], { idempotencyKey: 'hv-webhook-abc' });
     expect(headers[0]!['Idempotency-Key']).toBe('hv-webhook-abc');
-  });
-});
-
-describe('webhook creation key', () => {
-  const intent = { environmentId: 'env-1', name: 'billing', url: 'https://app.example/hook', events: ['invoice.paid', 'charge.failed'], replaces: undefined as string | undefined };
-  it('is the same for a retry of the same creation, whatever the event order', () => {
-    expect(stripeWebhookCreationKey(intent)).toBe(stripeWebhookCreationKey({ ...intent, events: ['charge.failed', 'invoice.paid'] }));
-    expect(stripeWebhookCreationKey(intent)).toMatch(/^hv-webhook-[0-9a-f]{32}$/);
-  });
-  it('differs for a different endpoint, environment or replacement', () => {
-    const keys = new Set([intent, { ...intent, url: 'https://app.example/other' }, { ...intent, environmentId: 'env-2' }, { ...intent, replaces: 'we_old' }, { ...intent, events: ['invoice.paid'] }].map(stripeWebhookCreationKey));
-    expect(keys.size).toBe(5);
   });
 });

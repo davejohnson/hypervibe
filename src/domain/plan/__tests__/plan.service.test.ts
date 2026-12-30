@@ -6,6 +6,11 @@ import {
   registerCloudflarePluginForTest,
   unregisterCloudflarePluginForTest,
 } from '../../../test/cloudflare-plugin-fixture.js';
+import {
+  registerStripePluginForTest,
+  unregisterStripePluginForTest,
+  type StripePluginModule,
+} from '../../../test/stripe-plugin-fixture.js';
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import path from 'path';
@@ -57,7 +62,6 @@ import {
   workflowFilesContentHash,
 } from '../../services/ci-deploy.service.js';
 import { environmentDeploymentContractHash } from '../../services/deployment-contract.service.js';
-import { StripeAdapter } from '../../../adapters/providers/stripe/stripe.adapter.js';
 import { executePlanApply } from '../../../application/apply-plan.js';
 import { createToolContext } from '../../../application/context.js';
 import * as environmentMaintenanceService from '../../services/environment-maintenance.service.js';
@@ -97,6 +101,7 @@ providerRegistry.register({
 
 
 let project: Project;
+let stripePlugin: StripePluginModule;
 
 function sha256(value: string): string {
   return createHash('sha256').update(value, 'utf8').digest('hex');
@@ -238,6 +243,7 @@ beforeEach(async () => {
   const dir = mkdtempSync(path.join(tmpdir(), 'hypervibe-plan-'));
   SqliteAdapter.getInstance(path.join(dir, 'test.db')).migrate();
   await registerCloudflarePluginForTest();
+  stripePlugin = await registerStripePluginForTest();
   project = new ProjectRepository().create({ name: 'plan-test', defaultPlatform: 'railway' });
   vi.spyOn(GitHubAdapter.prototype, 'getRepository').mockResolvedValue({ default_branch: 'main' });
   vi.spyOn(GitHubAdapter.prototype, 'listEnvironmentSecrets').mockResolvedValue([
@@ -261,6 +267,7 @@ beforeEach(async () => {
 
 afterEach(() => {
   unregisterCloudflarePluginForTest();
+  unregisterStripePluginForTest();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
@@ -713,7 +720,7 @@ describe('PlanService.plan', () => {
       partial: false,
       warnings: [],
     });
-    vi.spyOn(StripeAdapter.prototype, 'listProducts').mockResolvedValue([{
+    vi.spyOn(stripePlugin.StripeAdapter.prototype, 'listProducts').mockResolvedValue([{
       id: 'prod_starter',
       name: 'Invoice Perfect Starter',
       description: null,
@@ -722,7 +729,7 @@ describe('PlanService.plan', () => {
       created: 1,
       updated: 1,
     }]);
-    vi.spyOn(StripeAdapter.prototype, 'listPrices').mockResolvedValue([{
+    vi.spyOn(stripePlugin.StripeAdapter.prototype, 'listPrices').mockResolvedValue([{
       id: 'price_starter_month',
       product: 'prod_starter',
       active: true,
@@ -862,9 +869,9 @@ describe('PlanService.plan', () => {
     });
     await mockProtectedRailwayDatabase({ provider: 'railway', primaryExternalId: 'db-1',
       providerScope: { projectId: 'rp-1', environmentId: 're-1' }, resourceIdentity: { volumeId: 'db-volume', volumeInstanceId: 'db-volume-instance' } });
-    vi.spyOn(StripeAdapter.prototype, 'listProducts').mockResolvedValue([]);
-    vi.spyOn(StripeAdapter.prototype, 'listPrices').mockResolvedValue([]);
-    vi.spyOn(StripeAdapter.prototype, 'listWebhookEndpoints').mockResolvedValue([]);
+    vi.spyOn(stripePlugin.StripeAdapter.prototype, 'listProducts').mockResolvedValue([]);
+    vi.spyOn(stripePlugin.StripeAdapter.prototype, 'listPrices').mockResolvedValue([]);
+    vi.spyOn(stripePlugin.StripeAdapter.prototype, 'listWebhookEndpoints').mockResolvedValue([]);
     const { workflow, binding } = railwayWorkflowFixture(project, 'staging');
     new EnvironmentRepository().updatePlatformBindings(environment.id, {
       ci: {
@@ -1004,7 +1011,7 @@ describe('PlanService.plan', () => {
       partial: false,
       warnings: [],
     });
-    vi.spyOn(StripeAdapter.prototype, 'listWebhookEndpoints').mockResolvedValue([endpoint]);
+    vi.spyOn(stripePlugin.StripeAdapter.prototype, 'listWebhookEndpoints').mockResolvedValue([endpoint]);
 
     const result = await new PlanService().plan(project, 'staging');
     expect(result).not.toHaveProperty('error');

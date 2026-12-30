@@ -2,7 +2,10 @@ import { ConnectionRepository } from '../../adapters/db/repositories/connection.
 import { ProjectRepository } from '../../adapters/db/repositories/project.repository.js';
 import { getSecretStore } from '../../adapters/secrets/secret-store.js';
 import { parseSecretRef, type ISecretManagerAdapter } from '../ports/secretmanager.port.js';
-import { missingOptionalProviderPlugin } from '../registry/optional-provider-plugins.js';
+import {
+  missingOptionalProviderPlugin,
+  missingOptionalSecretRefPlugin,
+} from '../registry/optional-provider-plugins.js';
 import { secretManagerRegistry } from '../registry/secretmanager.registry.js';
 import { formatConnectionGuidance } from './connection-guidance.js';
 import { getProjectScopeHints } from './project-scope.js';
@@ -21,10 +24,10 @@ export class SecretResolver {
   ): Promise<{ value: string; version?: string } | { error: string }> {
     const ref = parseSecretRef(secretRef);
     if (!ref) {
-      const schemeMatch = secretRef.trim().match(/^([a-z][a-z0-9-]*):\/\//i);
-      const missingPlugin = schemeMatch
-        ? missingOptionalProviderPlugin(schemeMatch[1]!, (name) => `Resolving ${name} secrets`)
-        : undefined;
+      const missingPlugin = missingOptionalSecretRefPlugin(
+        secretRef,
+        (name) => `Resolving ${name} secrets`
+      );
       if (missingPlugin) return { error: missingPlugin.message };
       return { error: 'Invalid or unsupported secret reference' };
     }

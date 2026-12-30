@@ -134,16 +134,25 @@ try {
     assert(!JSON.stringify(github).includes('github.com/settings/'), 'GitHub setup must not offer a key form');
 
     const result = await client.callTool({ name: 'hv_connections', arguments: {
-      provider: 'stripe', action: 'describe',
+      provider: 'cloudsql', action: 'describe',
     } });
     assert.equal(result.structuredContent?.ok, true);
     const setup = result.structuredContent?.data?.connectionSetup;
     assert(setup, 'Missing contextual connection setup');
     const form = new URL(setup.recommendedSetupUrl);
-    assert.equal(form.origin, 'https://dashboard.stripe.com');
-    assert.equal(form.pathname, '/apikeys');
+    assert.equal(form.origin, 'https://console.cloud.google.com');
+    assert.equal(form.pathname, '/iam-admin/serviceaccounts');
     assert(setup.setupDocsUrl?.startsWith('https://'), 'Missing setupDocsUrl');
     assert(JSON.stringify(result.content).includes(form.href), 'Human output dropped the prepared form URL');
+
+    // Stripe is opt-in via @hypervibe/plugin-stripe; absent plugin fails closed with install guidance.
+    const stripe = await client.callTool({ name: 'hv_connections', arguments: {
+      provider: 'stripe', action: 'describe',
+    } });
+    assert.equal(stripe.structuredContent?.ok, false);
+    assert.equal(stripe.structuredContent?.error?.code, 'UNSUPPORTED');
+    assert.equal(stripe.structuredContent?.error?.details?.pluginMissing, true);
+    assert.equal(stripe.structuredContent?.error?.details?.package, '@hypervibe/plugin-stripe');
 
     // Cloudflare is opt-in via @hypervibe/plugin-cloudflare; absent plugin fails closed with install guidance.
     const cf = await client.callTool({ name: 'hv_connections', arguments: {

@@ -23,6 +23,10 @@ import {
   registerSendGridPluginForTest,
   unregisterSendGridPluginForTest,
 } from '../../test/sendgrid-plugin-fixture.js';
+import {
+  registerStripePluginForTest,
+  unregisterStripePluginForTest,
+} from '../../test/stripe-plugin-fixture.js';
 
 let directory: string;
 beforeEach(async () => {
@@ -31,8 +35,9 @@ beforeEach(async () => {
   SqliteAdapter.resetInstance(); SecretStore.resetInstance(); SqliteAdapter.getInstance(join(directory, 'data.sqlite')).migrate();
   await registerCloudflarePluginForTest();
   await registerSendGridPluginForTest();
+  await registerStripePluginForTest();
 });
-afterEach(() => { unregisterCloudflarePluginForTest(); unregisterSendGridPluginForTest(); vi.restoreAllMocks(); vi.unstubAllEnvs(); SqliteAdapter.resetInstance(); SecretStore.resetInstance(); rmSync(directory, { recursive: true, force: true }); });
+afterEach(() => { unregisterCloudflarePluginForTest(); unregisterSendGridPluginForTest(); unregisterStripePluginForTest(); vi.restoreAllMocks(); vi.unstubAllEnvs(); SqliteAdapter.resetInstance(); SecretStore.resetInstance(); rmSync(directory, { recursive: true, force: true }); });
 
 const connect = (input: Record<string, unknown>) => createCommandRegistry(createCommandContext())
   .execute('hv_connections', { action: 'connect', ...input }) as Promise<Record<string, any>>;

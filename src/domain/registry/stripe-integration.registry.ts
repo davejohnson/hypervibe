@@ -79,7 +79,6 @@ export interface StripeIntegrationHandler {
 }
 
 let pluginStripeIntegration: StripeIntegrationHandler | undefined;
-let builtinStripeIntegration: StripeIntegrationHandler | undefined;
 
 export function registerPluginStripeIntegration(handler: StripeIntegrationHandler): void {
   if (pluginStripeIntegration) {
@@ -96,11 +95,6 @@ export function unregisterPluginStripeIntegration(owner: string): void {
   }
 }
 
-/** Temporary built-in fallback slot used during PR 2 until PR 3 cutover removes it. */
-export function registerBuiltinStripeIntegration(handler: StripeIntegrationHandler | undefined): void {
-  builtinStripeIntegration = handler;
-}
-
 export function getActiveStripeIntegration(): StripeIntegrationHandler | undefined {
   if (pluginStripeIntegration) {
     if (pluginStripeIntegration.isActive && !pluginStripeIntegration.isActive()) {
@@ -109,7 +103,7 @@ export function getActiveStripeIntegration(): StripeIntegrationHandler | undefin
       return pluginStripeIntegration;
     }
   }
-  return builtinStripeIntegration;
+  return undefined;
 }
 
 export function hasActiveStripeIntegration(): boolean {

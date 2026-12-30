@@ -4,8 +4,6 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import { SqliteAdapter } from '../../adapters/db/sqlite.adapter.js';
-import { StripeAdapter } from '../../adapters/providers/stripe/stripe.adapter.js';
-import { registerBuiltinStripeBridge } from '../../adapters/providers/stripe/builtin-bridge.js';
 import {
   STRIPE_PLUGIN_PACKAGE,
   environmentUsesStripe,
@@ -15,12 +13,10 @@ import {
   stripeUsageReasonsForEnvironment,
 } from '../../domain/plan/stripe-plugin.contract.js';
 import { parseSecretRef } from '../../domain/ports/secretmanager.port.js';
-import { providerRegistry, type RegisteredProvider } from '../../domain/registry/provider.registry.js';
 import { secretManagerRegistry } from '../../domain/registry/secretmanager.registry.js';
 import {
   getActiveStripeIntegration,
   hasActiveStripeIntegration,
-  registerBuiltinStripeIntegration,
   resolveStripeTransportThroughRegistry,
   type StripeTransport,
 } from '../../domain/registry/stripe-integration.registry.js';
@@ -34,6 +30,11 @@ import {
   resetPlugins,
   unregisterPlugin,
 } from '../../plugin/index.js';
+import {
+  loadStripePluginModule,
+  registerStripePluginForTest,
+  unregisterStripePluginForTest,
+} from '../../test/stripe-plugin-fixture.js';
 import { createCommandRegistry } from '../commands.js';
 import { createCommandContext } from '../context.js';
 import '../providers.js';
@@ -42,7 +43,6 @@ import { saveConnection, verifyConnection } from '../../domain/services/connecti
 import { SecretResolver } from '../../domain/services/secret.resolver.js';
 
 let tempDir: string;
-let savedBuiltinStripe: RegisteredProvider | undefined;
 
 beforeEach(() => {
   tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hv-stripe-pr1-'));
@@ -51,19 +51,10 @@ beforeEach(() => {
   SqliteAdapter.resetInstance();
   SqliteAdapter.getInstance(path.join(tempDir, 'state.db')).migrate();
   resetPlugins();
-  registerBuiltinStripeIntegration(undefined);
-  if (!savedBuiltinStripe) savedBuiltinStripe = providerRegistry.get('stripe');
-  if (savedBuiltinStripe && !providerRegistry.has('stripe')) {
-    providerRegistry.register(savedBuiltinStripe);
-  }
 });
 
 afterEach(() => {
   resetPlugins();
-  registerBuiltinStripeBridge();
-  if (savedBuiltinStripe && !providerRegistry.has('stripe')) {
-    providerRegistry.register(savedBuiltinStripe);
-  }
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
   vi.unstubAllEnvs();
@@ -366,7 +357,7 @@ describe('Stripe PR 1 contract, shared plugin primitives, and Plugin API v4 hook
     expect(ctx.repos.connections.findById(validSave.connection!.id)?.status).toBe('pending');
 
     // 3. Stripe checklist reflects retained bindings even when payments.stripe is removed, and flags sandbox/live mode mismatch.
-    registerBuiltinStripeBridge();
+    await registerStripePluginForTest();
     const stripeProj = ctx.repos.projects.create({ name: 'stripe-parity', defaultPlatform: 'cloudrun' });
     ctx.repos.environments.create({
       projectId: stripeProj.id,
@@ -441,14 +432,14 @@ describe('Stripe PR 1 contract, shared plugin primitives, and Plugin API v4 hook
       scope: 'production',
     });
 
-    // With the temporary built-in bridge active, requiredConnectionChecklist reports stripe connection requirement.
-    registerBuiltinStripeBridge();
+    // With @hypervibe/plugin-stripe installed, requiredConnectionChecklist reports stripe connection requirement.
+    await registerStripePluginForTest();
     expect(requiredConnectionChecklist(ctx, spec).required.find((entry) => entry.provider === 'stripe')).toMatchObject({
       provider: 'stripe',
       status: 'missing',
       scope: 'production',
     });
-    registerBuiltinStripeIntegration(undefined);
+    unregisterStripePluginForTest();
 
     // Absent integration returns pluginMissing.
     expect(hasActiveStripeIntegration()).toBe(false);
@@ -457,8 +448,8 @@ describe('Stripe PR 1 contract, shared plugin primitives, and Plugin API v4 hook
       pluginMissing: true,
     });
 
-    // API v4 registration with real StripeAdapter implementing StripeTransport + live revocation.
-    providerRegistry.unregister('stripe');
+    // API v4 registration with real plugin StripeAdapter implementing StripeTransport + live revocation.
+    const { StripeAdapter } = await loadStripePluginModule();
     let enabledOnDisk = true;
     const realAdapter: StripeTransport = new StripeAdapter();
     vi.spyOn(realAdapter, 'listWebhookEndpoints').mockResolvedValue([]);

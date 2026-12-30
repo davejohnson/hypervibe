@@ -19,7 +19,9 @@ import { ensurePrivateDirectory, getDataDir, hardenPrivateFile, PRIVATE_FILE_MOD
 import { escapeHtml } from '../application/local-paste-page.js';
 import { connectionSetupUrl } from '../domain/services/connection-guidance.js';
 import { dnsZoneScopeForDomain } from '../domain/services/domain-scope.js';
+import { primaryWorkspaceDirectory } from '../lib/workspace-context.js';
 import { contextRows } from '../presentation/local-page-shell.js';
+import { parseEnvFile } from '../utils/env-parser.js';
 import { redactExactValues } from '../utils/redact-exact-values.js';
 import { redactSensitiveString } from '../utils/redact-sensitive-string.js';
 import {
@@ -43,6 +45,8 @@ export const PLUGIN_SDK: HypervibePluginSdk = {
   connectionSetupUrl,
   redactSensitiveString,
   redactExactValues,
+  primaryWorkspaceDirectory,
+  parseEnvFile,
 };
 
 const pluginConfigEntrySchema = z.object({

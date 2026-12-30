@@ -1,4 +1,4 @@
-import { CREDENTIAL_PAGES, type CredentialPage } from '../domain/services/connection-roles.js';
+import type { CredentialPage } from '../domain/services/connection-roles.js';
 
 /** Where a well-known key is created, and a read-only call that proves a pasted value works. */
 export interface KnownSecret extends CredentialPage {
@@ -38,7 +38,8 @@ export const KNOWN_SECRETS: Record<string, KnownSecret> = {
     check: accepts('https://api.openai.com/v1/models', (value) => ({ Authorization: `Bearer ${value}` })),
   },
   STRIPE_SECRET_KEY: {
-    service: 'Stripe', ...CREDENTIAL_PAGES.stripe,
+    service: 'Stripe', setupUrl: 'https://dashboard.stripe.com/apikeys',
+    setupDocsUrl: 'https://docs.stripe.com/keys',
     hintHtml: 'Reveal or create the secret key for this mode and copy it.',
     permissionsHtml: 'Use the standard secret key for this mode (test or live). A restricted key also needs <em>Balance</em> → Read so Hypervibe can check it.',
     check: accepts('https://api.stripe.com/v1/balance', (value) => ({ Authorization: `Bearer ${value}` })),

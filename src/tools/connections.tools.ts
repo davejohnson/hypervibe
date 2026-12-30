@@ -779,6 +779,7 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
             })
             : credentials ?? { authMode: 'default' };
         } catch (error) {
+          if (error instanceof HvError) throw error;
           return commandError('VALIDATION', error instanceof Error ? error.message : String(error), {
             details: setupDetails(provider, guidanceContext),
             hint: `Use credentialsRef="env:NAME" for exported tokens, credentialsRef="dotenv:/absolute/path/.env#KEY" for existing .env files, credentialsRef="file:/absolute/path" for JSON credentials, a secret-manager ref like aws-secrets://name#key, or stripe-projects://<environment>/<provider>/<service> for an already-pulled active Stripe Projects environment. Raw credentials={...} is still accepted if intentional. ${formatConnectionGuidance(provider, guidanceContext)}`,

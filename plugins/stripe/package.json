@@ -1,0 +1,27 @@
+{
+  "name": "@hypervibe/plugin-stripe",
+  "version": "0.1.0",
+  "description": "Opt-in Hypervibe plugin for Stripe catalog/webhook reconciliation, runtime credential projection, and Stripe Projects local secret references",
+  "license": "Apache-2.0",
+  "type": "module",
+  "main": "./dist/index.js",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist/",
+    "README.md"
+  ],
+  "scripts": {
+    "build": "rm -rf dist && tsc -p tsconfig.json"
+  },
+  "peerDependencies": {
+    "@hypervibe/hypervibe": ">=0.1.56"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  }
+}
