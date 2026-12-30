@@ -559,9 +559,10 @@ export function registerPlugin(plugin: HypervibePlugin, options: RegisterPluginO
         ...(cloudflareIntegration.providerPin ? { providerPin: cloudflareIntegration.providerPin } : {}),
         ...(cloudflareIntegration.registrar
           ? {
-            registrar: (scopeHint) => {
+            registrar: async (scopeHint) => {
               assertRegistrationActive();
-              const resolved = cloudflareIntegration.registrar!(createStandalonePluginReadContext(allowedProviders), scopeHint);
+              const resolved = await cloudflareIntegration.registrar!(createStandalonePluginReadContext(allowedProviders), scopeHint);
+              assertRegistrationActive();
               return 'transport' in resolved
                 ? { transport: guardTransport(resolved.transport) }
                 : resolved;

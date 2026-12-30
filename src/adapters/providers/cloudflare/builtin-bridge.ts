@@ -1,5 +1,8 @@
 import { failureDiagnostic } from '../../../domain/errors/failure-diagnostic.js';
-import { AUTHORITATIVE_CLOUDFLARE_PROVIDER_PIN } from '../../../domain/plan/cloudflare-plugin.contract.js';
+import {
+  AUTHORITATIVE_CLOUDFLARE_PROVIDER_PIN,
+  createCloudflareTransportRejection,
+} from '../../../domain/plan/cloudflare-plugin.contract.js';
 import type { DnsZoneIdentity } from '../../../domain/ports/dns.port.js';
 import {
   registerBuiltinCloudflareIntegration,
@@ -24,6 +27,46 @@ export function createBuiltinCloudflareIntegration(): CloudflareIntegrationHandl
   return {
     owner: 'builtin:cloudflare',
     providerPin: AUTHORITATIVE_CLOUDFLARE_PROVIDER_PIN,
+    async registrar(scopeHint) {
+      const cloudflareOps = await import('../../../domain/services/cloudflare-ops.service.js');
+      const resolved = cloudflareOps.getCloudflareAdapter(scopeHint);
+      if ('error' in resolved) {
+        return { error: resolved.error, connectionMissing: true as const };
+      }
+      const { adapter } = resolved;
+      return {
+        transport: {
+          resolveAccountId: (explicitAccountId) => adapter.resolveAccountId(explicitAccountId),
+          async searchDomains(params) {
+            const accountId = await adapter.resolveAccountId(params.accountId);
+            return adapter.searchRegistrarDomains({ accountId, query: params.query });
+          },
+          checkDomains: (accountId, domains) => adapter.checkRegistrarDomains(accountId, domains),
+          async createRegistration(accountId, domainName, options) {
+            try {
+              return await adapter.createRegistrarRegistration(accountId, {
+                domainName,
+                ...(options.years !== undefined ? { years: options.years } : {}),
+                ...(options.autoRenew !== undefined ? { autoRenew: options.autoRenew } : {}),
+                ...(options.privacyMode !== undefined ? { privacyMode: options.privacyMode } : {}),
+              });
+            } catch (error) {
+              const { RegistrarPurchaseRejected } = await import('./cloudflare.adapter.js');
+              if (error instanceof RegistrarPurchaseRejected) {
+                return createCloudflareTransportRejection({
+                  kind: 'registrar_purchase_rejected',
+                  message: error.message,
+                  httpStatus: error.status,
+                });
+              }
+              throw error;
+            }
+          },
+          getRegistrationStatus: (accountId, domainName) => adapter.getRegistrarRegistrationStatus(accountId, domainName),
+          hasActiveRegistration: (accountId, domainName) => adapter.hasActiveRegistrarRegistration(accountId, domainName),
+        },
+      };
+    },
     dnsObservation: {
       async discoverZones({ name, token, accountId, signal }) {
         const candidates: Array<DnsZoneIdentity & { listedNativeId?: string }> = [];

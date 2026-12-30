@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
+import { cloudflareTokenKind } from '../../../domain/plan/cloudflare-plugin.contract.js';
 import {
   classifyErrorToDiagnostic,
   classifyResponseBodyError,
@@ -288,12 +289,7 @@ function tokenSetupHelp(kind: 'user' | 'account' | 'unknown', domain?: string): 
   ].join(' ');
 }
 
-export function cloudflareTokenKind(token: string): 'user' | 'account' | 'unknown' {
-  const normalized = normalizeApiToken(token);
-  if (normalized.startsWith('cfut_')) return 'user';
-  if (normalized.startsWith('cfat_')) return 'account';
-  return 'unknown';
-}
+export { cloudflareTokenKind };
 
 function registrarTokenSetupHelp(domain?: string): string {
   const scope = domain ? ` for ${domain}` : '';

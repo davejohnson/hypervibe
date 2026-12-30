@@ -90,6 +90,27 @@ export function missingCloudflarePluginMessage(purpose = 'Cloudflare management'
 }
 
 /**
+ * Identify Cloudflare token type from its well-known prefix after trimming
+ * accidental quotes or Bearer headers.
+ */
+export function cloudflareTokenKind(token: string): 'user' | 'account' | 'unknown' {
+  let normalized = token.trim();
+  if (
+    (normalized.startsWith('"') && normalized.endsWith('"'))
+    || (normalized.startsWith("'") && normalized.endsWith("'"))
+  ) {
+    normalized = normalized.slice(1, -1).trim();
+  }
+  normalized = normalized
+    .replace(/^authorization:\s*bearer\s+/i, '')
+    .replace(/^bearer\s+/i, '')
+    .trim();
+  if (normalized.startsWith('cfut_')) return 'user';
+  if (normalized.startsWith('cfat_')) return 'account';
+  return 'unknown';
+}
+
+/**
  * Host-owned structured transport rejection contract so bundled plugin errors
  * never rely on cross-bundle `instanceof` checks (OWASP A06/A10).
  */
