@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { Ajv } from 'ajv';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { SendGridAdapter } from '../sendgrid.adapter.js';
+import { SendGridAdapter } from '../src/sendgrid.adapter.js';
 // Reconstructed official GET/PATCH shapes, documented 2026-09-24:
 // https://www.twilio.com/docs/sendgrid/api-reference/webhooks/get-an-event-webhook
 // https://www.twilio.com/docs/sendgrid/api-reference/webhooks/toggle-signature-verification-for-an-event-webhook

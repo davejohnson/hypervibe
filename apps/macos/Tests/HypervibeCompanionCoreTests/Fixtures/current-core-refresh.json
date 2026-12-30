@@ -1472,95 +1472,6 @@
             ]
           }
         ],
-        "email": [
-          {
-            "name": "sendgrid",
-            "displayName": "SendGrid",
-            "maturity": {
-              "integration": {
-                "emailLogs": {
-                  "access": "read",
-                  "status": "partially-verified",
-                  "summary": "One account search and one exact-message timeline were observed on 2026-10-15. Environment attribution remains unverified.",
-                  "liveEvidence": {
-                    "verifiedAt": "2026-10-15T04:46:59.262Z",
-                    "reference": "https://github.com/davejohnson/hypervibe/blob/0f5ca3e7532c68db974dd2b3bbb21931b0edbb1a/test/provider-contracts/sendgrid-email-logs.md#bounded-live-evidence"
-                  }
-                },
-                "connectionScopes": {
-                  "access": "read",
-                  "status": "live-unverified",
-                  "summary": "Check management permissions on a connected account."
-                },
-                "domainAuthenticationRead": {
-                  "access": "read",
-                  "status": "live-unverified",
-                  "summary": "Read domain authentications and their DNS records."
-                },
-                "domainAuthenticationWrite": {
-                  "access": "write",
-                  "status": "live-unverified",
-                  "summary": "Create and validate a domain authentication."
-                },
-                "senderIdentityRead": {
-                  "access": "read",
-                  "status": "live-unverified",
-                  "summary": "Inspect sender identity readiness."
-                },
-                "senderIdentityWrite": {
-                  "access": "write",
-                  "status": "live-unverified",
-                  "summary": "Create a verified-sender request."
-                },
-                "eventWebhookRead": {
-                  "access": "read",
-                  "status": "live-unverified",
-                  "summary": "Inspect delivery event webhooks and signing keys."
-                },
-                "eventWebhookWrite": {
-                  "access": "write",
-                  "status": "live-unverified",
-                  "summary": "Configure delivery event webhooks and signing."
-                },
-                "inboundParseRead": {
-                  "access": "read",
-                  "status": "live-unverified",
-                  "summary": "Inspect inbound routes and signing policies."
-                },
-                "inboundParseWrite": {
-                  "access": "write",
-                  "status": "live-unverified",
-                  "summary": "Manage inbound routes and attach a signing policy."
-                }
-              }
-            },
-            "credentialFields": [
-              {
-                "name": "apiKey",
-                "label": "API Key",
-                "required": true,
-                "sensitive": true,
-                "inputKind": "secret"
-              }
-            ],
-            "defaultScalarKey": "apiKey",
-            "setupHelpUrl": "https://app.sendgrid.com/settings/api_keys",
-            "setupMethod": "manual",
-            "tokenType": "SendGrid management API key (Restricted Access for domain authentication; separate from the application sending key)",
-            "requiredPermissions": [
-              "For domain authentication: whitelabel.read, whitelabel.create, whitelabel.update (SendGrid still names these scopes \"whitelabel\" even though the UI says Sender Authentication).",
-              "For single-sender verification: SendGrid publishes no restricted scope for the /verified_senders API — use a Full Access key for this path; hypervibe checks user.email.* as a best-effort signal.",
-              "For event webhook setup: user.webhooks.event.settings.read and user.webhooks.event.settings.update.",
-              "For SendGrid Inbound Parse: user.webhooks.parse.settings read/create/delete."
-            ],
-            "credentialExample": "hv_connections provider=\"sendgrid\" action=\"connect\"",
-            "notes": [
-              "action=\"connect\" opens a local page that takes the management key and stores it encrypted; it is never pasted in chat or kept in the app's .env. A key already kept in a private file still works: credentialsRef=\"dotenv:/absolute/path/.env#HYPERVIBE_SENDGRID_API_KEY\". Setup needs either domain authentication or sender verification; it does not need Mail Send.",
-              "Save a separate application key as SENDGRID_API_KEY and declare it as a delegated runtime secret. Use Restricted/Custom Access, Mail Send > Mail Send > Full Access (mail.send), and every other permission No Access. Use separate keys per project/environment.",
-              "Never install the management credential into application runtime or widen the sending key for setup or readiness checks. Note some restricted keys cannot call GET /v3/scopes, which fails connection verification even for usable keys."
-            ]
-          }
-        ],
         "secrets": [
           {
             "name": "aws-secrets",
@@ -1785,13 +1696,14 @@
         },
         {
           "provider": "sendgrid",
+          "status": "plugin_missing",
           "environments": [
             "production"
           ],
           "reasons": [
             "transactional email"
           ],
-          "status": "verified"
+          "guidance": "SendGrid management requires @hypervibe/plugin-sendgrid. Install it with: hypervibe plugin add @hypervibe/plugin-sendgrid"
         }
       ]
     },
@@ -3173,95 +3085,6 @@
             "notes": [
               "Azure DNS currently requires a service principal that works with both observation and the engine. Generic default-chain authentication is unavailable.",
               "Select the full zone ARM ID, subscription and resource group in environment.dns. Hypervibe does not automatically register resource providers or create zones."
-            ]
-          }
-        ],
-        "email": [
-          {
-            "name": "sendgrid",
-            "displayName": "SendGrid",
-            "maturity": {
-              "integration": {
-                "emailLogs": {
-                  "access": "read",
-                  "status": "partially-verified",
-                  "summary": "One account search and one exact-message timeline were observed on 2026-10-15. Environment attribution remains unverified.",
-                  "liveEvidence": {
-                    "verifiedAt": "2026-10-15T04:46:59.262Z",
-                    "reference": "https://github.com/davejohnson/hypervibe/blob/0f5ca3e7532c68db974dd2b3bbb21931b0edbb1a/test/provider-contracts/sendgrid-email-logs.md#bounded-live-evidence"
-                  }
-                },
-                "connectionScopes": {
-                  "access": "read",
-                  "status": "live-unverified",
-                  "summary": "Check management permissions on a connected account."
-                },
-                "domainAuthenticationRead": {
-                  "access": "read",
-                  "status": "live-unverified",
-                  "summary": "Read domain authentications and their DNS records."
-                },
-                "domainAuthenticationWrite": {
-                  "access": "write",
-                  "status": "live-unverified",
-                  "summary": "Create and validate a domain authentication."
-                },
-                "senderIdentityRead": {
-                  "access": "read",
-                  "status": "live-unverified",
-                  "summary": "Inspect sender identity readiness."
-                },
-                "senderIdentityWrite": {
-                  "access": "write",
-                  "status": "live-unverified",
-                  "summary": "Create a verified-sender request."
-                },
-                "eventWebhookRead": {
-                  "access": "read",
-                  "status": "live-unverified",
-                  "summary": "Inspect delivery event webhooks and signing keys."
-                },
-                "eventWebhookWrite": {
-                  "access": "write",
-                  "status": "live-unverified",
-                  "summary": "Configure delivery event webhooks and signing."
-                },
-                "inboundParseRead": {
-                  "access": "read",
-                  "status": "live-unverified",
-                  "summary": "Inspect inbound routes and signing policies."
-                },
-                "inboundParseWrite": {
-                  "access": "write",
-                  "status": "live-unverified",
-                  "summary": "Manage inbound routes and attach a signing policy."
-                }
-              }
-            },
-            "credentialFields": [
-              {
-                "name": "apiKey",
-                "label": "API Key",
-                "required": true,
-                "sensitive": true,
-                "inputKind": "secret"
-              }
-            ],
-            "defaultScalarKey": "apiKey",
-            "setupHelpUrl": "https://app.sendgrid.com/settings/api_keys",
-            "setupMethod": "manual",
-            "tokenType": "SendGrid management API key (Restricted Access for domain authentication; separate from the application sending key)",
-            "requiredPermissions": [
-              "For domain authentication: whitelabel.read, whitelabel.create, whitelabel.update (SendGrid still names these scopes \"whitelabel\" even though the UI says Sender Authentication).",
-              "For single-sender verification: SendGrid publishes no restricted scope for the /verified_senders API — use a Full Access key for this path; hypervibe checks user.email.* as a best-effort signal.",
-              "For event webhook setup: user.webhooks.event.settings.read and user.webhooks.event.settings.update.",
-              "For SendGrid Inbound Parse: user.webhooks.parse.settings read/create/delete."
-            ],
-            "credentialExample": "hv_connections provider=\"sendgrid\" action=\"connect\"",
-            "notes": [
-              "action=\"connect\" opens a local page that takes the management key and stores it encrypted; it is never pasted in chat or kept in the app's .env. A key already kept in a private file still works: credentialsRef=\"dotenv:/absolute/path/.env#HYPERVIBE_SENDGRID_API_KEY\". Setup needs either domain authentication or sender verification; it does not need Mail Send.",
-              "Save a separate application key as SENDGRID_API_KEY and declare it as a delegated runtime secret. Use Restricted/Custom Access, Mail Send > Mail Send > Full Access (mail.send), and every other permission No Access. Use separate keys per project/environment.",
-              "Never install the management credential into application runtime or widen the sending key for setup or readiness checks. Note some restricted keys cannot call GET /v3/scopes, which fails connection verification even for usable keys."
             ]
           }
         ],

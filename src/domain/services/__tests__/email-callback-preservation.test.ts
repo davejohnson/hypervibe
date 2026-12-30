@@ -15,6 +15,10 @@ import { adapterFactory } from '../adapter.factory.js';
 import { planInboundSigning } from '../email-inbound-signing.service.js';
 import { planEmail } from '../email-plan.service.js';
 import { inspectWebhookReadiness } from '../webhook-readiness.service.js';
+import {
+  registerSendGridPluginForTest,
+  unregisterSendGridPluginForTest,
+} from '../../../test/sendgrid-plugin-fixture.js';
 
 // Reconstructed from Invoice Perfect's accepted inbound receipt (2026-10-23)
 // and read-only staging plan d4258324-f613-4692-9d01-810bf13feda7 (2026-10-25),
@@ -50,10 +54,11 @@ describe('preserving an accepted inbound callback after provider URL refresh', (
   let observed: ObservedState;
   let requests: Array<{ method: string; pathname: string }>;
 
-  beforeEach(() => {
+  beforeEach(async () => {
     directory = fs.mkdtempSync(path.join(os.tmpdir(), 'hv-email-callback-'));
     SqliteAdapter.resetInstance();
     initializeDatabase(path.join(directory, 'test.db'));
+    await registerSendGridPluginForTest();
     project = new ProjectRepository().create({ name: 'callback-preservation', defaultPlatform: 'railway' });
     environment = new EnvironmentRepository().create({
       projectId: project.id,
@@ -102,6 +107,7 @@ describe('preserving an accepted inbound callback after provider URL refresh', (
   });
 
   afterEach(() => {
+    unregisterSendGridPluginForTest();
     vi.restoreAllMocks();
     SqliteAdapter.resetInstance();
     fs.rmSync(directory, { recursive: true, force: true });

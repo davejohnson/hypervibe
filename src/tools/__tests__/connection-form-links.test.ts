@@ -5,6 +5,10 @@ import {
   registerCloudflarePluginForTest,
   unregisterCloudflarePluginForTest,
 } from '../../test/cloudflare-plugin-fixture.js';
+import {
+  registerSendGridPluginForTest,
+  unregisterSendGridPluginForTest,
+} from '../../test/sendgrid-plugin-fixture.js';
 import { connectionSetupUrl, CLOUDFLARE_TOKEN_URLS } from '../../domain/services/connection-guidance.js';
 import { connectToolClient, setupToolDatabase } from './tool-client.js';
 import { parseToolEnvelope } from './tool-result.js';
@@ -18,9 +22,11 @@ import { getSecretStore } from '../../adapters/secrets/secret-store.js';
 beforeEach(async () => {
   setupToolDatabase();
   await registerCloudflarePluginForTest();
+  await registerSendGridPluginForTest();
 });
 afterEach(() => {
   unregisterCloudflarePluginForTest();
+  unregisterSendGridPluginForTest();
 });
 
 async function withClient(run: (tools: Awaited<ReturnType<typeof connectToolClient>>) => Promise<void>) {

@@ -124,7 +124,7 @@ export interface PluginConnectContext extends PluginReadContext {
     credentialsSource?: string;
     /** Optional additional live verification run after snapshotting the existing connection and before atomic commit. */
     verifyExtra?: () => Promise<{ ok: true } | { ok: false; error: string }>;
-  }): Promise<{ ok: true; id: string } | { ok: false; error: string }>;
+  }): Promise<{ ok: true; id: string; warning?: string } | { ok: false; error: string; conflict?: true }>;
   /**
    * Open Hypervibe's local 127.0.0.1 browser paste page for collecting plugin credentials privately.
    * The host derives an isolated cache key per plugin, provider, and scope.

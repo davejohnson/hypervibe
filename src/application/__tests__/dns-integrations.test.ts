@@ -9,6 +9,10 @@ import { EMAIL_OPERATIONS } from '../../domain/services/email-plan.service.js';
 import { createCommandContext, type CommandContext } from '../context.js';
 import { planEmailDns, verifyDnsIntegrationSource, type DnsIntegrationDependencies } from '../dns-integrations.js';
 import type { Project } from '../../domain/entities/project.entity.js';
+import {
+  registerSendGridPluginForTest,
+  unregisterSendGridPluginForTest,
+} from '../../test/sendgrid-plugin-fixture.js';
 
 // Reconstructed public fields from SendGrid GET /v3/whitelabel/domains; only
 // fetch is mocked for source checks.
@@ -29,9 +33,10 @@ const baseAction = (id: string, metadata: Record<string, unknown>): PlanAction =
 describe('DNS consumer engine staging', () => {
   let dataDir: string; let ctx: CommandContext; let project: Project; let spec: ProjectSpec;
   let emailConnectionId: string;
-  beforeEach(() => {
+  beforeEach(async () => {
     dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hv-dns-consumers-'));
     SqliteAdapter.resetInstance(); initializeDatabase(path.join(dataDir, 'test.db'));
+    await registerSendGridPluginForTest();
     ctx = createCommandContext();
     project = ctx.repos.projects.create({ name: 'dns-consumers', defaultPlatform: 'railway', gitRemoteUrl: 'https://github.com/owner/repo.git' });
     ctx.repos.environments.create({ projectId: project.id, name: 'production' });
@@ -45,7 +50,7 @@ describe('DNS consumer engine staging', () => {
       email: { enabled: true, inbound: { hostname: 'inbound.example.com', service: 'web', aliases: [] } },
     } } });
   });
-  afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); SqliteAdapter.resetInstance(); fs.rmSync(dataDir, { recursive: true, force: true }); });
+  afterEach(() => { unregisterSendGridPluginForTest(); vi.restoreAllMocks(); vi.unstubAllGlobals(); SqliteAdapter.resetInstance(); fs.rmSync(dataDir, { recursive: true, force: true }); });
   const deps = (): DnsIntegrationDependencies => ({
     prepare: vi.fn(async () => ({ actions: [], ready: false, descriptor: { owner: 'email' } as never })),
     verify: vi.fn(async () => ({ ready: true })),

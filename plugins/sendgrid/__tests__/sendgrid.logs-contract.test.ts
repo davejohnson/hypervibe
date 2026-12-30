@@ -1,10 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { SendGridAdapter } from '../sendgrid.adapter.js';
+import { SendGridAdapter } from '../src/sendgrid.adapter.js';
 import { readFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 
-const schemaBytes = readFileSync(new URL('../../../../../test/provider-contracts/sendgrid/email-logs.openapi.json', import.meta.url));
-const schemaSource = JSON.parse(readFileSync(new URL('../../../../../test/provider-contracts/sendgrid/email-logs.source.json', import.meta.url), 'utf8'));
+const schemaBytes = readFileSync(new URL('../../../test/provider-contracts/sendgrid/email-logs.openapi.json', import.meta.url));
+const schemaSource = JSON.parse(readFileSync(new URL('../../../test/provider-contracts/sendgrid/email-logs.source.json', import.meta.url), 'utf8'));
 const officialSchemas = JSON.parse(schemaBytes.toString('utf8')).components.schemas;
 const documentedEvents: string[] = officialSchemas.EmailLogsEvent.oneOf.flatMap((variant: { $ref: string }) => {
   const variantSchema = officialSchemas[variant.$ref.split('/').at(-1)!];
@@ -213,5 +213,18 @@ describe('SendGrid Email Logs serialized transport', () => {
       .mockResolvedValueOnce(Response.json({ sg_message_id: messageId }));
     await expect(adapter.readEmailLogs({ messageId, limit: 500 })).resolves.toMatchObject({ truncated: true, messages: [{ eventsCoverage: 'limited' }] });
     await expect(adapter.readEmailLogs({ messageId })).resolves.toMatchObject({ messages: [{ eventsCoverage: 'unknown' }] });
+  });
+
+  it('rejects impossible calendar dates in both search input and provider responses', async () => {
+    await expect(adapter.readEmailLogs({ since: '2026-02-30T00:00:00Z' })).rejects.toMatchObject({ category: 'invalid_input' });
+    expect(transport).not.toHaveBeenCalled();
+
+    transport.mockResolvedValueOnce(Response.json({
+      messages: [{ sg_message_id: messageId, status: 'delivered', sg_message_id_created_at: '2026-02-30T00:00:00Z' }],
+    }));
+    await expect(adapter.readEmailLogs({})).rejects.toMatchObject({
+      category: 'invalid_response',
+      validation: { stage: 'message', reason: 'schema', fields: ['sg_message_id_created_at'] },
+    });
   });
 });

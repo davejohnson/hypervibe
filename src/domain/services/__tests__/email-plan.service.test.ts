@@ -10,7 +10,11 @@ import {
   unregisterCloudflarePluginForTest,
   type CloudflarePluginModule,
 } from '../../../test/cloudflare-plugin-fixture.js';
-import { SendGridAdapter } from '../../../adapters/providers/sendgrid/sendgrid.adapter.js';
+import {
+  registerSendGridPluginForTest,
+  unregisterSendGridPluginForTest,
+  type SendGridPluginModule,
+} from '../../../test/sendgrid-plugin-fixture.js';
 import { getSecretStore } from '../../../adapters/secrets/secret-store.js';
 import type { Environment } from '../../entities/environment.entity.js';
 import type { Project } from '../../entities/project.entity.js';
@@ -544,12 +548,14 @@ describe('planEmail', () => {
 describe('email provider scope resolution', () => {
   let tempDir: string;
   let cloudflarePlugin: CloudflarePluginModule;
+  let sendgridPlugin: SendGridPluginModule;
 
   beforeEach(async () => {
     tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hypervibe-email-plan-scope-'));
     SqliteAdapter.resetInstance();
     initializeDatabase(path.join(tempDir, 'hypervibe.db'));
     cloudflarePlugin = await registerCloudflarePluginForTest();
+    sendgridPlugin = await registerSendGridPluginForTest();
 
     const connections = new ConnectionRepository();
     const sendgrid = connections.create({
@@ -567,6 +573,7 @@ describe('email provider scope resolution', () => {
 
   afterEach(() => {
     unregisterCloudflarePluginForTest();
+    unregisterSendGridPluginForTest();
     vi.restoreAllMocks();
     SqliteAdapter.resetInstance();
     fs.rmSync(tempDir, { recursive: true, force: true });
@@ -591,8 +598,8 @@ describe('email provider scope resolution', () => {
       String(url).includes('whitelabel') ? [] : { results: [] }
     ), { headers: { 'Content-Type': 'application/json' } }));
     vi.spyOn(Resolver.prototype, 'resolveTxt').mockRejectedValue(Object.assign(new Error('synthetic absence'), { code: 'ENODATA' }));
-    vi.spyOn(SendGridAdapter.prototype, 'listDomainAuthentications').mockResolvedValue([]);
-    vi.spyOn(SendGridAdapter.prototype, 'listInboundParseWebhooks').mockResolvedValue([]);
+    vi.spyOn(sendgridPlugin.SendGridAdapter.prototype, 'listDomainAuthentications').mockResolvedValue([]);
+    vi.spyOn(sendgridPlugin.SendGridAdapter.prototype, 'listInboundParseWebhooks').mockResolvedValue([]);
     const findZone = vi.spyOn(cloudflarePlugin.CloudflareAdapter.prototype, 'findZoneByName')
       .mockResolvedValueOnce(null)
       .mockResolvedValueOnce({

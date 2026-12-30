@@ -8,7 +8,12 @@ import { EnvironmentRepository } from '../../../adapters/db/repositories/environ
 import { ProjectRepository } from '../../../adapters/db/repositories/project.repository.js';
 import { ServiceRepository } from '../../../adapters/db/repositories/service.repository.js';
 import { hashEnvValue, type ObservedState } from '../../ports/observe.port.js';
-import { SendGridAdapter } from '../../../adapters/providers/sendgrid/sendgrid.adapter.js';
+import {
+  registerSendGridPluginForTest,
+  unregisterSendGridPluginForTest,
+  type SendGridPluginModule,
+} from '../../../test/sendgrid-plugin-fixture.js';
+import type { SendGridTransport } from '../../registry/sendgrid-integration.registry.js';
 import { planInboundSigning, observeInboundSigning } from '../email-inbound-signing.service.js';
 import { adapterFactory } from '../adapter.factory.js';
 import { inspectWebhookReadiness } from '../webhook-readiness.service.js';
@@ -31,9 +36,10 @@ const spec = () => environmentSpecSchema.parse({domain: 'example.com', hosting: 
 describe('Inbound Parse policy preservation through the real client', () => {
   let dir: string;
   let project: ReturnType<ProjectRepository['create']>;
-  beforeEach(() => {
+  beforeEach(async () => {
     dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hv-inbound-signing-'));
     SqliteAdapter.resetInstance(); initializeDatabase(path.join(dir, 'test.db'));
+    await registerSendGridPluginForTest();
     project = new ProjectRepository().create({name: 'inbound-app', defaultPlatform: 'railway'});
     new EnvironmentRepository().create({projectId: project.id, name: 'production', platformBindings: {
       provider: 'railway', projectId: 'project-id', environmentId: 'production-id', services: {api: {serviceId: 'api-id', url: 'https://api.example.com'}},
@@ -42,7 +48,7 @@ describe('Inbound Parse policy preservation through the real client', () => {
     const connection = new ConnectionRepository().create({provider: 'sendgrid', credentialsEncrypted: getSecretStore().encryptObject({apiKey: 'test-only-key'})});
     new ConnectionRepository().updateStatus(connection.id, 'verified');
   });
-  afterEach(() => {vi.restoreAllMocks(); SqliteAdapter.resetInstance(); fs.rmSync(dir, {recursive: true, force: true});});
+  afterEach(() => {unregisterSendGridPluginForTest(); vi.restoreAllMocks(); SqliteAdapter.resetInstance(); fs.rmSync(dir, {recursive: true, force: true});});
 
   it.each(['full', 'read-update'])('never deletes and recreates a signed route with %s permission', async access => {
     let setting = {hostname, url: oldUrl, spam_check: true, send_raw: false, security_policy: policyId};
@@ -90,7 +96,8 @@ describe('Inbound signed-policy key lifecycle', () => {
   let runtimeValue: string | undefined;
   let unknownHosting: boolean;
   let deploymentId: string;
-  let adapter: SendGridAdapter;
+  let adapter: SendGridTransport;
+  let sendgridPlugin: SendGridPluginModule;
   let setEnv: ReturnType<typeof vi.fn>;
   let providerMutations: string[];
   let scopes: string[];
@@ -101,9 +108,10 @@ describe('Inbound signed-policy key lifecycle', () => {
   const plan = async (desired = desiredSigning()) => planInboundSigning({spec: desired, environment: environment(), observed: observed(), state: await observeInboundSigning(adapter, hostname), routeReady: true});
   const apply = (action: ReturnType<typeof planInboundSigning>['actions'][number], confirm = true, desired = desiredSigning()) => applyEmailAction({
     project, environmentName: 'production', environmentSpec: desired, action, confirmedActionIds: confirm ? new Set([action.id]) : undefined});
-  beforeEach(() => {
+  beforeEach(async () => {
     dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hv-inbound-key-'));
     SqliteAdapter.resetInstance(); initializeDatabase(path.join(dir, 'test.db'));
+    sendgridPlugin = await registerSendGridPluginForTest();
     project = new ProjectRepository().create({name: 'inbound-app', defaultPlatform: 'railway'});
     new ServiceRepository().create({projectId: project.id, name: 'api'});
     envId = new EnvironmentRepository().create({projectId: project.id, name: 'production', platformBindings: {
@@ -113,7 +121,7 @@ describe('Inbound signed-policy key lifecycle', () => {
     }}).id;
     const connection = new ConnectionRepository().create({provider: 'sendgrid', credentialsEncrypted: getSecretStore().encryptObject({apiKey: 'test-only-key'})});
     new ConnectionRepository().updateStatus(connection.id, 'verified');
-    adapter = new SendGridAdapter(); adapter.connect({apiKey: 'test-only-key'});
+    const sgAdapter = new sendgridPlugin.SendGridAdapter(); sgAdapter.connect({apiKey: 'test-only-key'}); adapter = sgAdapter;
     key = publicKey; route = {hostname, url: newUrl, spam_check: true, send_raw: false, security_policy: policyId}; runtimeValue = undefined; unknownHosting = false; deploymentId = 'before'; providerMutations = [];
     scopes = ['user.webhooks.parse.settings.read'];
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
@@ -129,7 +137,7 @@ describe('Inbound signed-policy key lifecycle', () => {
     setEnv = vi.fn(async (_env, _service, values) => {runtimeValue = values[KEY]; return {success: true, message: 'written'};});
     vi.spyOn(adapterFactory, 'getProviderAdapter').mockResolvedValue({success: true, adapter: {observe: vi.fn(async () => observed()), setEnvVars: setEnv} as never});
   });
-  afterEach(() => {vi.restoreAllMocks(); SqliteAdapter.resetInstance(); fs.rmSync(dir, {recursive: true, force: true});});
+  afterEach(() => {unregisterSendGridPluginForTest(); vi.restoreAllMocks(); SqliteAdapter.resetInstance(); fs.rmSync(dir, {recursive: true, force: true});});
 
   it('confirms adoption and publishes only the observed key, preserving shared/OAuth policies', async () => {
     const first = await plan(); const action = first.actions[0];

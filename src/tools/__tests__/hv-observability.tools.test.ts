@@ -27,17 +27,23 @@ import { BatchGetBuildsCommand, BatchGetProjectsCommand, CodeBuildClient } from 
 import { CloudWatchLogsClient, FilterLogEventsCommand } from '@aws-sdk/client-cloudwatch-logs';
 import { CloudRunAdapter } from '../../adapters/providers/gcp/cloudrun.adapter.js';
 import '../../adapters/providers/railway/railway.adapter.js';
+import {
+  registerSendGridPluginForTest,
+  unregisterSendGridPluginForTest,
+} from '../../test/sendgrid-plugin-fixture.js';
 
 let tempDir: string;
 
-beforeEach(() => {
+beforeEach(async () => {
   vi.stubEnv('HYPERVIBE_DISABLE_REPO_SPEC', '1');
   SqliteAdapter.resetInstance();
   tempDir = mkdtempSync(path.join(tmpdir(), 'hypervibe-hv-obs-'));
   SqliteAdapter.getInstance(path.join(tempDir, 'test.db')).migrate();
+  await registerSendGridPluginForTest();
 });
 
 afterEach(() => {
+  unregisterSendGridPluginForTest();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
   SqliteAdapter.resetInstance();

@@ -262,10 +262,14 @@ export function createPluginConnectContext(
       if (!saved) {
         return {
           ok: false,
+          conflict: true,
           error: `The saved ${provider} connection changed during verification. Retry against its current state.`,
         };
       }
-      return { ok: true, id: saved.id };
+      const rawWarning = typeof (check as { warning?: unknown }).warning === 'string'
+        ? scrub((check as { warning: string }).warning)
+        : undefined;
+      return { ok: true, id: saved.id, ...(rawWarning ? { warning: rawWarning } : {}) };
     },
 
     async servePastePage(params) {

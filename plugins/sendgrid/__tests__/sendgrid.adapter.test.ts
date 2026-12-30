@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { SendGridAdapter, SENDGRID_SCOPE_REQUIREMENTS, assessSendGridScopes, missingSendGridScopes } from '../sendgrid.adapter.js';
+import { SendGridAdapter, SENDGRID_SCOPE_REQUIREMENTS, assessSendGridScopes, missingSendGridScopes } from '../src/sendgrid.adapter.js';
 
 function response(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {

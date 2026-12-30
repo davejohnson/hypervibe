@@ -17,6 +17,10 @@ import {
   registerCloudflarePluginForTest,
   unregisterCloudflarePluginForTest,
 } from '../../test/cloudflare-plugin-fixture.js';
+import {
+  registerSendGridPluginForTest,
+  unregisterSendGridPluginForTest,
+} from '../../test/sendgrid-plugin-fixture.js';
 
 describe('connection local env inputs', () => {
   // Package-key guidance reads saved GitHub connections; never the developer's own.
@@ -27,9 +31,11 @@ describe('connection local env inputs', () => {
     SqliteAdapter.resetInstance();
     SqliteAdapter.getInstance(path.join(directory, 'test.db')).migrate();
     await registerCloudflarePluginForTest();
+    await registerSendGridPluginForTest();
   });
   afterEach(() => {
     unregisterCloudflarePluginForTest();
+    unregisterSendGridPluginForTest();
     vi.unstubAllEnvs(); SqliteAdapter.resetInstance(); rmSync(directory, { recursive: true, force: true });
   });
 

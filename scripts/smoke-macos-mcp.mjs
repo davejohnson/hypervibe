@@ -134,14 +134,14 @@ try {
     assert(!JSON.stringify(github).includes('github.com/settings/'), 'GitHub setup must not offer a key form');
 
     const result = await client.callTool({ name: 'hv_connections', arguments: {
-      provider: 'sendgrid', action: 'describe',
+      provider: 'stripe', action: 'describe',
     } });
     assert.equal(result.structuredContent?.ok, true);
     const setup = result.structuredContent?.data?.connectionSetup;
     assert(setup, 'Missing contextual connection setup');
     const form = new URL(setup.recommendedSetupUrl);
-    assert.equal(form.origin, 'https://app.sendgrid.com');
-    assert.equal(form.pathname, '/settings/api_keys');
+    assert.equal(form.origin, 'https://dashboard.stripe.com');
+    assert.equal(form.pathname, '/apikeys');
     assert(setup.setupDocsUrl?.startsWith('https://'), 'Missing setupDocsUrl');
     assert(JSON.stringify(result.content).includes(form.href), 'Human output dropped the prepared form URL');
 
@@ -153,6 +153,15 @@ try {
     assert.equal(cf.structuredContent?.error?.code, 'UNSUPPORTED');
     assert.equal(cf.structuredContent?.error?.details?.pluginMissing, true);
     assert.equal(cf.structuredContent?.error?.details?.package, '@hypervibe/plugin-cloudflare');
+
+    // SendGrid is opt-in via @hypervibe/plugin-sendgrid; absent plugin fails closed with install guidance.
+    const sg = await client.callTool({ name: 'hv_connections', arguments: {
+      provider: 'sendgrid', action: 'describe',
+    } });
+    assert.equal(sg.structuredContent?.ok, false);
+    assert.equal(sg.structuredContent?.error?.code, 'UNSUPPORTED');
+    assert.equal(sg.structuredContent?.error?.details?.pluginMissing, true);
+    assert.equal(sg.structuredContent?.error?.details?.package, '@hypervibe/plugin-sendgrid');
     assert.deepEqual(protocolErrors, [], 'MCP stdout contained invalid protocol output');
   })(), timeout]);
   clearTimeout(timeoutId);

@@ -11,6 +11,10 @@ import type { PlanAction } from '../../plan/plan.types.js';
 import { environmentSpecSchema, type EnvironmentSpec } from '../../spec/spec.schema.js';
 import { applyEmailAction } from '../email-apply.service.js';
 import { emailInboundConfigHash, EMAIL_OPERATIONS } from '../email-plan.service.js';
+import {
+  registerSendGridPluginForTest,
+  unregisterSendGridPluginForTest,
+} from '../../../test/sendgrid-plugin-fixture.js';
 
 // Reconstructed from the official attached-setting PATCH example, not recorded traffic:
 // https://www.twilio.com/docs/sendgrid/for-developers/parsing-email/securing-your-parse-webhooks
@@ -43,9 +47,10 @@ describe('Inbound route action safety through real SendGrid HTTP transport', () 
   const apply = (reviewed: PlanAction, confirm = true) => applyEmailAction({project, environmentName: 'production', environmentSpec: desired,
     action: reviewed, confirmedActionIds: confirm ? new Set([reviewed.id]) : undefined});
 
-  beforeEach(() => {
+  beforeEach(async () => {
     dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hv-inbound-route-safety-'));
     SqliteAdapter.resetInstance(); initializeDatabase(path.join(dir, 'test.db'));
+    await registerSendGridPluginForTest();
     project = new ProjectRepository().create({name: 'route-safety', defaultPlatform: 'railway'});
     new EnvironmentRepository().create({projectId: project.id, name: 'production', platformBindings: {
       provider: 'railway', projectId: 'project-id', environmentId: 'production-id', services: {api: {serviceId: 'api-id', url: 'https://api.example.com'}},
@@ -79,7 +84,7 @@ describe('Inbound route action safety through real SendGrid HTTP transport', () 
       return Response.json(delayed && mutations.length ? originalRoute() : route);
     });
   });
-  afterEach(() => {vi.restoreAllMocks(); SqliteAdapter.resetInstance(); fs.rmSync(dir, {recursive: true, force: true});});
+  afterEach(() => {unregisterSendGridPluginForTest(); vi.restoreAllMocks(); SqliteAdapter.resetInstance(); fs.rmSync(dir, {recursive: true, force: true});});
 
   it.each(['id', 'resource', 'blocked'] as const)('refuses invalid %s authority before provider writes', async invalid => {
     const reviewed = action();

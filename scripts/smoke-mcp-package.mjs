@@ -102,14 +102,14 @@ try {
 
         // A prepared form link must arrive complete, in both structured and human output.
         const response = await client.callTool({ name: 'hv_connections', arguments: {
-          provider: 'sendgrid', action: 'verify',
+          provider: 'stripe', action: 'verify',
         } });
         assert.equal(response.structuredContent?.ok, false);
         const setup = response.structuredContent?.error?.details?.connectionSetup;
         assert(setup, 'Missing connection setup details');
         const form = new URL(setup.recommendedSetupUrl);
-        assert.equal(form.origin, 'https://app.sendgrid.com');
-        assert.equal(form.pathname, '/settings/api_keys');
+        assert.equal(form.origin, 'https://dashboard.stripe.com');
+        assert.equal(form.pathname, '/apikeys');
         assert(setup.setupDocsUrl?.startsWith('https://'), 'Missing setupDocsUrl');
         assert(JSON.stringify(response.content).includes(form.href));
 
@@ -121,6 +121,15 @@ try {
         assert.equal(cf.structuredContent?.error?.code, 'UNSUPPORTED');
         assert.equal(cf.structuredContent?.error?.details?.pluginMissing, true);
         assert.equal(cf.structuredContent?.error?.details?.package, '@hypervibe/plugin-cloudflare');
+
+        // SendGrid is opt-in via @hypervibe/plugin-sendgrid; absent plugin fails closed with install guidance.
+        const sg = await client.callTool({ name: 'hv_connections', arguments: {
+          provider: 'sendgrid', action: 'verify',
+        } });
+        assert.equal(sg.structuredContent?.ok, false);
+        assert.equal(sg.structuredContent?.error?.code, 'UNSUPPORTED');
+        assert.equal(sg.structuredContent?.error?.details?.pluginMissing, true);
+        assert.equal(sg.structuredContent?.error?.details?.package, '@hypervibe/plugin-sendgrid');
         assert.deepEqual(protocolErrors, [], 'The stdio channel must contain only valid MCP messages');
         results.push({ client: profile.name, version: profile.version, instructionsLength: instructions.length });
       })(), timeout]);

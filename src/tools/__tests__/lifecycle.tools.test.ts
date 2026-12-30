@@ -25,6 +25,10 @@ import {
   unregisterCloudflarePluginForTest,
   type CloudflarePluginModule,
 } from '../../test/cloudflare-plugin-fixture.js';
+import {
+  registerSendGridPluginForTest,
+  unregisterSendGridPluginForTest,
+} from '../../test/sendgrid-plugin-fixture.js';
 import { GitHubAdapter } from '../../adapters/providers/github/github.adapter.js';
 import { AzurePostgresAdapter } from '../../adapters/providers/azure/azure-postgres.adapter.js';
 import type { ObservedService, ObservedState } from '../../domain/ports/observe.port.js';
@@ -104,10 +108,12 @@ beforeEach(async () => {
   tempDir = mkdtempSync(path.join(tmpdir(), 'hypervibe-lifecycle-tools-'));
   SqliteAdapter.getInstance(path.join(tempDir, 'test.db')).migrate();
   cloudflarePlugin = await registerCloudflarePluginForTest();
+  await registerSendGridPluginForTest();
 });
 
 afterEach(() => {
   unregisterCloudflarePluginForTest();
+  unregisterSendGridPluginForTest();
   vi.restoreAllMocks();
   SqliteAdapter.resetInstance();
   rmSync(tempDir, { recursive: true, force: true });

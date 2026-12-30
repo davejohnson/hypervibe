@@ -3,10 +3,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { SqliteAdapter } from '../../adapters/db/sqlite.adapter.js';
-import { registerBuiltinSendGridBridge } from '../../adapters/providers/sendgrid/builtin-bridge.js';
 import { z } from 'zod';
 import { definePlugin, registerPlugin, resetPlugins } from '../../plugin/index.js';
-import { providerRegistry, type RegisteredProvider } from '../../domain/registry/provider.registry.js';
 import { createCommandContext } from '../context.js';
 import { verifyDnsIntegrationSource } from '../dns-integrations.js';
 import { migrationInboundHandoff } from '../migration-inbound-email.js';
@@ -21,7 +19,6 @@ import {
   type SendGridDomainAuthentication,
 } from '../../domain/plan/sendgrid-plugin.contract.js';
 import {
-  registerBuiltinSendGridIntegration,
   registerPluginSendGridIntegration,
   unregisterPluginSendGridIntegration,
   type SendGridTransport,
@@ -33,7 +30,6 @@ import { applyEmailAction } from '../../domain/services/email-apply.service.js';
 import { EMAIL_OPERATIONS, emailAuthorizationConfigHash, resolveEmailIntegrationState } from '../../domain/services/email-plan.service.js';
 
 let tempDir: string;
-let savedBuiltinSendGridProvider: RegisteredProvider | undefined;
 
 function makeMockTransport(overrides: Partial<SendGridTransport> = {}): SendGridTransport {
   return {
@@ -88,20 +84,11 @@ beforeEach(() => {
   SqliteAdapter.getInstance(path.join(tempDir, 'state.db')).migrate();
   unregisterPluginSendGridIntegration('test-plugin');
   resetPlugins();
-  if (!savedBuiltinSendGridProvider) savedBuiltinSendGridProvider = providerRegistry.get('sendgrid');
-  if (savedBuiltinSendGridProvider && !providerRegistry.has('sendgrid')) {
-    providerRegistry.register(savedBuiltinSendGridProvider);
-  }
-  registerBuiltinSendGridBridge();
 });
 
 afterEach(() => {
   unregisterPluginSendGridIntegration('test-plugin');
   resetPlugins();
-  if (savedBuiltinSendGridProvider && !providerRegistry.has('sendgrid')) {
-    providerRegistry.register(savedBuiltinSendGridProvider);
-  }
-  registerBuiltinSendGridBridge();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
   vi.unstubAllEnvs();
@@ -125,7 +112,7 @@ describe('SendGrid PR 2 transport routing and plugin_missing boundaries', () => 
       },
     });
 
-    registerBuiltinSendGridIntegration(undefined);
+    // No SendGrid plugin is registered by default.
 
     const checklist = requiredConnectionChecklist(ctx, spec);
     expect(checklist.required.find((entry) => entry.provider === 'sendgrid')).toMatchObject({
@@ -176,7 +163,7 @@ describe('SendGrid PR 2 transport routing and plugin_missing boundaries', () => 
 
     const registry = createCommandRegistry(ctx);
 
-    registerBuiltinSendGridIntegration(undefined);
+    // No SendGrid plugin is registered by default.
 
     for (const action of ['connect', 'describe', 'verify', 'add'] as const) {
       const res = await registry.execute('hv_connections', {
@@ -215,7 +202,7 @@ describe('SendGrid PR 2 transport routing and plugin_missing boundaries', () => 
     const registry = createCommandRegistry(ctx);
 
     // 1. Missing plugin returns UNSUPPORTED with pluginMissing metadata.
-    registerBuiltinSendGridIntegration(undefined);
+    // No SendGrid plugin is registered by default.
     const logsResult = await registry.execute('hv_logs', {
       source: 'sendgrid',
       project: project.name,
@@ -361,7 +348,7 @@ describe('SendGrid PR 2 transport routing and plugin_missing boundaries', () => 
     };
 
     // Missing integration blocks DNS verification, migration inbound check, and degrades sender readiness with install guidance.
-    registerBuiltinSendGridIntegration(undefined);
+    // No SendGrid plugin is registered by default.
     const blockedDns = await verifyDnsIntegrationSource(ctx, project, envSpec, frozenSource);
     expect(blockedDns).toEqual({
       ready: false,
@@ -431,7 +418,7 @@ describe('SendGrid PR 2 transport routing and plugin_missing boundaries', () => 
       services: { web: {} },
     });
 
-    registerBuiltinSendGridIntegration(undefined);
+    // No SendGrid plugin is registered by default.
 
     const state = await resolveEmailIntegrationState({
       project,
@@ -531,8 +518,6 @@ describe('SendGrid PR 2 transport routing and plugin_missing boundaries', () => 
 
     // 3. A plugin registering a SendGrid connect handler without sendgridIntegration is blocked before dispatch (OWASP A06).
     unregisterPluginSendGridIntegration('test-plugin');
-    registerBuiltinSendGridIntegration(undefined);
-    providerRegistry.unregister('sendgrid');
     const connectSpy = vi.fn().mockResolvedValue({ status: 'connected', provider: 'sendgrid' });
     registerPlugin(definePlugin({
       name: 'partial-sendgrid-plugin',

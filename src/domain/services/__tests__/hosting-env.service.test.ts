@@ -11,7 +11,10 @@ import { getSecretStore } from '../../../adapters/secrets/secret-store.js';
 import { adapterFactory } from '../../../domain/services/adapter.factory.js';
 import { assessSendGridScopes } from '../../plan/sendgrid-plugin.contract.js';
 import { resolveSendGridTransportThroughRegistry } from '../../registry/sendgrid-integration.registry.js';
-import '../../../adapters/providers/sendgrid/builtin-bridge.js';
+import {
+  registerSendGridPluginForTest,
+  unregisterSendGridPluginForTest,
+} from '../../../test/sendgrid-plugin-fixture.js';
 import type { Environment } from '../../../domain/entities/environment.entity.js';
 import type { Service } from '../../../domain/entities/service.entity.js';
 import type { IHostingAdapter } from '../../../domain/ports/hosting.port.js';
@@ -35,13 +38,15 @@ describe('hosting env var tools', () => {
   });
   let tempDir: string;
 
-  beforeEach(() => {
+  beforeEach(async () => {
     tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hypervibe-hosting-env-tools-'));
     SqliteAdapter.resetInstance();
     initializeDatabase(path.join(tempDir, 'hypervibe.db'));
+    await registerSendGridPluginForTest();
   });
 
   afterEach(() => {
+    unregisterSendGridPluginForTest();
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
     SqliteAdapter.resetInstance();
