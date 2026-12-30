@@ -15,14 +15,19 @@ import { runCli } from '../../interfaces/cli/run.js';
 import * as page from '../../application/local-connect-page.js';
 import * as paste from '../../application/local-paste-page.js';
 import * as signIn from '../../application/github-sign-in.js';
+import {
+  registerCloudflarePluginForTest,
+  unregisterCloudflarePluginForTest,
+} from '../../test/cloudflare-plugin-fixture.js';
 
 let directory: string;
-beforeEach(() => {
+beforeEach(async () => {
   directory = mkdtempSync(join(tmpdir(), 'hv-key-connect-'));
   vi.stubEnv('HYPERVIBE_DATA_DIR', directory);
   SqliteAdapter.resetInstance(); SecretStore.resetInstance(); SqliteAdapter.getInstance(join(directory, 'data.sqlite')).migrate();
+  await registerCloudflarePluginForTest();
 });
-afterEach(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); SqliteAdapter.resetInstance(); SecretStore.resetInstance(); rmSync(directory, { recursive: true, force: true }); });
+afterEach(() => { unregisterCloudflarePluginForTest(); vi.restoreAllMocks(); vi.unstubAllEnvs(); SqliteAdapter.resetInstance(); SecretStore.resetInstance(); rmSync(directory, { recursive: true, force: true }); });
 
 const connect = (input: Record<string, unknown>) => createCommandRegistry(createCommandContext())
   .execute('hv_connections', { action: 'connect', ...input }) as Promise<Record<string, any>>;
@@ -91,11 +96,14 @@ it('opens the GitHub package key page only after the GitHub sign-in, and leaves 
 
 it('refuses a provider or key that has no connect page', async () => {
   const open = vi.spyOn(page, 'connectProviderKeyInBrowser');
-  for (const input of [{ provider: 'stripe' }, { provider: 'cloudflare' }, { provider: 'sendgrid', credentialsKey: 'webhookKey' }]) {
+  for (const input of [{ provider: 'stripe' }, { provider: 'sendgrid', credentialsKey: 'webhookKey' }]) {
     const result = await connect(input);
     expect(result, JSON.stringify(input)).toMatchObject({ ok: false, error: { code: 'VALIDATION' } });
     expect(result.error.message).toContain('provider="sendgrid"');
   }
+  const missingScope = await connect({ provider: 'cloudflare' });
+  expect(missingScope).toMatchObject({ ok: false, error: { code: 'VALIDATION' } });
+  expect(missingScope.error.message).toContain('scope');
   expect(open).not.toHaveBeenCalled();
 });
 

@@ -9,19 +9,25 @@ import { createCloudConnections } from '../cloud-connections.js';
 import { createCommandRegistry } from '../commands.js';
 import { runWithWorkspaceDirectories } from '../../lib/workspace-context.js';
 import { runCli } from '../../interfaces/cli/run.js';
+import {
+  registerCloudflarePluginForTest,
+  unregisterCloudflarePluginForTest,
+} from '../../test/cloudflare-plugin-fixture.js';
 
 let root: string;
 const NOW = new Date('2026-09-20T12:00:00Z');
 const token = `hvc_12345678-1234-4234-8234-123456789abc_${'A'.repeat(43)}`;
 const secret = 'private-test-token-must-not-appear';
 const git = (...args: string[]) => execFileSync('git', args, { cwd: root, stdio: 'pipe' });
-beforeEach(() => {
+beforeEach(async () => {
   root = mkdtempSync(path.join(tmpdir(), 'hv-cloud-connections-'));
   SqliteAdapter.resetInstance();
   SqliteAdapter.getInstance(path.join(root, 'state.db')).migrate();
+  await registerCloudflarePluginForTest();
   git('init', '-b', 'review/connections'); git('remote', 'add', 'origin', 'https://github.com/studio/app.git');
 });
 afterEach(() => {
+  unregisterCloudflarePluginForTest();
   vi.restoreAllMocks(); vi.unstubAllGlobals(); vi.unstubAllEnvs();
   SqliteAdapter.resetInstance(); rmSync(root, { recursive: true, force: true });
 });

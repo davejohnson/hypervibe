@@ -2,6 +2,10 @@ import type { IProviderLifecycleAdapter } from '../../ports/provider.port.js';
 import { z } from 'zod';
 import { providerRegistry } from '../../registry/provider.registry.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  registerCloudflarePluginForTest,
+  unregisterCloudflarePluginForTest,
+} from '../../../test/cloudflare-plugin-fixture.js';
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import path from 'path';
@@ -228,11 +232,12 @@ function seedAcceptedRailwayCiProject(params: {
   return ciProject;
 }
 
-beforeEach(() => {
+beforeEach(async () => {
   vi.spyOn(PublicDnsClient.prototype, 'query').mockResolvedValue({ status: 'unknown' });
   SqliteAdapter.resetInstance();
   const dir = mkdtempSync(path.join(tmpdir(), 'hypervibe-plan-'));
   SqliteAdapter.getInstance(path.join(dir, 'test.db')).migrate();
+  await registerCloudflarePluginForTest();
   project = new ProjectRepository().create({ name: 'plan-test', defaultPlatform: 'railway' });
   vi.spyOn(GitHubAdapter.prototype, 'getRepository').mockResolvedValue({ default_branch: 'main' });
   vi.spyOn(GitHubAdapter.prototype, 'listEnvironmentSecrets').mockResolvedValue([
@@ -255,6 +260,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  unregisterCloudflarePluginForTest();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });

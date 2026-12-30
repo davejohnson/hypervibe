@@ -95,6 +95,16 @@ const rules: Rule[] = [
       || target.startsWith('plugins/appstoreconnect')
       || target === '@hypervibe/plugin-appstoreconnect',
   },
+  {
+    name: 'core-imports-cloudflare',
+    why: 'Cloudflare API adapters and transports live in the opt-in @hypervibe/plugin-cloudflare plugin. Core src/ may only keep pure OpenTofu renderers and narrow plugin contracts.',
+    violates: ({ target }) => target === 'src/adapters/providers/cloudflare/cloudflare.adapter'
+      || target === 'src/adapters/providers/cloudflare/turnstile.client'
+      || target === 'src/adapters/providers/cloudflare/builtin-bridge'
+      || target === 'src/domain/services/cloudflare-ops.service'
+      || target.startsWith('plugins/cloudflare')
+      || target === '@hypervibe/plugin-cloudflare',
+  },
 ];
 
 function observe(): Record<string, string[]> {

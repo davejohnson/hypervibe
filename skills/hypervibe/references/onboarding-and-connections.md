@@ -107,15 +107,21 @@ Unknown credential-chain errors do not establish missing authentication.
   share the prefilled link and run
   `hv_connections provider="github" action="connect" role="packageReadToken"`.
 - **SendGrid, Railway, Cloudflare:** `hv_connections` with
-  `action="connect"` (and `scope="<domain>"` for Cloudflare) opens a local page
+  `action="connect"` (and `scope="<domain>"` for Cloudflare, once
+  `@hypervibe/plugin-cloudflare` is installed) opens a local page
   that links to the provider's key page, validates the pasted credentials, and
   stores them encrypted. Share the link and call again once saved; do not ask
   the user to paste keys into `.env` (existing private files still work via
   `credentialsRef`).
 - **Optional plugins:** Extra non-core integrations (such as
+  `@hypervibe/plugin-cloudflare` for Cloudflare DNS/Registrar/Turnstile/Workers,
+  `@hypervibe/plugin-appstoreconnect` for iOS/App Store Connect,
+  `@hypervibe/plugin-gcp-gpu` for Cloud Run GPUs, and
   `@hypervibe/plugin-testmail` for temporary test inboxes) are installed via
   `hypervibe plugin add <package-or-path>` and automatically register their own
-  providers, `hv_logs` sources, and guidance when loaded.
+  providers, transports, commands, `hv_logs` sources, and guidance when loaded.
+  Core GCP (including Cloud DNS), AWS (including Route 53), and Azure (including
+  Azure DNS) deployments need zero plugins.
 - **AWS:** `hv_connections provider="aws" action="connect"` opens an AWS sign-in
   where the person approves the listed changes (Hypervibe selects account and
   region; do not ask). If AWS shows `400 Bad Request`, the browser has an expired

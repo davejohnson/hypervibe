@@ -1,4 +1,4 @@
-import { afterEach, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import path from 'node:path';
 import { tmpdir } from 'node:os';
@@ -10,7 +10,12 @@ import * as tofu from '../engine-shared.js';
 import * as secrets from '../engine-secrets.js';
 import { hashEnvValue } from '../../domain/ports/observe.port.js';
 import { canonicalJsonSha256 } from '../../lib/canonical-json.js';
-import { CloudflareTurnstile, turnstileWidgetName } from '../../adapters/providers/cloudflare/turnstile.client.js';
+import { turnstileWidgetName } from '../../domain/spec/turnstile.js';
+import {
+  registerCloudflarePluginForTest,
+  unregisterCloudflarePluginForTest,
+  type CloudflarePluginModule,
+} from '../../test/cloudflare-plugin-fixture.js';
 import { reviewTurnstilePlan, turnstileConfiguration, type TurnstileWidgetIntent } from '../../adapters/providers/cloudflare/tofu/turnstile-widget.js';
 import { planRunDocumentSchema } from '../../domain/plan/converge.executor.js';
 import { projectSpecSchema } from '../../domain/spec/spec.schema.js';
@@ -23,7 +28,12 @@ const fields = { WIDGET_ID: { ownership: 'delegated', principal: 'cloudflare', e
 const environment = { hosting: { provider: 'aws' }, services: { web: {} }, turnstile: selected };
 const widgets = 'https://api.cloudflare.com/client/v4/accounts/' + account + '/challenges/widgets';
 const dirs: string[] = [];
+let cloudflarePlugin: CloudflarePluginModule;
+beforeEach(async () => {
+  cloudflarePlugin = await registerCloudflarePluginForTest();
+});
 afterEach(() => {
+  unregisterCloudflarePluginForTest();
   vi.restoreAllMocks(); vi.unstubAllGlobals(); vi.unstubAllEnvs(); SqliteAdapter.resetInstance();
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
@@ -154,7 +164,7 @@ it('validates the account, hostnames, mode and distinct delegated runtime slots'
 });
 
 it('refuses malformed answers, a missing widget and errors that echo a secret', async () => {
-  const client = (body: unknown, status = 200) => new CloudflareTurnstile(account, 'fixture', vi.fn(async () => Response.json(body, { status })));
+  const client = (body: unknown, status = 200) => new cloudflarePlugin.CloudflareTurnstile(account, 'fixture', vi.fn(async () => Response.json(body, { status })));
   await expect(client({ success: true, result: [owned], result_info: { page: 2 } }).list()).rejects.toThrow(/could not verify/);
   await expect(client({ success: true, result: [owned, owned], result_info: { page: 1 } }).list()).rejects.toThrow(/could not verify/);
   // A widget with a hostname Hypervibe cannot manage is listed as such; one without a usable site key is refused.
@@ -164,7 +174,7 @@ it('refuses malformed answers, a missing widget and errors that echo a secret', 
   await expect(client({ success: true, result: [], result_info: { page: 1 } }).read(siteKey)).rejects.toThrow(/could not verify/);
   await expect(client({ success: true, result: { ...owned, sitekey: 'other', secret } }).pair(siteKey)).rejects.toThrow(/^((?!example_private_widget_secret).)*$/);
   await expect(client({ success: false, errors: [{ message: secret }] }, 403).pair(siteKey)).rejects.toThrow(/^((?!example_private_widget_secret).)*$/);
-  expect(() => new CloudflareTurnstile('not-an-account', 'fixture')).toThrow(/could not verify/);
+  expect(() => new cloudflarePlugin.CloudflareTurnstile('not-an-account', 'fixture')).toThrow(/could not verify/);
   // The secret and timestamps stay out of the fingerprint used to detect a changed widget.
   const first = await client({ success: true, result: [owned], result_info: { page: 1 } }).read(siteKey);
   const later = await client({ success: true, result: [{ ...owned, modified_on: '2026-02-02T00:00:00Z', secret }], result_info: { page: 1 } }).read(siteKey);
@@ -179,7 +189,7 @@ it('reads every page of widgets, refuses a count that disagrees and tolerates un
       const number = Number(new URL(url).searchParams.get('page'));
       return Response.json({ success: true, result: pages[number - 1] ?? [], result_info: { page: number, ...info(number) } });
     });
-    return { request, client: new CloudflareTurnstile(account, 'fixture', request as never) };
+    return { request, client: new cloudflarePlugin.CloudflareTurnstile(account, 'fixture', request as never) };
   };
   const full = Array.from({ length: 100 }, (_, n) => row(n));
   // Cloudflare's result_info carries no page count, so a full page always means another request.

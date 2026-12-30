@@ -1,7 +1,14 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { formatCommandResult, PRESENTED_COMMAND_IDS } from '../presentation.js';
 import { commandError, commandSuccess } from '../results.js';
 import { connectionSetupDetails } from '../../domain/services/connection-guidance.js';
+import {
+  registerCloudflarePluginForTest,
+  unregisterCloudflarePluginForTest,
+} from '../../test/cloudflare-plugin-fixture.js';
+
+beforeEach(async () => { await registerCloudflarePluginForTest(); });
+afterEach(() => { unregisterCloudflarePluginForTest(); });
 
 describe('command presentation', () => {
   it('keeps handoff links intact for people and agents reading text only', () => {

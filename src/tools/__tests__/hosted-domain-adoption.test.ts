@@ -3,9 +3,12 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { SqliteAdapter } from '../../adapters/db/sqlite.adapter.js';
-import { HttpDnsObserver } from '../../adapters/dns-observation/http-observer.js';
 import { PublicDnsClient } from '../../adapters/dns/public-dns.client.js';
-import { CloudflareAdapter } from '../../adapters/providers/cloudflare/cloudflare.adapter.js';
+import {
+  registerCloudflarePluginForTest,
+  unregisterCloudflarePluginForTest,
+  type CloudflarePluginModule,
+} from '../../test/cloudflare-plugin-fixture.js';
 import { parseEnginePlan, translateEnginePlan } from '../../adapters/engine/opentofu/plan-mapping.js';
 import type { OpenTofuEngine } from '../../adapters/engine/opentofu/engine.js';
 import { createCommandRegistry } from '../../application/commands.js';
@@ -32,14 +35,17 @@ const dns = { provider: 'cloudflare', zone: { id: zoneId, name: hostname, accoun
   policy: { proxy: 'on' },
   adoptRecords: [{ id: recordId, name: hostname, type: 'CNAME', values: [target] }] };
 let directory: string;
-beforeEach(() => {
+let cloudflarePlugin: CloudflarePluginModule;
+beforeEach(async () => {
   directory = mkdtempSync(join(tmpdir(), 'hv-existing-domain-'));
   vi.stubEnv('HYPERVIBE_DATA_DIR', directory);
   vi.stubEnv('HYPERVIBE_DISABLE_REPO_SPEC', '1');
   SqliteAdapter.resetInstance();
   SqliteAdapter.getInstance(join(directory, 'test.sqlite')).migrate();
+  cloudflarePlugin = await registerCloudflarePluginForTest();
 });
 afterEach(() => {
+  unregisterCloudflarePluginForTest();
   vi.restoreAllMocks(); vi.unstubAllEnvs();
   SqliteAdapter.resetInstance(); rmSync(directory, { recursive: true, force: true });
 });
@@ -69,16 +75,17 @@ async function fixture() {
   vi.spyOn(ctx.adapterFactory, 'getProviderAdapter').mockResolvedValue({ success: true, adapter: adapter as unknown as IProviderLifecycleAdapter });
   const connection = ctx.repos.connections.create({ provider: 'cloudflare', credentialsEncrypted: ctx.secretStore.encryptObject({ apiToken: 'synthetic-token', accountId }) });
   ctx.repos.connections.updateStatus(connection.id, 'verified');
-  vi.spyOn(CloudflareAdapter.prototype, 'checkMaintenanceEdgePrerequisites').mockResolvedValue({ ready: true });
+  vi.spyOn(cloudflarePlugin.CloudflareAdapter.prototype, 'checkMaintenanceEdgePrerequisites').mockResolvedValue({ ready: true });
   const railway = ctx.repos.connections.create({ provider: 'railway', credentialsEncrypted: ctx.secretStore.encryptObject({ apiToken: 'synthetic-hosting' }) });
   ctx.repos.connections.updateStatus(railway.id, 'verified');
-  vi.spyOn(HttpDnsObserver.prototype, 'observeZone').mockResolvedValue({ status: 'present', value: { identity, providerNativeId: zoneId,
+  vi.spyOn(cloudflarePlugin.CloudflareHttpDnsObserver.prototype, 'observeZone').mockResolvedValue({ status: 'present', value: { identity, providerNativeId: zoneId,
     dnssec: 'disabled', visibility: 'public', nameservers: ['ns.example.net'] } });
   const records: DnsObservedRecord[] = [
     { nativeId: `${zoneId}/${recordId}`, name: hostname, type: 'CNAME', values: [target], ttl: 1, proxied: true },
     { nativeId: `${zoneId}/${'d'.repeat(32)}`, name: hostname, type: 'TXT', values: ['v=spf1 -all'], ttl: 300, proxied: false },
   ];
-  vi.spyOn(HttpDnsObserver.prototype, 'observeRecordSets').mockImplementation(async (name, type) => {
+  vi.spyOn(cloudflarePlugin.CloudflareHttpDnsObserver.prototype, 'observeRecordSets').mockImplementation(async (...args: unknown[]) => {
+    const [name, type] = args as [string, string];
     const matches = records.filter(record => record.name === name && record.type === type);
     return matches.length ? { status: 'present', value: structuredClone(matches) } : { status: 'absent' };
   });
@@ -180,7 +187,7 @@ it.each(['none', 'settings', 'binding', 'restored binding'])('uses the saved DNS
     });
   }
   if (race !== 'none') {
-    const observe = vi.mocked(HttpDnsObserver.prototype.observeZone);
+    const observe = vi.mocked(cloudflarePlugin.CloudflareHttpDnsObserver.prototype.observeZone);
     const read = observe.getMockImplementation()!;
     observe.mockImplementationOnce(async () => {
       if (race === 'settings') new SpecStore().merge(f.project, { environments: { staging: { dns: { ttl: 900 } } } });

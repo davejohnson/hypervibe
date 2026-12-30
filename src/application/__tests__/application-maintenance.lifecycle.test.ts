@@ -13,7 +13,10 @@ import type { ObservedState } from '../../domain/ports/observe.port.js';
 import type { IProviderAdapter } from '../../domain/ports/provider.port.js';
 import { projectSpecSchema, type EnvironmentSpec } from '../../domain/spec/spec.schema.js';
 import { adapterFactory } from '../../domain/services/adapter.factory.js';
-import * as cloudflare from '../../domain/services/cloudflare-ops.service.js';
+import {
+  registerBuiltinCloudflareIntegration,
+  type CloudflareEdgeTransport,
+} from '../../domain/registry/cloudflare-integration.registry.js';
 import * as databaseAccess from '../../domain/services/database-access.service.js';
 import * as databaseOps from '../../domain/services/database-ops.service.js';
 import * as postgres from '../../domain/services/postgres-maintenance.service.js';
@@ -44,6 +47,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  registerBuiltinCloudflareIntegration(undefined);
   vi.restoreAllMocks();
   SqliteAdapter.resetInstance();
   rmSync(directory, { recursive: true, force: true });
@@ -169,10 +173,13 @@ function harness(options: { drainingPausedCron?: boolean } = {}) {
       return { success: true, message: 'Normal traffic restored' };
     }),
   };
-  vi.spyOn(cloudflare, 'getCloudflareAdapter').mockReturnValue({
-    adapter: edgeAdapter,
-    scope: 'example.com',
-  } as unknown as ReturnType<typeof cloudflare.getCloudflareAdapter>);
+  registerBuiltinCloudflareIntegration({
+    owner: 'test:cloudflare',
+    edge: () => ({
+      transport: edgeAdapter as unknown as CloudflareEdgeTransport,
+      scope: 'example.com',
+    }),
+  });
   const observe = (desired = spec) => observeEnvironmentMaintenance({
     project, environment: currentEnvironment(), environmentSpec: desired, hostingAdapter: adapter,
   });

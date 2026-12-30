@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { Route53Client } from '@aws-sdk/client-route-53';
 import type { DnsZoneIdentity } from '../../../domain/ports/dns.port.js';
+import { loadCloudflarePluginModule } from '../../../test/cloudflare-plugin-fixture.js';
 import { HttpDnsObserver } from '../http-observer.js';
 import { AwsDnsObserver } from '../aws-observer.js';
 
@@ -28,15 +29,17 @@ function httpFixture(handler: (url: URL) => Response) {
   });
 }
 
-describe('Cloudflare exact-zone read-only transport', () => {
+describe('Cloudflare exact-zone read-only transport (via @hypervibe/plugin-cloudflare)', () => {
   it('retains MX preference rather than treating exchange alone as the value', async () => {
+    const { CloudflareHttpDnsObserver } = await loadCloudflarePluginModule();
     const transport = httpFixture(url => url.pathname.endsWith('/dns_records') ? json({ success: true,
       result: [{ id: 'mx1', name: 'example.com', type: 'MX', content: 'mail.example.com', priority: 10, ttl: 300 }],
       result_info: { page: 1, total_pages: 1, total_count: 1, per_page: 100 } }) : url.pathname.endsWith('/dnssec') ? json({}, 403) : json(cfZone));
-    expect(await new HttpDnsObserver(cf, 'private-token', transport).observeRecordSets('example.com', 'MX'))
+    expect(await new CloudflareHttpDnsObserver(cf, 'private-token', transport).observeRecordSets('example.com', 'MX'))
       .toMatchObject({ status: 'present', value: [{ nativeId: 'zone-1/mx1', values: ['10 mail.example.com'] }] });
   });
   it('reads every page and preserves native record identities, TTL and proxy state', async () => {
+    const { CloudflareHttpDnsObserver } = await loadCloudflarePluginModule();
     const transport = httpFixture(url => {
       if (url.pathname.endsWith('/dnssec')) return json({ success: true, result: { status: 'active' } });
       if (!url.pathname.endsWith('/dns_records')) return json(cfZone);
@@ -44,39 +47,44 @@ describe('Cloudflare exact-zone read-only transport', () => {
       expect(url.searchParams.get('name')).toBe('_verify.example.com');
       return json({ success: true, result: [{ id: `record-${page}`, name: '_verify.example.com', type: 'TXT', content: `token-${page}`, ttl: 300, proxied: false }], result_info: { page, total_pages: 2, total_count: 2, per_page: 1 } });
     });
-    const result = await new HttpDnsObserver(cf, 'private-token', transport).observeRecordSets('_verify.example.com', 'TXT');
+    const result = await new CloudflareHttpDnsObserver(cf, 'private-token', transport).observeRecordSets('_verify.example.com', 'TXT');
     expect(result).toMatchObject({ status: 'present', value: [
       { nativeId: 'zone-1/record-1', values: ['token-1'], ttl: 300, proxied: false },
       { nativeId: 'zone-1/record-2', values: ['token-2'] },
     ] });
   });
   it.each([403, 429, 500])('classifies HTTP %i as unknown and excludes echoed credentials', async status => {
+    const { CloudflareHttpDnsObserver } = await loadCloudflarePluginModule();
     const transport = httpFixture(() => json({ errors: ['private-token'] }, status));
-    const result = await new HttpDnsObserver(cf, 'private-token', transport).observeZone();
+    const result = await new CloudflareHttpDnsObserver(cf, 'private-token', transport).observeZone();
     expect(result.status).toBe('unknown'); expect(JSON.stringify(result)).not.toContain('private-token');
   });
   it('distinguishes confirmed 404 zone absence from permission failure', async () => {
-    expect(await new HttpDnsObserver(cf, 'private-token', httpFixture(() => json({}, 404))).observeZone()).toEqual({ status: 'absent' });
+    const { CloudflareHttpDnsObserver } = await loadCloudflarePluginModule();
+    expect(await new CloudflareHttpDnsObserver(cf, 'private-token', httpFixture(() => json({}, 404))).observeZone()).toEqual({ status: 'absent' });
   });
   it('accepts the documented empty collection with zero total pages, but rejects a truncated collection', async () => {
+    const { CloudflareHttpDnsObserver } = await loadCloudflarePluginModule();
     for (const total_count of [0, 3]) {
       const transport = httpFixture(url => url.pathname.endsWith('/dns_records') ? json({ success: true, result: [], result_info: { page: 1, total_pages: total_count ? 1 : 0, per_page: 100, total_count } })
         : url.pathname.endsWith('/dnssec') ? json({}, 403) : json(cfZone));
-      expect(await new HttpDnsObserver(cf, 'private-token', transport).observeRecordSets('www.example.com', 'A')).toMatchObject({ status: total_count ? 'unknown' : 'absent' });
+      expect(await new CloudflareHttpDnsObserver(cf, 'private-token', transport).observeRecordSets('www.example.com', 'A')).toMatchObject({ status: total_count ? 'unknown' : 'absent' });
     }
   });
   it('rejects a same-name zone in another account before reading records', async () => {
+    const { CloudflareHttpDnsObserver } = await loadCloudflarePluginModule();
     const transport = httpFixture(() => json({ ...cfZone, result: { ...cfZone.result, account: { id: 'other-account' } } }));
-    expect((await new HttpDnsObserver(cf, 'private-token', transport).observeRecordSets('example.com', 'A')).status).toBe('unknown');
+    expect((await new CloudflareHttpDnsObserver(cf, 'private-token', transport).observeRecordSets('example.com', 'A')).status).toBe('unknown');
     expect(transport).toHaveBeenCalledTimes(1);
   });
   it('rejects incomplete pagination and records outside an exact-name filter', async () => {
+    const { CloudflareHttpDnsObserver } = await loadCloudflarePluginModule();
     for (const result of [
       { success: true, result: [], result_info: { page: 1 } },
       { success: true, result: [{ id: 'other', name: 'other.example.com', type: 'A', content: '192.0.2.1', ttl: 60 }], result_info: { page: 1, total_pages: 1 } },
     ]) {
       const transport = httpFixture(url => url.pathname.endsWith('/dns_records') ? json(result) : url.pathname.endsWith('/dnssec') ? json({}, 403) : json(cfZone));
-      expect((await new HttpDnsObserver(cf, 'private-token', transport).observeRecordSets('www.example.com', 'A')).status).toBe('unknown');
+      expect((await new CloudflareHttpDnsObserver(cf, 'private-token', transport).observeRecordSets('www.example.com', 'A')).status).toBe('unknown');
     }
   });
 });

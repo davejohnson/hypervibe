@@ -1,6 +1,10 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Route53Client } from '@aws-sdk/client-route-53';
 import type { CommandContext } from '../../../application/context.js';
+import {
+  registerCloudflarePluginForTest,
+  unregisterCloudflarePluginForTest,
+} from '../../../test/cloudflare-plugin-fixture.js';
 import { discoverDnsZone } from '../discover-zone.js';
 import * as connections from '../connections.js';
 import type { Connection } from '../../../domain/entities/connection.entity.js';
@@ -28,7 +32,8 @@ function transport(reply: (url: URL) => unknown) {
   vi.stubGlobal('fetch', get); return get;
 }
 const cf = (rows = [zone]) => ({ success: true, result: rows, result_info: { page: 1, total_pages: 1, per_page: 50, total_count: rows.length } });
-afterEach(() => { vi.unstubAllGlobals(); vi.restoreAllMocks(); });
+beforeEach(async () => { await registerCloudflarePluginForTest(); });
+afterEach(() => { unregisterCloudflarePluginForTest(); vi.unstubAllGlobals(); vi.restoreAllMocks(); });
 
 describe('public delegation and verified native zone discovery', () => {
   it('selects the delegated child zone and pins the exact repository connection', async () => {

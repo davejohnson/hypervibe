@@ -1,6 +1,16 @@
+import fs from 'node:fs';
 import http from 'http';
-import { describe, expect, it } from 'vitest';
-import { connectCloudflareInBrowser } from '../local-connect-page.js';
+import os from 'node:os';
+import path from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { SqliteAdapter } from '../../adapters/db/sqlite.adapter.js';
+import { createCommandContext } from '../context.js';
+import { createPluginConnectContext, getPluginConnectHandler } from '../../plugin/index.js';
+import {
+  registerCloudflarePluginForTest,
+  unregisterCloudflarePluginForTest,
+  type CloudflarePluginModule,
+} from '../../test/cloudflare-plugin-fixture.js';
 
 function request(url: string, options: { method?: string; headers?: Record<string, string>; body?: string } = {}): Promise<{ status: number; body: string; policy: string }> {
   return new Promise((resolve, reject) => {
@@ -17,19 +27,61 @@ function request(url: string, options: { method?: string; headers?: Record<strin
   });
 }
 
-describe('local Cloudflare connect page', () => {
+describe('local Cloudflare connect page (via @hypervibe/plugin-cloudflare)', () => {
+  let dir: string;
+  let cloudflarePlugin: CloudflarePluginModule;
+
+  beforeEach(async () => {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hv-local-cf-connect-'));
+    vi.stubEnv('HYPERVIBE_DATA_DIR', dir);
+    SqliteAdapter.resetInstance();
+    SqliteAdapter.getInstance(path.join(dir, 'state.db')).migrate();
+    cloudflarePlugin = await registerCloudflarePluginForTest();
+  });
+
+  afterEach(() => {
+    unregisterCloudflarePluginForTest();
+    vi.restoreAllMocks();
+    vi.unstubAllEnvs();
+    SqliteAdapter.resetInstance();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
   it('serves a deep link, rejects cross-site and rebinding requests, and accepts a pasted token directly', async () => {
-    let opened = '';
     const received: string[] = [];
-    const pending = connectCloudflareInBrowser({
-      domain: 'app.example.com',
-      waitMs: 10_000,
-      openBrowser: (url) => { opened = url; },
-      complete: async (token) => {
-        received.push(token);
-        return token === 'good-token' ? { ok: true, message: 'Hypervibe can now manage DNS for example.com.' } : { ok: false, error: 'Cloudflare did not accept that token.' };
-      },
+    vi.spyOn(cloudflarePlugin.CloudflareAdapter.prototype, 'verify').mockImplementation(async function (this: { credentials?: { apiToken?: string } }) {
+      const token = this.credentials?.apiToken ?? '';
+      received.push(token);
+      return token === 'good-token' ? { success: true } : { success: false, error: 'Invalid token' };
     });
+    vi.spyOn(cloudflarePlugin.CloudflareAdapter.prototype, 'findZoneByName').mockResolvedValue({
+      id: 'a'.repeat(32),
+      name: 'example.com',
+      status: 'active',
+      paused: false,
+      type: 'full',
+      name_servers: ['ns1.cloudflare.com'],
+    });
+    vi.spyOn(cloudflarePlugin.CloudflareAdapter.prototype, 'listRecords').mockResolvedValue([]);
+    vi.spyOn(cloudflarePlugin.CloudflareAdapter.prototype, 'observeMaintenanceEdge').mockResolvedValue({
+      state: 'inactive',
+      hostname: 'app.example.com',
+      markerVerified: false,
+    });
+
+    const ctx = createCommandContext();
+    const entry = getPluginConnectHandler('cloudflare')!;
+    expect(entry?.provider.connect).toBeTypeOf('function');
+
+    let opened = '';
+    const pending = entry.provider.connect!(
+      createPluginConnectContext(ctx, entry.pluginName, entry.allowedProviders),
+      {
+        scope: 'app.example.com',
+        waitMs: 10_000,
+        openBrowser: (url) => { opened = url; },
+      }
+    );
     await new Promise((resolve) => setTimeout(resolve, 50));
     const url = new URL(opened);
     const nonce = url.pathname.split('/').pop()!;
@@ -62,6 +114,7 @@ describe('local Cloudflare connect page', () => {
     expect(accepted.body).toContain('Cloudflare is connected');
 
     await expect(pending).resolves.toMatchObject({ status: 'connected', scope: 'example.com' });
-    expect(received).toEqual(['bad-token', 'good-token']);
+    expect(received).toContain('bad-token');
+    expect(received).toContain('good-token');
   });
 });

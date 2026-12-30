@@ -19,7 +19,11 @@ import * as envParser from '../../utils/env-parser.js';
 // Importing adapters registers providers in the registry.
 import { RailwayAdapter } from '../../adapters/providers/railway/railway.adapter.js';
 import { GitHubAdapter } from '../../adapters/providers/github/github.adapter.js';
-import { CloudflareAdapter } from '../../adapters/providers/cloudflare/cloudflare.adapter.js';
+import {
+  registerCloudflarePluginForTest,
+  unregisterCloudflarePluginForTest,
+  type CloudflarePluginModule,
+} from '../../test/cloudflare-plugin-fixture.js';
 import { S3StorageAdapter } from '../../adapters/providers/aws/s3.adapter.js';
 import '../../adapters/providers/gcp/cloudrun.adapter.js';
 import { StripeProjectsAdapter } from '../../adapters/providers/secretmanagers/stripe-projects.adapter.js';
@@ -55,16 +59,20 @@ const originalGitHubTokenEnvironment = Object.fromEntries(
   githubTokenEnvironmentNames.map((name) => [name, process.env[name]])
 );
 
-beforeEach(() => {
+let cloudflarePlugin: CloudflarePluginModule;
+
+beforeEach(async () => {
   for (const name of githubTokenEnvironmentNames) {
     delete process.env[name];
   }
   SqliteAdapter.resetInstance();
   tempDir = mkdtempSync(path.join(tmpdir(), 'hypervibe-connections-tools-'));
   SqliteAdapter.getInstance(path.join(tempDir, 'test.db')).migrate();
+  cloudflarePlugin = await registerCloudflarePluginForTest();
 });
 
 afterEach(() => {
+  unregisterCloudflarePluginForTest();
   vi.restoreAllMocks();
   vi.mocked(runGcpBootstrap).mockReset();
   vi.mocked(runGcpProjectRemoval).mockReset();
@@ -495,7 +503,7 @@ describe('hv_connections', () => {
         CLOUDFLARE_WORKERS_ACCOUNT_ID: 'account_from_stripe_projects',
       }),
     });
-    vi.spyOn(CloudflareAdapter.prototype, 'verify').mockResolvedValue({
+    vi.spyOn(cloudflarePlugin.CloudflareAdapter.prototype, 'verify').mockResolvedValue({
       success: true,
       tokenKind: 'account',
     });
@@ -1404,7 +1412,7 @@ describe('hv_connections', () => {
   });
 
   it('surfaces provider verification warnings without failing the connection', async () => {
-    vi.spyOn(CloudflareAdapter.prototype, 'verify').mockResolvedValue({
+    vi.spyOn(cloudflarePlugin.CloudflareAdapter.prototype, 'verify').mockResolvedValue({
       success: true,
       tokenKind: 'account',
       warning: 'Token is valid, but zone access was not confirmed.',

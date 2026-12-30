@@ -1,4 +1,8 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  registerCloudflarePluginForTest,
+  unregisterCloudflarePluginForTest,
+} from '../../test/cloudflare-plugin-fixture.js';
 import * as dnsAccess from '../../adapters/dns-observation/connections.js';
 import * as discover from '../../adapters/dns-observation/discover-zone.js';
 import * as awsSetup from '../../adapters/providers/aws/aws-setup.client.js';
@@ -29,7 +33,13 @@ const launch = (provider: 'aws' | 'azure' | 'cloudrun', name = 'dev', extra: Rec
   launchEnvironment(ctx, { project, spec: { environments: { [name]: environment(provider, extra) } } as never, specRevision: 1, environmentName: name, ...params });
 
 describe('hv_launch on AWS and Azure', () => {
-  beforeEach(() => { for (const mock of [gcpBootstrap, connectAzure, resolveAzureConnection, connectAws, resolveAwsEngineContext]) mock.mockReset(); });
+  beforeEach(async () => {
+    for (const mock of [gcpBootstrap, connectAzure, resolveAzureConnection, connectAws, resolveAwsEngineContext]) mock.mockReset();
+    await registerCloudflarePluginForTest();
+  });
+  afterEach(() => {
+    unregisterCloudflarePluginForTest();
+  });
 
   it('stops a new app before billing or sign-in when the requested locations conflict', async () => {
     const adapter = vi.spyOn(infrastructure, 'engineGcpAdapter').mockResolvedValue(undefined);

@@ -5,7 +5,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { SqliteAdapter } from '../../adapters/db/sqlite.adapter.js';
 import { createCommandContext } from '../context.js';
 import { applyInfrastructureEngine, planInfrastructureEngine, verifyGcpDnsSource } from '../infrastructure-engine.js';
-import { CloudflareAdapter } from '../../adapters/providers/cloudflare/cloudflare.adapter.js';
+import {
+  registerCloudflarePluginForTest,
+  unregisterCloudflarePluginForTest,
+  type CloudflarePluginModule,
+} from '../../test/cloudflare-plugin-fixture.js';
 import * as dns from '../dns-engine.js';
 import * as absence from '../dns-absence.js';
 import * as frontend from '../google-https-route.js';
@@ -22,11 +26,13 @@ vi.mock('../../adapters/providers/gcp/gcp-image-repository.js', async (original)
   observeImageRepository: async () => ({ state: 'present' as const }) }));
 
 let directory: string;
-beforeEach(() => {
+let cloudflarePlugin: CloudflarePluginModule;
+beforeEach(async () => {
   SqliteAdapter.resetInstance(); directory = mkdtempSync(path.join(tmpdir(), 'hv-gcp-dns-stages-'));
   SqliteAdapter.getInstance(path.join(directory, 'test.db')).migrate();
+  cloudflarePlugin = await registerCloudflarePluginForTest();
 });
-afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); SqliteAdapter.resetInstance(); rmSync(directory, { recursive: true, force: true }); });
+afterEach(() => { unregisterCloudflarePluginForTest(); vi.restoreAllMocks(); vi.unstubAllGlobals(); SqliteAdapter.resetInstance(); rmSync(directory, { recursive: true, force: true }); });
 
 function fixture(options: { owned?: boolean; mapping?: boolean; apiMapping?: boolean; remove?: boolean } = {}) {
   const ctx = createCommandContext();
@@ -568,9 +574,9 @@ describe('Google hosting and DNS stage composition', () => {
 
   it('stages a reviewed Cloudflare purchase before DNS or hosting work', async () => {
     const { f, name } = registrarFixture();
-    vi.spyOn(CloudflareAdapter.prototype, 'checkRegistrarDomains').mockResolvedValue([{ name, registrable: true,
+    vi.spyOn(cloudflarePlugin.CloudflareAdapter.prototype, 'checkRegistrarDomains').mockResolvedValue([{ name, registrable: true,
       tier: 'standard', pricing: { currency: 'USD', registration_cost: '10.00', renewal_cost: '11.00' } }]);
-    const purchase = vi.spyOn(CloudflareAdapter.prototype, 'createRegistrarRegistration').mockResolvedValue({
+    const purchase = vi.spyOn(cloudflarePlugin.CloudflareAdapter.prototype, 'createRegistrarRegistration').mockResolvedValue({
       state: 'succeeded', completed: true, created_at: '2026-01-02T03:04:05Z', updated_at: '2026-01-02T03:04:06Z', links: { self: '/status' } });
     const params = { ...f, specRevision: 1, environmentName: 'staging' };
     const plan = await planInfrastructureEngine(f.ctx, params);

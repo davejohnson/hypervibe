@@ -22,7 +22,11 @@ import { ServiceRepository } from '../../adapters/db/repositories/service.reposi
 import { ComponentRepository } from '../../adapters/db/repositories/component.repository.js';
 import { RunRepository } from '../../adapters/db/repositories/run.repository.js';
 import { getSecretStore } from '../../adapters/secrets/secret-store.js';
-import { CloudflareAdapter } from '../../adapters/providers/cloudflare/cloudflare.adapter.js';
+import {
+  registerCloudflarePluginForTest,
+  unregisterCloudflarePluginForTest,
+  type CloudflarePluginModule,
+} from '../../test/cloudflare-plugin-fixture.js';
 import { PublicDnsClient } from '../../adapters/dns/public-dns.client.js';
 import { GitHubAdapter } from '../../adapters/providers/github/github.adapter.js';
 import {
@@ -94,12 +98,14 @@ providerRegistry.register({
 
 
 let tempDir: string;
+let cloudflarePlugin: CloudflarePluginModule;
 
-beforeEach(() => {
+beforeEach(async () => {
   vi.spyOn(PublicDnsClient.prototype, 'query').mockResolvedValue({ status: 'unknown' });
   SqliteAdapter.resetInstance();
   tempDir = mkdtempSync(path.join(tmpdir(), 'hypervibe-core-tools-'));
   SqliteAdapter.getInstance(path.join(tempDir, 'test.db')).migrate();
+  cloudflarePlugin = await registerCloudflarePluginForTest();
   vi.spyOn(GitHubAdapter.prototype, 'getRepository').mockResolvedValue({ default_branch: 'main' });
   vi.spyOn(GitHubAdapter.prototype, 'listEnvironmentSecrets').mockResolvedValue([
     'RAILWAY_API_TOKEN',
@@ -111,6 +117,7 @@ beforeEach(() => {
 
 afterEach(() => {
   unregisterAppStorePluginForTest();
+  unregisterCloudflarePluginForTest();
   vi.restoreAllMocks();
   SqliteAdapter.resetInstance();
   rmSync(tempDir, { recursive: true, force: true });
@@ -2870,8 +2877,8 @@ describe('hv_plan / hv_status / hv_apply', () => {
     verifyRailwayConnection();
     verifyConnection('cloudflare', { apiToken: 'cfat_dns', accountId: 'acct-1', registrarApiToken: 'cfut_registrar' });
     mockObserved(null);
-    vi.spyOn(CloudflareAdapter.prototype, 'findZoneByName').mockResolvedValue(null);
-    vi.spyOn(CloudflareAdapter.prototype, 'checkRegistrarDomains').mockResolvedValue([
+    vi.spyOn(cloudflarePlugin.CloudflareAdapter.prototype, 'findZoneByName').mockResolvedValue(null);
+    vi.spyOn(cloudflarePlugin.CloudflareAdapter.prototype, 'checkRegistrarDomains').mockResolvedValue([
       {
         name: 'apreskeys.com',
         registrable: true,
@@ -2918,8 +2925,8 @@ describe('hv_plan / hv_status / hv_apply', () => {
     verifyRailwayConnection();
     verifyConnection('cloudflare', { apiToken: 'cfat_dns', accountId: 'acct-1', registrarApiToken: 'cfut_registrar' });
     mockObserved(null);
-    vi.spyOn(CloudflareAdapter.prototype, 'findZoneByName').mockResolvedValue(null);
-    vi.spyOn(CloudflareAdapter.prototype, 'checkRegistrarDomains').mockResolvedValue([
+    vi.spyOn(cloudflarePlugin.CloudflareAdapter.prototype, 'findZoneByName').mockResolvedValue(null);
+    vi.spyOn(cloudflarePlugin.CloudflareAdapter.prototype, 'checkRegistrarDomains').mockResolvedValue([
       {
         name: 'different-example.com',
         registrable: true,
@@ -3032,9 +3039,9 @@ describe('hv_plan / hv_status / hv_apply', () => {
       partial: false,
       warnings: [],
     });
-    vi.spyOn(CloudflareAdapter.prototype, 'findZoneByName').mockResolvedValue(null);
+    vi.spyOn(cloudflarePlugin.CloudflareAdapter.prototype, 'findZoneByName').mockResolvedValue(null);
     const checkRegistrarDomains = vi.spyOn(
-      CloudflareAdapter.prototype,
+      cloudflarePlugin.CloudflareAdapter.prototype,
       'checkRegistrarDomains'
     ).mockResolvedValue([
       {
@@ -3044,7 +3051,7 @@ describe('hv_plan / hv_status / hv_apply', () => {
         pricing: { currency: 'USD', registration_cost: '10.00', renewal_cost: '10.00' },
       },
     ]);
-    const create = vi.spyOn(CloudflareAdapter.prototype, 'createRegistrarRegistration').mockResolvedValue({
+    const create = vi.spyOn(cloudflarePlugin.CloudflareAdapter.prototype, 'createRegistrarRegistration').mockResolvedValue({
       completed: true,
       created_at: '2026-06-15T00:00:00.000Z',
       updated_at: '2026-06-15T00:00:01.000Z',
@@ -3153,7 +3160,7 @@ describe('hv_plan / hv_status / hv_apply', () => {
       partial: false,
       warnings: [],
     });
-    vi.spyOn(CloudflareAdapter.prototype, 'checkRegistrarDomains').mockResolvedValue([
+    vi.spyOn(cloudflarePlugin.CloudflareAdapter.prototype, 'checkRegistrarDomains').mockResolvedValue([
       {
         name: 'pending-example.com',
         registrable: true,
@@ -3161,7 +3168,7 @@ describe('hv_plan / hv_status / hv_apply', () => {
         pricing: { currency: 'USD', registration_cost: '10.00', renewal_cost: '10.00' },
       },
     ]);
-    const create = vi.spyOn(CloudflareAdapter.prototype, 'createRegistrarRegistration').mockResolvedValue({
+    const create = vi.spyOn(cloudflarePlugin.CloudflareAdapter.prototype, 'createRegistrarRegistration').mockResolvedValue({
       completed: false,
       created_at: '2026-06-15T00:00:00.000Z',
       updated_at: '2026-06-15T00:00:01.000Z',
@@ -3170,7 +3177,7 @@ describe('hv_plan / hv_status / hv_apply', () => {
     });
 
     if (lost) create.mockRejectedValueOnce(new Error('Connection closed after submission'));
-    const poll = vi.spyOn(CloudflareAdapter.prototype, 'getRegistrarRegistrationStatus').mockResolvedValue({
+    const poll = vi.spyOn(cloudflarePlugin.CloudflareAdapter.prototype, 'getRegistrarRegistrationStatus').mockResolvedValue({
       completed: false, created_at: '2026-06-15T00:00:00Z', updated_at: '2026-06-15T00:01:00Z',
       links: { self: '/status?token=private-registrar-response' }, state: 'in_progress', context: { token: 'private-registrar-response' },
     });
@@ -3241,7 +3248,7 @@ describe('hv_plan / hv_status / hv_apply', () => {
     expect(nextAction.type).toBe(lost ? 'update' : 'create');
     if (lost) {
       poll.mockResolvedValueOnce({ ...terminal, state: 'succeeded' });
-      const active = vi.spyOn(CloudflareAdapter.prototype, 'hasActiveRegistrarRegistration').mockResolvedValue(true);
+      const active = vi.spyOn(cloudflarePlugin.CloudflareAdapter.prototype, 'hasActiveRegistrarRegistration').mockResolvedValue(true);
       const recovered = await t.call('hv_apply', { project: project.name, planId: newPurchase.data.planId });
       expect(active).toHaveBeenCalledWith('acct-1', 'pending-example.com');
       expect(recovered.data.receipts).toContainEqual(expect.objectContaining({ actionId: purchase.id, status: 'succeeded' }));
@@ -3270,7 +3277,7 @@ describe('hv_plan / hv_status / hv_apply', () => {
     verifyRailwayConnection();
     verifyConnection('cloudflare', { apiToken: 'cfat_dns', accountId: 'acct-1', registrarApiToken: 'cfut_registrar' });
     mockObserved(null);
-    vi.spyOn(CloudflareAdapter.prototype, 'findZoneByName').mockResolvedValue({
+    vi.spyOn(cloudflarePlugin.CloudflareAdapter.prototype, 'findZoneByName').mockResolvedValue({
       id: 'zone-1',
       name: 'zone-example.com',
       status: 'active',
@@ -3278,7 +3285,7 @@ describe('hv_plan / hv_status / hv_apply', () => {
       type: 'full',
       name_servers: ['ns1.example.com', 'ns2.example.com'],
     });
-    vi.spyOn(CloudflareAdapter.prototype, 'checkRegistrarDomains').mockResolvedValue([
+    vi.spyOn(cloudflarePlugin.CloudflareAdapter.prototype, 'checkRegistrarDomains').mockResolvedValue([
       {
         name: 'zone-example.com',
         registrable: true,

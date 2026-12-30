@@ -14,8 +14,8 @@ import type { ObservedState } from '../../domain/ports/observe.port.js';
 import { rateLimitObservationBlocker } from '../apply-plan.js';
 import { observeCloudflareWebDomainDrift } from '../cloudflare-domain-drift.js';
 import { environmentSpecSchema } from '../../domain/spec/spec.schema.js';
-import * as cloudflareOps from '../../domain/services/cloudflare-ops.service.js';
-import { CloudflareAdapter, CloudflareApiError, RegistrarPurchaseRejected } from '../../adapters/providers/cloudflare/cloudflare.adapter.js';
+import { registerBuiltinCloudflareIntegration } from '../../domain/registry/cloudflare-integration.registry.js';
+import { loadCloudflarePluginModule } from '../../test/cloudflare-plugin-fixture.js';
 import { GitHubAdapter } from '../../adapters/providers/github/github.adapter.js';
 import { CloudRunAdapter } from '../../adapters/providers/gcp/cloudrun.adapter.js';
 import { AzureWorkloadDiagnostics } from '../../adapters/providers/azure/azure-diagnostics.client.js';
@@ -43,6 +43,7 @@ import type { Project } from '../../domain/entities/project.entity.js';
 const now = new Date('2026-12-28T00:00:00.000Z');
 
 afterEach(() => {
+  registerBuiltinCloudflareIntegration(undefined);
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
   SqliteAdapter.resetInstance();
@@ -120,6 +121,7 @@ describe('PR 2 structured failure diagnostics boundary regressions', () => {
   });
 
   it('populates CloudflareApiError providerCodes and attaches structured diagnostics on Cloudflare verify failures', async () => {
+    const { CloudflareAdapter } = await loadCloudflarePluginModule();
     const adapter = new CloudflareAdapter();
     adapter.connect({ apiToken: 'cf_secret_canary_value_999' });
 
@@ -415,9 +417,9 @@ describe('PR 2 structured failure diagnostics boundary regressions', () => {
     const netErr = Object.assign(new Error(`request failed with ${secretCanary}`), {
       cause: Object.assign(new Error('ETIMEDOUT'), { code: 'ETIMEDOUT' }),
     });
-    vi.spyOn(cloudflareOps, 'getCloudflareAdapter').mockReturnValue({
-      adapter: { inspectWebDomainProxyAndSsl: vi.fn().mockRejectedValue(netErr) } as unknown as CloudflareAdapter,
-      scope: 'example.com',
+    registerBuiltinCloudflareIntegration({
+      owner: 'test:cloudflare',
+      observeWebDomainPosture: vi.fn().mockRejectedValue(netErr),
     });
 
     const drift = await observeCloudflareWebDomainDrift({ environmentSpec: envSpec });
@@ -600,6 +602,7 @@ describe('PR 2 structured failure diagnostics boundary regressions', () => {
       });
 
       // CloudflareApiError preserves numeric providerCodes & RegistrarPurchaseRejected stays untouched
+      const { CloudflareAdapter, CloudflareApiError, RegistrarPurchaseRejected } = await loadCloudflarePluginModule();
       const cf = new CloudflareAdapter();
       cf.connect({ apiToken: 'cf-test-token' });
       vi.stubGlobal('fetch', vi.fn(async () => new Response(
@@ -617,7 +620,7 @@ describe('PR 2 structured failure diagnostics boundary regressions', () => {
       )));
       const cfErr = await cf.listZones().then(() => null, (e: unknown) => e);
       expect(cfErr).toBeInstanceOf(CloudflareApiError);
-      expect((cfErr as CloudflareApiError).providerCodes).toEqual([9109]);
+      expect((cfErr as InstanceType<typeof CloudflareApiError>).providerCodes).toEqual([9109]);
     } finally {
       SqliteAdapter.resetInstance();
       fs.rmSync(dbDir, { recursive: true, force: true });
@@ -626,13 +629,18 @@ describe('PR 2 structured failure diagnostics boundary regressions', () => {
 
   it('covers all PR 2 peer-review regressions (HTML 404 uncertainty, providerCode secret scrubbing, Railway delay, RejectedCloudCredential, scoped transient hints, 403/400 throttling, Cloud Run observe & worker pools, audit redaction, SSL-only drift, body ECONNRESET, Azure token 503)', async () => {
     // 1. Cloudflare HTML 404 must NOT become CloudflareApiError (must not confirm absence)
+    const {
+      CloudflareAdapter,
+      CloudflareApiError,
+      FailureDiagnosticError: PluginFailureDiagnosticError,
+    } = await loadCloudflarePluginModule();
     const cf = new CloudflareAdapter();
     cf.connect({ apiToken: 'cf-html-404-token' });
     vi.stubGlobal('fetch', vi.fn(async () => new Response('<html>404 Not Found</html>', { status: 404, headers: { 'content-type': 'text/html' } })));
     const htmlErr = await cf.getDynamicRedirectRuleset('a'.repeat(32)).then(() => null, (e: unknown) => e);
-    expect(htmlErr).toBeInstanceOf(FailureDiagnosticError);
+    expect(htmlErr).toBeInstanceOf(PluginFailureDiagnosticError);
     expect(htmlErr).not.toBeInstanceOf(CloudflareApiError);
-    expect((htmlErr as FailureDiagnosticError).diagnostic).toMatchObject({
+    expect(classifyErrorToDiagnostic(htmlErr, { provider: 'cloudflare', operation: 'inspect' })).toMatchObject({
       category: 'invalid_response',
       provider: 'cloudflare',
       httpStatus: 404,
@@ -826,7 +834,10 @@ describe('PR 2 structured failure diagnostics boundary regressions', () => {
     }));
     const cfSsl = new CloudflareAdapter();
     cfSsl.connect({ apiToken: 'cf-ssl-token' });
-    vi.spyOn(cloudflareOps, 'getCloudflareAdapter').mockReturnValue({ adapter: cfSsl, scope: 'example.com' });
+    registerBuiltinCloudflareIntegration({
+      owner: 'test:cloudflare',
+      observeWebDomainPosture: async ({ hostname, zoneScope }) => cfSsl.inspectWebDomainProxyAndSsl(hostname, zoneScope),
+    });
     const sslDrift = await observeCloudflareWebDomainDrift({
       environmentSpec: environmentSpecSchema.parse({
         hosting: { provider: 'aws', region: 'us-east-1' },

@@ -9,7 +9,11 @@ import { ProjectRepository } from '../../../adapters/db/repositories/project.rep
 import { ServiceRepository } from '../../../adapters/db/repositories/service.repository.js';
 import { initializeDatabase, SqliteAdapter } from '../../../adapters/db/sqlite.adapter.js';
 import { SendGridAdapter } from '../../../adapters/providers/sendgrid/sendgrid.adapter.js';
-import { CloudflareAdapter } from '../../../adapters/providers/cloudflare/cloudflare.adapter.js';
+import {
+  registerCloudflarePluginForTest,
+  unregisterCloudflarePluginForTest,
+  type CloudflarePluginModule,
+} from '../../../test/cloudflare-plugin-fixture.js';
 import { railwayHttpFixture, projectId, stagingId } from '../../../adapters/providers/railway/__tests__/railway-http.fixture.js';
 import { getSecretStore } from '../../../adapters/secrets/secret-store.js';
 import type { PlanAction } from '../../plan/plan.types.js';
@@ -78,11 +82,13 @@ function ciInboxSpec() {
 describe('declarative email apply', () => {
   let tempDir: string;
   let project: ReturnType<ProjectRepository['create']>;
+  let cloudflarePlugin: CloudflarePluginModule;
 
-  beforeEach(() => {
+  beforeEach(async () => {
     tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hypervibe-email-apply-'));
     SqliteAdapter.resetInstance();
     initializeDatabase(path.join(tempDir, 'hypervibe.db'));
+    cloudflarePlugin = await registerCloudflarePluginForTest();
     project = new ProjectRepository().create({ name: 'email-app', defaultPlatform: 'railway' });
     new ServiceRepository().create({ projectId: project.id, name: 'api' });
     new EnvironmentRepository().create({
@@ -105,6 +111,7 @@ describe('declarative email apply', () => {
   });
 
   afterEach(() => {
+    unregisterCloudflarePluginForTest();
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
     SqliteAdapter.resetInstance();
@@ -409,7 +416,7 @@ describe('declarative email apply', () => {
         },
       },
     }]);
-    const findZone = vi.spyOn(CloudflareAdapter.prototype, 'findZoneByName')
+    const findZone = vi.spyOn(cloudflarePlugin.CloudflareAdapter.prototype, 'findZoneByName')
       .mockResolvedValueOnce(null)
       .mockResolvedValueOnce({
         id: 'zone-1',
@@ -420,7 +427,7 @@ describe('declarative email apply', () => {
         name_servers: [],
         account: { id: 'account-1' },
       });
-    vi.spyOn(CloudflareAdapter.prototype, 'listDnsRecords').mockResolvedValue([]);
+    vi.spyOn(cloudflarePlugin.CloudflareAdapter.prototype, 'listDnsRecords').mockResolvedValue([]);
 
     const result = await applyEmailAction({
       project,
@@ -705,7 +712,7 @@ describe('declarative email apply', () => {
   });
 
   it('blocks legacy direct Email Routing actions so all forwarding changes go through OpenTofu', async () => {
-    const findZone = vi.spyOn(CloudflareAdapter.prototype, 'findZoneByName');
+    const findZone = vi.spyOn(cloudflarePlugin.CloudflareAdapter.prototype, 'findZoneByName');
     const spec = environmentSpecSchema.parse({
       hosting: { provider: 'railway' },
       services: { api: { workloadKind: 'web', public: true } },

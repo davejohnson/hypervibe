@@ -5,18 +5,24 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { SqliteAdapter } from '../../../adapters/db/sqlite.adapter.js';
 import { ProjectRepository } from '../../../adapters/db/repositories/project.repository.js';
 import { EnvironmentRepository } from '../../../adapters/db/repositories/environment.repository.js';
-import { CloudflareAdapter } from '../../../adapters/providers/cloudflare/cloudflare.adapter.js';
+import {
+  registerCloudflarePluginForTest,
+  unregisterCloudflarePluginForTest,
+  type CloudflarePluginModule,
+} from '../../../test/cloudflare-plugin-fixture.js';
 import type { IProviderLifecycleAdapter } from '../../ports/provider.port.js';
 import { adapterFactory } from '../adapter.factory.js';
 import { setupCustomDomain, teardownCustomDomain } from '../domain.service.js';
 
 let directory: string;
-beforeEach(() => {
+let cloudflarePlugin: CloudflarePluginModule;
+beforeEach(async () => {
   SqliteAdapter.resetInstance();
   directory = mkdtempSync(path.join(tmpdir(), 'hypervibe-domain-engine-stage-'));
   SqliteAdapter.getInstance(path.join(directory, 'test.db')).migrate();
+  cloudflarePlugin = await registerCloudflarePluginForTest();
 });
-afterEach(() => { vi.restoreAllMocks(); SqliteAdapter.resetInstance(); rmSync(directory, { recursive: true, force: true }); });
+afterEach(() => { unregisterCloudflarePluginForTest(); vi.restoreAllMocks(); SqliteAdapter.resetInstance(); rmSync(directory, { recursive: true, force: true }); });
 
 function target(extra: Record<string, unknown> = {}) {
   const project = new ProjectRepository().create({ name: 'domain-stage', defaultPlatform: 'railway' });
@@ -47,7 +53,7 @@ describe('custom-domain hosting stages', () => {
   it('stages a hosting attachment without direct DNS writes or a Cloudflare connection', async () => {
     const params = target();
     const adapter = attachAdapter();
-    const lookup = vi.spyOn(CloudflareAdapter.prototype, 'findZoneByName');
+    const lookup = vi.spyOn(cloudflarePlugin.CloudflareAdapter.prototype, 'findZoneByName');
     const result = await setupCustomDomain(params);
     expect(result).toMatchObject({ customDomainAttached: true, pending: true, dnsConfigured: false, customDomainId: 'domain-1',
       requiredDnsRecords: [{ name: 'app.example.com', type: 'CNAME', value: 'app.up.railway.app' },
@@ -105,7 +111,7 @@ describe('custom-domain hosting stages', () => {
   it('reports unavailable hosting support without DNS fallback', async () => {
     const params = target();
     vi.spyOn(adapterFactory, 'getProviderAdapter').mockResolvedValue({ success: true, adapter: base() });
-    const lookup = vi.spyOn(CloudflareAdapter.prototype, 'findZoneByName');
+    const lookup = vi.spyOn(cloudflarePlugin.CloudflareAdapter.prototype, 'findZoneByName');
     expect((await setupCustomDomain(params)).customDomainAttached).toBe(false);
     expect(lookup).not.toHaveBeenCalled();
   });
@@ -114,7 +120,7 @@ describe('custom-domain hosting stages', () => {
     const params = target({ domainDns: { name: 'app.example.com', providerDomainId: 'domain-1', serviceName: 'web',
       serviceId: 'rs-1', environmentId: 're-1', zoneId: 'zone-1', records: [{ id: 'record-1', name: 'app.example.com', type: 'CNAME', target: 'app.up.railway.app' }] } });
     const adapterLookup = vi.spyOn(adapterFactory, 'getProviderAdapter');
-    const lookup = vi.spyOn(CloudflareAdapter.prototype, 'findZoneByName');
+    const lookup = vi.spyOn(cloudflarePlugin.CloudflareAdapter.prototype, 'findZoneByName');
     expect(await teardownCustomDomain(params)).toMatchObject({ success: false });
     expect(adapterLookup).not.toHaveBeenCalled();
     expect(lookup).not.toHaveBeenCalled();
@@ -126,7 +132,7 @@ describe('custom-domain hosting stages', () => {
     const detachCustomDomain = vi.fn(async () => ({ success: true, message: 'absence confirmed' }));
     const adapter = { ...base(), detachCustomDomain };
     vi.spyOn(adapterFactory, 'getProviderAdapter').mockResolvedValue({ success: true, adapter });
-    const lookup = vi.spyOn(CloudflareAdapter.prototype, 'findZoneByName');
+    const lookup = vi.spyOn(cloudflarePlugin.CloudflareAdapter.prototype, 'findZoneByName');
     expect(await teardownCustomDomain(params)).toMatchObject({ success: true, hostingDetached: true });
     expect(detachCustomDomain).toHaveBeenCalledWith({ projectId: 'rp-1', serviceId: 'rs-1', environmentId: 're-1', domain: 'app.example.com', customDomainId: 'domain-1' });
     expect(lookup).not.toHaveBeenCalled();

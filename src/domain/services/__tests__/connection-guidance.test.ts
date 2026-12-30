@@ -1,6 +1,10 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { z } from 'zod';
 import '../../../server.js';
+import {
+  registerCloudflarePluginForTest,
+  unregisterCloudflarePluginForTest,
+} from '../../../test/cloudflare-plugin-fixture.js';
 import { providerRegistry } from '../../registry/provider.registry.js';
 import { secretManagerRegistry } from '../../registry/secretmanager.registry.js';
 import { connectionRoles } from '../connection-roles.js';
@@ -14,6 +18,8 @@ import {
 } from '../connection-guidance.js';
 
 describe('connection guidance', () => {
+  beforeEach(async () => { await registerCloudflarePluginForTest(); });
+  afterEach(() => { unregisterCloudflarePluginForTest(); });
   const noSetupUrlExpected = new Set(['database', 'github', 'local', 'xcode']);
 
   it('separates SendGrid setup access from the delegated application sending key', () => {

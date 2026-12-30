@@ -25,7 +25,10 @@ import { browserApprovedRunActions } from './browser-approved-run.js';
 import { environmentDomains, environmentHttpsRoutes, sharedDatabaseSpecProblems } from '../domain/services/infrastructure-engine-selection.js';
 import { getGitHubAdapter } from '../domain/services/github-ops.service.js';
 import { strictHealthCheck, supportsPrivateCloudRunOidcProbe } from '../domain/services/release-health.js';
-import { getPluginServiceExtension } from '../plugin/registry.js';
+import { getPluginConnectHandler, getPluginServiceExtension } from '../plugin/registry.js';
+import { createPluginConnectContext } from '../plugin/runtime-context.js';
+import { environmentUsesCloudflare, missingCloudflarePluginMessage } from '../domain/plan/cloudflare-plugin.contract.js';
+import { hasActiveCloudflareIntegration } from '../domain/registry/cloudflare-integration.registry.js';
 import { engineKey } from '../adapters/providers/gcp/tofu/gcp-engine.backend.js';
 import { firstProviderSpecValidationFailure } from '../domain/services/provider-spec-validation.js';
 import type { CommandContext } from './context.js';
@@ -40,7 +43,7 @@ import { isConfirmedAuthorization } from '../domain/plan/setup-authorization.js'
 import { resolveLaunchSetupAuthorization } from './setup-authorization.js';
 import { runGcpBootstrap } from '../domain/services/gcp-bootstrap.service.js';
 import { runCloudPrepare } from '../domain/services/cloud-prepare.execute.js';
-import { connectCloudflareInBrowser, type LocalConnectResult } from './local-connect-page.js';
+import type { LocalConnectResult } from './local-connect-page.js';
 import { publicEdgeStatus, type PublicEdgeStatus } from './domain-handoff.js';
 import { domainHandoffBlocker } from '../domain/services/domain-handoff-guard.js';
 import { projectStateCostEstimate } from './project-management-state.js';
@@ -258,6 +261,9 @@ async function runLaunch(ctx: CommandContext, params: {
   if (domainProblem) return { status: 'blocked', message: domainProblem };
   const validation = firstProviderSpecValidationFailure(params.spec, params.environmentName);
   if (validation) return { status: 'blocked', message: validation.message, details: validation.details };
+  if (environmentUsesCloudflare(environmentSpec, existing) && !hasActiveCloudflareIntegration()) {
+    return { status: 'blocked', message: missingCloudflarePluginMessage('Launching an environment with Cloudflare') };
+  }
 
   if (params.confirmActions?.length && !params.planId) {
     return { status: 'blocked', message: 'Infrastructure approval requires the planId returned with those confirmActions. Run hv_launch without confirmation inputs to review a plan.' };
@@ -482,10 +488,23 @@ async function prepareLaunchDns(ctx: CommandContext, params: Parameters<typeof r
       connectionScope: dns.connectionScope, scopeHints: [repository, domainName, dns.zone.name].filter((value): value is string => Boolean(value)) });
     if ('blocked' in connection) {
       if (dns.provider !== 'cloudflare') return { status: 'needs_connection', provider: DNS_CONNECTION_PROVIDERS[dns.provider][0]!, dnsZone: dns.zone.name, message: connection.blocked };
-      const connected = await connectCloudflareInBrowser({ domain: domainName, waitMs: 3 * 60 * 1000, context: {
-        project: params.project.name, ...(repository ? { repository } : {}), environment: params.environmentName,
-        purpose: `serve the ${params.environmentName} environment at ${domainName}`,
-      } });
+      const pluginConnect = getPluginConnectHandler('cloudflare');
+      if (!pluginConnect?.provider.connect || !hasActiveCloudflareIntegration()) {
+        return { status: 'blocked', message: missingCloudflarePluginMessage('Managing Cloudflare DNS') };
+      }
+      const connected = await pluginConnect.provider.connect(
+        createPluginConnectContext(ctx, pluginConnect.pluginName, pluginConnect.allowedProviders),
+        {
+          scope: domainName,
+          waitMs: 3 * 60 * 1000,
+          context: {
+            project: params.project.name,
+            ...(repository ? { repository } : {}),
+            environment: params.environmentName,
+            purpose: `serve the ${params.environmentName} environment at ${domainName}`,
+          },
+        }
+      );
       if (connected.status !== 'connected') return { ...connected, status: 'needs_connection', dnsZone: dns.zone.name };
     }
   }

@@ -9,7 +9,10 @@ import type { ObservedState } from '../../domain/ports/observe.port.js';
 import type { IProviderAdapter } from '../../domain/ports/provider.port.js';
 import { projectSpecSchema, type EnvironmentSpec } from '../../domain/spec/spec.schema.js';
 import { adapterFactory } from '../../domain/services/adapter.factory.js';
-import * as cloudflare from '../../domain/services/cloudflare-ops.service.js';
+import {
+  registerBuiltinCloudflareIntegration,
+  type CloudflareEdgeTransport,
+} from '../../domain/registry/cloudflare-integration.registry.js';
 import * as targetResolver from '../../domain/services/domain-target.service.js';
 import { observeEnvironmentMaintenance, parseEnvironmentMaintenanceBinding } from '../../domain/services/environment-maintenance.service.js';
 import { MAINTENANCE_OPERATIONS, planMaintenance } from '../../domain/services/maintenance-plan.service.js';
@@ -23,6 +26,7 @@ beforeEach(() => {
   SqliteAdapter.getInstance(path.join(directory, 'test.db')).migrate();
 });
 afterEach(() => {
+  registerBuiltinCloudflareIntegration(undefined);
   vi.restoreAllMocks();
   SqliteAdapter.resetInstance();
   rmSync(directory, { recursive: true, force: true });
@@ -105,7 +109,10 @@ function harness() {
     }),
     removeMaintenanceEdge: vi.fn(async () => { writes.push('delete'); return { success: true, message: 'Removed' }; }),
   };
-  vi.spyOn(cloudflare, 'getCloudflareAdapter').mockReturnValue({ adapter: edgeAdapter, scope: 'example.com' } as unknown as ReturnType<typeof cloudflare.getCloudflareAdapter>);
+  registerBuiltinCloudflareIntegration({
+    owner: 'test:cloudflare',
+    edge: () => ({ transport: edgeAdapter as unknown as CloudflareEdgeTransport, scope: 'example.com' }),
+  });
   const observe = (desired = spec) => observeEnvironmentMaintenance({ project, environment: current(), environmentSpec: desired, hostingAdapter: adapter });
   const plan = async (desired = spec) => planMaintenance({ environmentName: environment.name, environmentSpec: desired, environment: current(), observed: { maintenance: await observe(desired) } as ObservedState });
   const apply = (action: PlanAction, desired = spec) => applyMaintenanceAction({ ctx, project, environmentName: environment.name, environmentSpec: desired, action });

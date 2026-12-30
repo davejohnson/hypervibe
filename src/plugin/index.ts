@@ -88,3 +88,38 @@ export {
 } from './runtime-context.js';
 export { escapeHtml } from '../application/local-paste-page.js';
 export { contextRows, type ConnectContext } from '../presentation/local-page-shell.js';
+export type {
+  FailureCategory,
+  FailureDiagnostic,
+  NetworkCauseCode,
+} from '../domain/errors/failure-diagnostic.js';
+export type {
+  DnsObservation,
+  DnsObservedRecord,
+  DnsRecord,
+  DnsRecordType,
+  DnsZoneIdentity,
+  DnsZoneObservation,
+  IDnsProvider,
+} from '../domain/ports/dns.port.js';
+export type { EngineProviderRequirement } from '../domain/ports/infrastructure-engine.port.js';
+export type {
+  IEdgeMaintenanceAdapter,
+  IEdgeTrafficAdapter,
+  MaintenanceEdgeBinding,
+  MaintenanceEdgeObservation,
+  TrafficEdgeBinding,
+  TrafficEdgeTarget,
+} from '../domain/ports/maintenance.port.js';
+export type { Receipt } from '../domain/ports/provider.port.js';
+export type {
+  CloudflareDnsObservationTransport,
+  CloudflareDomainRedirectsTransport,
+  CloudflareEdgeTransport,
+  CloudflareEmailRoutingTransport,
+  CloudflareRegistrarTransport,
+  CloudflareTurnstileTransport,
+  CloudflareWebDomainPostureResult,
+} from '../domain/registry/cloudflare-integration.registry.js';
+export type { ProviderInspectionRequest } from '../domain/registry/provider.registry.js';
+export type { CloudflareTurnstileWidget } from '../domain/spec/turnstile.js';

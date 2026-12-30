@@ -18,6 +18,10 @@ import {
   registerAppStorePluginForTest,
   unregisterAppStorePluginForTest,
 } from '../../test/appstore-plugin-fixture.js';
+import {
+  registerCloudflarePluginForTest,
+  unregisterCloudflarePluginForTest,
+} from '../../test/cloudflare-plugin-fixture.js';
 
 let tempDir: string;
 
@@ -156,10 +160,15 @@ describe('server tool surface', () => {
       expect(body.agentInstruction?.message).toContain('credentialExample');
       expect(body.agentInstruction?.message).not.toMatch(/recommendedSetupUrl|setupDocsUrl|where to save|query string/);
 
+      const missingCf = parseToolEnvelope(await client.callTool({ name: 'hv_connections', arguments: { action: 'add', provider: 'cloudflare', scope: 'example.com' } }));
+      expect(missingCf).toMatchObject({ ok: false, error: { code: 'UNSUPPORTED', details: { pluginMissing: true } } });
+
+      await registerCloudflarePluginForTest();
       const form = parseToolEnvelope(await client.callTool({ name: 'hv_connections', arguments: { action: 'add', provider: 'cloudflare', scope: 'example.com' } }));
       expect(form.agentInstruction?.message).toContain('Preserve the complete query string');
       expect(form.agentInstruction?.message).toContain('name and description');
     } finally {
+      unregisterCloudflarePluginForTest();
       await client.close();
       await server.close();
     }

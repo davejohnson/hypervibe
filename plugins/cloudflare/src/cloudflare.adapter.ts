@@ -1,29 +1,27 @@
 import { createHash } from 'node:crypto';
-import { z } from 'zod';
-import { cloudflareTokenKind } from '../../../domain/plan/cloudflare-plugin.contract.js';
-import {
-  classifyErrorToDiagnostic,
-  classifyResponseBodyError,
-  FailureDiagnosticError,
-  parseRetryAfterSeconds,
-  type FailureDiagnostic,
-} from '../../../domain/errors/failure-diagnostic.js';
-import {
-  providerRegistry,
-  type ProviderInspectionRequest,
-} from '../../../domain/registry/provider.registry.js';
-import type { IDnsProvider, DnsRecord } from '../../../domain/ports/dns.port.js';
 import type {
+  DnsRecord,
+  FailureDiagnostic,
+  HypervibePluginSdk,
+  IDnsProvider,
   IEdgeMaintenanceAdapter,
   IEdgeTrafficAdapter,
   MaintenanceEdgeBinding,
   MaintenanceEdgeObservation,
-  TrafficEdgeTarget,
+  ProviderInspectionRequest,
+  Receipt,
   TrafficEdgeBinding,
-} from '../../../domain/ports/maintenance.port.js';
-import { normalizedTrafficOrigin } from '../../../domain/services/traffic-origin.js';
-import { cloudflareTokenForm } from '../../../domain/services/connection-guidance.js';
-import type { Receipt } from '../../../domain/ports/provider.port.js';
+  TrafficEdgeTarget,
+} from '@hypervibe/hypervibe/plugin';
+import {
+  classifyErrorToDiagnostic,
+  classifyResponseBodyError,
+  cloudflareTokenForm,
+  cloudflareTokenKind,
+  FailureDiagnosticError,
+  normalizedTrafficOrigin,
+  parseRetryAfterSeconds,
+} from './diagnostics.js';
 
 const CLOUDFLARE_API_URL = 'https://api.cloudflare.com/client/v4';
 const CLOUDFLARE_DNS_PERMISSIONS = 'Zone > Zone > Read, Zone > Zone Settings > Read or Edit, and Zone > DNS > Edit/Write';
@@ -233,15 +231,59 @@ export class RegistrarPurchaseRejected extends Error {
   }
 }
 
-// Credentials schema for self-registration
-export const CloudflareCredentialsSchema = z.object({
-  apiToken: z.string().min(1, 'API token is required'),
-  accountId: z.string().min(1).optional(),
-  registrarApiToken: z.string().min(1).optional(),
-  apiTokenKind: z.enum(['user', 'account', 'unknown']).optional(),
-});
+export interface CloudflareCredentials {
+  apiToken: string;
+  accountId?: string;
+  registrarApiToken?: string;
+  apiTokenKind?: 'user' | 'account' | 'unknown';
+}
 
-export type CloudflareCredentials = z.infer<typeof CloudflareCredentialsSchema>;
+export function createCloudflareCredentialsSchema(z: HypervibePluginSdk['z']) {
+  return z.object({
+    apiToken: z.string().min(1, 'API token is required'),
+    accountId: z.string().min(1).optional(),
+    registrarApiToken: z.string().min(1).optional(),
+    apiTokenKind: z.enum(['user', 'account', 'unknown']).optional(),
+  });
+}
+
+export function parseCloudflareCredentials(
+  raw: unknown
+): { success: true; data: CloudflareCredentials } | { success: false; error: string } {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { success: false, error: 'Cloudflare credentials must be an object.' };
+  }
+  const candidate = raw as Record<string, unknown>;
+  if (typeof candidate.apiToken !== 'string' || candidate.apiToken.length === 0) {
+    return { success: false, error: 'API token is required' };
+  }
+  if (candidate.accountId !== undefined && (typeof candidate.accountId !== 'string' || candidate.accountId.length === 0)) {
+    return { success: false, error: 'accountId must be a non-empty string' };
+  }
+  if (
+    candidate.registrarApiToken !== undefined
+    && (typeof candidate.registrarApiToken !== 'string' || candidate.registrarApiToken.length === 0)
+  ) {
+    return { success: false, error: 'registrarApiToken must be a non-empty string' };
+  }
+  if (
+    candidate.apiTokenKind !== undefined
+    && candidate.apiTokenKind !== 'user'
+    && candidate.apiTokenKind !== 'account'
+    && candidate.apiTokenKind !== 'unknown'
+  ) {
+    return { success: false, error: 'apiTokenKind must be user, account, or unknown' };
+  }
+  return {
+    success: true,
+    data: {
+      apiToken: candidate.apiToken,
+      ...(candidate.accountId !== undefined ? { accountId: candidate.accountId } : {}),
+      ...(candidate.registrarApiToken !== undefined ? { registrarApiToken: candidate.registrarApiToken } : {}),
+      ...(candidate.apiTokenKind !== undefined ? { apiTokenKind: candidate.apiTokenKind } : {}),
+    },
+  };
+}
 
 function normalizeApiToken(token: string): string {
   let normalized = token.trim();
@@ -1335,10 +1377,45 @@ catch{return new Response("Temporarily unavailable for maintenance\\n",{status:5
     const response = await this.request<unknown>('GET',
       `/accounts/${accountId}/registrar/registrations/${encodeURIComponent(domainName)}`,
       undefined, this.registrarToken(domainName));
-    const active = z.object({ domain_name: z.string(), status: z.literal('active'),
-      created_at: z.iso.datetime({ offset: true }), expires_at: z.iso.datetime({ offset: true }) }).safeParse(response.result);
-    return active.success && active.data.domain_name.toLowerCase() === domainName
-      && Date.parse(active.data.created_at) <= Date.now() && Date.parse(active.data.expires_at) > Date.now();
+    if (!response.result || typeof response.result !== 'object' || Array.isArray(response.result)) {
+      return false;
+    }
+    const candidate = response.result as Record<string, unknown>;
+    if (
+      typeof candidate.domain_name !== 'string'
+      || candidate.status !== 'active'
+      || typeof candidate.created_at !== 'string'
+      || typeof candidate.expires_at !== 'string'
+    ) {
+      return false;
+    }
+    const parseStrictIsoWithOffset = (raw: string): number | undefined => {
+      const match = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?(Z|([+-])(\d{2}):(\d{2}))$/.exec(raw);
+      if (!match) return undefined;
+      const year = Number(match[1]);
+      const month = Number(match[2]);
+      const day = Number(match[3]);
+      const hour = Number(match[4]);
+      const minute = Number(match[5]);
+      const second = Number(match[6]);
+      if (month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59 || second > 59) return undefined;
+      const cal = new Date(Date.UTC(year, month - 1, day));
+      if (cal.getUTCFullYear() !== year || cal.getUTCMonth() !== month - 1 || cal.getUTCDate() !== day) return undefined;
+      if (match[8] !== 'Z') {
+        const offHour = Number(match[10]);
+        const offMin = Number(match[11]);
+        if (offHour > 23 || offMin > 59) return undefined;
+      }
+      const parsed = Date.parse(raw);
+      return Number.isFinite(parsed) ? parsed : undefined;
+    };
+    const createdAt = parseStrictIsoWithOffset(candidate.created_at);
+    const expiresAt = parseStrictIsoWithOffset(candidate.expires_at);
+    return createdAt !== undefined
+      && expiresAt !== undefined
+      && candidate.domain_name.toLowerCase() === domainName
+      && createdAt <= Date.now()
+      && expiresAt > Date.now();
   }
 
   async getEmailRoutingSettings(zoneId: string): Promise<CloudflareEmailRoutingSettings> {
@@ -1486,7 +1563,7 @@ catch{return new Response("Temporarily unavailable for maintenance\\n",{status:5
   }
 }
 
-async function inspectCloudflareResources(
+export async function inspectCloudflareResources(
   adapter: CloudflareAdapter,
   request: ProviderInspectionRequest
 ): Promise<Record<string, unknown>> {
@@ -1571,61 +1648,3 @@ async function inspectCloudflareResources(
   }
   throw new Error(`Unsupported Cloudflare inspection resource "${resource}".`);
 }
-
-// Self-register with provider registry
-providerRegistry.register({
-  metadata: {
-    name: 'cloudflare',
-    displayName: 'Cloudflare',
-    category: 'dns',
-    credentialsSchema: CloudflareCredentialsSchema,
-    credentials: {
-      defaultScalarKey: 'apiToken',
-      hostedMonitoring: { credentialKind: 'cloudflare-api-token', credentialKey: 'apiToken', scope: 'project' },
-      localEnvInputs: [
-        {
-          envKey: 'CLOUDFLARE_API_TOKEN',
-          credentialKeys: ['apiToken'],
-          comment: 'Cloudflare API token for DNS, custom-domain, and account automation',
-          connectPage: true,
-        },
-        {
-          envKey: 'CLOUDFLARE_ACCOUNT_ID',
-          credentialKeys: ['accountId'],
-          comment: 'Cloudflare account ID required when the API token is account-owned',
-        },
-        {
-          envKey: 'CLOUDFLARE_REGISTRAR_API_TOKEN',
-          credentialKeys: ['registrarApiToken'],
-          comment: 'Cloudflare User API Token with Registrar write permission for domain purchases',
-        },
-      ],
-    },
-    maturity: {
-      lifecycle: {
-        dns: { status: 'ready-for-live', reason: 'Pinned OpenTofu DNS configuration and scoped read-only API contracts; live DNS lifecycle remains unverified.' },
-      },
-    },
-    lifecycle: {
-      dns: { engine: 'opentofu', records: ['A', 'AAAA', 'CNAME', 'TXT', 'CAA', 'MX'] },
-    },
-  },
-  factory: (credentials) => {
-    const adapter = new CloudflareAdapter();
-    adapter.connect(credentials);
-    return adapter;
-  },
-  inspection: {
-    resources: ['zone', 'dns', 'account', 'email-routing'],
-    defaultResource: 'zone',
-    selectors: {
-      zone: { mode: 'provider-resource', optional: ['project', 'scope', 'id', 'name', 'limit'], mutuallyExclusive: [['id', 'name']], list: true, collectionKey: 'zones' },
-      dns: { mode: 'provider-resource', required: ['scope'], optional: ['project', 'id', 'name', 'limit'], mutuallyExclusive: [['id', 'name']], list: true, collectionKey: 'records' },
-      account: { mode: 'provider-resource', optional: ['project', 'scope', 'limit'], list: true, collectionKey: 'accounts' },
-      'email-routing': { mode: 'provider-resource', required: ['scope'], optional: ['project', 'limit'], list: true },
-    },
-    inspect: (adapter, request) => inspectCloudflareResources(adapter as CloudflareAdapter, request),
-  },
-});
-
-import './builtin-bridge.js';

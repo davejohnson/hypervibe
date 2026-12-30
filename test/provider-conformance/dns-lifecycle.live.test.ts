@@ -3,6 +3,7 @@ import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
+import { loadConfiguredPlugins } from '../../src/plugin/loader.js';
 import { createCommandContext } from '../../src/application/context.js';
 import { readDnsOwnedRecords } from '../../src/application/dns-engine.js';
 import { SqliteAdapter } from '../../src/adapters/db/sqlite.adapter.js';
@@ -83,6 +84,7 @@ live('Disposable DNS lifecycle on a prepared app', () => {
     const previousDataDir = process.env.HYPERVIBE_DATA_DIR;
     process.env.HYPERVIBE_DATA_DIR = dataDir; SqliteAdapter.resetInstance(); SecretStore.resetInstance();
     try {
+      await loadConfiguredPlugins({ dataDir });
       const db = SqliteAdapter.getInstance(path.join(dataDir, 'hypervibe.db')).getDb(); const context = createCommandContext();
       const project = context.repos.projects.findById(marker.internalProjectId); const environment = context.repos.environments.findById(marker.internalEnvironmentId);
       if (!project || !environment || environment.projectId !== project.id) throw new Error('The prepared DNS fixture app or environment is missing.');

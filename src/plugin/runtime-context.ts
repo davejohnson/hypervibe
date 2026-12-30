@@ -224,6 +224,18 @@ export function createPluginConnectContext(
         return { ok: false, error: scrub(rawError) };
       }
 
+      if (typeof params.verifyExtra === 'function') {
+        let extra: { ok: true } | { ok: false; error: string };
+        try {
+          extra = await params.verifyExtra();
+        } catch (error) {
+          return { ok: false, error: scrub(describeError(error)) };
+        }
+        if (!extra || extra.ok !== true) {
+          return { ok: false, error: scrub(extra?.error || `${provider} rejected the supplied credentials.`) };
+        }
+      }
+
       // Recheck exact provider registration identity immediately before persisting so a plugin
       // removed or replaced while verification was in flight cannot save credentials (OWASP A01).
       if (providerRegistry.get(provider) !== registered) {
@@ -258,15 +270,16 @@ export function createPluginConnectContext(
 
     async servePastePage(params) {
       assertAllowedProvider(params.provider);
-      const { context, requiredCredentialKeys, ...pasteParams } = params;
+      const { context, requiredCredentialKeys, setupScope, ...pasteParams } = params;
       const hostOwnedKey = `plugin:${pluginName}:${params.provider}:${params.scope || 'default'}`;
       const result = await servePastePage({
         ...pasteParams,
         key: hostOwnedKey,
       });
       if (result.status !== 'waiting') return result;
+      const guidanceScope = setupScope ?? params.scope;
       const setup = connectionSetupDetails(params.provider, {
-        ...(params.scope ? { scope: params.scope } : {}),
+        ...(guidanceScope ? { scope: guidanceScope } : {}),
         ...(context?.project ? { project: context.project } : {}),
         ...(context?.environment ? { environment: context.environment } : {}),
         ...(requiredCredentialKeys?.length ? { requiredCredentialKeys } : {}),

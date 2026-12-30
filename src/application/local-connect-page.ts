@@ -1,18 +1,15 @@
-import { CloudflareAdapter } from '../adapters/providers/cloudflare/cloudflare.adapter.js';
-import { findCloudflareZone } from '../domain/services/cloudflare-ops.service.js';
 import { connectionSetupDetails, type ConnectionSetupDetails } from '../domain/services/connection-guidance.js';
 import { saveConnection, verifyConnection } from '../domain/services/connection-ops.service.js';
 import { pastedKeyRole, type PastedKeyRole } from '../domain/services/connection-roles.js';
 import { normalizeConnectionScope } from '../domain/entities/connection.entity.js';
 import { providerRegistry } from '../domain/registry/provider.registry.js';
-import { dnsZoneScopeForDomain } from '../domain/services/domain-scope.js';
 import { escapeHtml, servePastePage, type LocalPasteResult } from './local-paste-page.js';
 import { requestingAgent } from './requesting-agent.js';
 import { contextRows, type ConnectContext } from '../presentation/local-page-shell.js';
 
 export { contextRows, type ConnectContext };
 
-/** A provider key pasted on Hypervibe's local page: Cloudflare's token, or one of the keys in connection-roles. */
+/** A provider key pasted on Hypervibe's local page (keys in connection-roles or plugin connect pages). */
 export type LocalConnectResult = LocalPasteResult & { connectionSetup?: ConnectionSetupDetails };
 
 function keyPageSetup(provider: string, credentialKey: string, context: ConnectContext, scope?: string) {
@@ -21,86 +18,6 @@ function keyPageSetup(provider: string, credentialKey: string, context: ConnectC
   });
   if (!setup.recommendedSetupUrl) throw new Error(`Missing key form for ${provider}.`);
   return { ...setup, recommendedSetupUrl: setup.recommendedSetupUrl };
-}
-
-/** What the requested token can do, and why Hypervibe needs each part. */
-const CLOUDFLARE_PERMISSIONS: Array<{ name: string; why: string }> = [
-  { name: 'DNS: Edit', why: 'point your domain at your app' },
-  { name: 'Zone and Zone Settings: Read', why: 'find the domain and check its settings' },
-  { name: 'Workers Routes and Scripts: Edit', why: 'show a maintenance page and move traffic during a migration' },
-  { name: 'Single Redirect: Edit', why: 'redirect one hostname to another, such as www to the main domain' },
-  { name: 'Account Settings: Read', why: 'find the Cloudflare account the domain belongs to' },
-];
-
-/** Checks that the token can read the zone and its DNS records before anything is saved. */
-async function checkCloudflareToken(token: string, domain: string): Promise<{ ok: true; zone: string } | { ok: false; error: string }> {
-  const adapter = new CloudflareAdapter();
-  let zoneName: string;
-  try {
-    adapter.connect({ apiToken: token });
-    const verified = await adapter.verify();
-    if (!verified.success) return { ok: false, error: 'Cloudflare did not accept that token. Copy it again from Cloudflare and paste the whole value.' };
-    const zone = await findCloudflareZone(adapter, domain);
-    if (!zone) return { ok: false, error: `That token cannot see ${dnsZoneScopeForDomain(domain)}. In Cloudflare, edit the token and include this zone under Zone Resources.` };
-    await adapter.listRecords(zone.id);
-    zoneName = zone.name;
-  } catch {
-    return { ok: false, error: 'That token cannot read DNS records for this domain. Make sure it has the DNS Edit permission.' };
-  }
-  // Maintenance pages and migration cutovers run as a Worker on the app's hostname.
-  const workers = await adapter.observeMaintenanceEdge(domain).catch(() => undefined);
-  if (!workers || /cannot manage Workers/.test(workers.reason ?? '')) {
-    return { ok: false, error: 'That token cannot manage Cloudflare Workers, which Hypervibe uses for maintenance pages and moving traffic. Create it again from the button above and keep the Workers Routes and Workers Scripts permissions.' };
-  }
-  return { ok: true, zone: zoneName };
-}
-
-/**
- * Opens (or reuses) the Cloudflare connect page for a domain and waits for the
- * person to finish; see servePastePage.
- */
-export async function connectCloudflareInBrowser(params: {
-  domain: string;
-  /** Who asked and why; shown on the page. Defaults to the detected coding agent. */
-  context?: Partial<ConnectContext>;
-  waitMs?: number;
-  openBrowser?: (url: string) => void;
-  /** Overrides the token check and save, for tests. */
-  complete?: (token: string, domain: string) => Promise<{ ok: true; message: string } | { ok: false; error: string }>;
-}): Promise<LocalConnectResult> {
-  const domain = params.domain.trim().toLowerCase();
-  const scope = dnsZoneScopeForDomain(domain);
-  const context: ConnectContext = { ...params.context, agent: params.context?.agent ?? requestingAgent() };
-  const zone = escapeHtml(scope);
-  const accept = params.complete ? (token: string) => params.complete!(token, domain) : async (token: string) => {
-    const checked = await checkCloudflareToken(token, domain);
-    if (!checked.ok) return checked;
-    const saved = await saveConnection('cloudflare', { apiToken: token }, scope, { credentialsSource: 'local-connect-page' });
-    if (!saved.success) return { ok: false as const, error: 'Hypervibe could not save the connection. Try again.' };
-    const verified = await verifyConnection('cloudflare', scope);
-    if (verified.kind !== 'verified') return { ok: false as const, error: 'Cloudflare accepted the token, but Hypervibe could not verify it. Try again.' };
-    return { ok: true as const, message: `Hypervibe can now manage DNS for ${checked.zone}.` };
-  };
-  const connectionSetup = keyPageSetup('cloudflare', 'apiToken', context, domain);
-  const result = await servePastePage({
-    key: `cloudflare:${scope}`, provider: 'cloudflare', scope, accept,
-    ...(params.waitMs !== undefined ? { waitMs: params.waitMs } : {}),
-    ...(params.openBrowser ? { openBrowser: params.openBrowser } : {}),
-    spec: {
-      tabTitle: 'Connect Cloudflare',
-      eyebrow: 'Connect Cloudflare',
-      titleHtml: `Let Hypervibe manage <span class="nowrap">${zone}</span> on Cloudflare`,
-      leadHtml: `${escapeHtml(context.agent)} needs a Cloudflare token to ${escapeHtml(context.purpose ?? `manage DNS and traffic for ${domain}`)}.`,
-      rows: [...contextRows(context), ['Domain', domain]],
-      link: { url: connectionSetup.recommendedSetupUrl, label: "Open Cloudflare's token form",
-        hintHtml: `1. Under <strong>Account Resources</strong>, pick <em>Include → Specific account → your account</em> (or leave your account selected).<br>2. Under <strong>Zone Resources</strong>, pick <em>Include → Specific zone → <strong>${zone}</strong></em>.<br>3. Click <strong>Continue to summary → Create Token</strong>, then paste the token below.<br><strong>Permissions:</strong> pre-selected; keep them all (${CLOUDFLARE_PERMISSIONS.map((entry) => escapeHtml(entry.name)).join(', ')}).` },
-      input: { label: 'Cloudflare API token', placeholder: 'Paste your Cloudflare token', button: 'Connect', missing: 'Paste the token Cloudflare showed you.' },
-      details: { summary: 'What this token can do', items: CLOUDFLARE_PERMISSIONS, note: 'Revoke it any time under My Profile → API Tokens.' },
-      done: { title: 'Cloudflare is connected', note: 'The token is stored encrypted on this computer.' },
-      agent: context.agent, checkedAgainst: scope, storedWhere: 'Saved encrypted on this computer',
-    },
-  });
-  return result.status === 'waiting' ? { ...result, connectionSetup } : result;
 }
 
 // ---------------------------------------------------------------- Keys for Hypervibe's own connections

@@ -6,7 +6,12 @@ import { fileURLToPath } from 'node:url';
 import { SqliteAdapter } from '../../adapters/db/sqlite.adapter.js';
 import { dnsEngineBackend, dnsRecordAddress, dnsRecordNativeId } from '../../adapters/dns/tofu/dns-engine.backend.js';
 import { DNS_PROVIDER_REQUIREMENTS } from '../../adapters/dns/tofu/provider-pins.js';
-import { CloudflareAdapter, type RegistrarWorkflowStatus } from '../../adapters/providers/cloudflare/cloudflare.adapter.js';
+import type { CloudflareRegistrarWorkflowStatus as RegistrarWorkflowStatus } from '../../domain/registry/cloudflare-integration.registry.js';
+import {
+  registerCloudflarePluginForTest,
+  unregisterCloudflarePluginForTest,
+  type CloudflarePluginModule,
+} from '../../test/cloudflare-plugin-fixture.js';
 import { SendGridAdapter } from '../../adapters/providers/sendgrid/sendgrid.adapter.js';
 import {
   domainRedirectsConfiguration,
@@ -80,16 +85,19 @@ const FROZEN_ADDRESSES = {
 } as const;
 
 let tempDir: string;
+let cloudflarePlugin: CloudflarePluginModule;
 
-beforeEach(() => {
+beforeEach(async () => {
   tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hv-cf-upgrade-char-'));
   vi.stubEnv('HYPERVIBE_DATA_DIR', tempDir);
   vi.stubEnv('HYPERVIBE_DISABLE_REPO_SPEC', '1');
   SqliteAdapter.resetInstance();
   SqliteAdapter.getInstance(path.join(tempDir, 'state.db')).migrate();
+  cloudflarePlugin = await registerCloudflarePluginForTest();
 });
 
 afterEach(() => {
+  unregisterCloudflarePluginForTest();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
   vi.unstubAllEnvs();
@@ -438,7 +446,7 @@ describe('Cloudflare pre-extraction upgrade characterization', () => {
     });
     ctx.repos.connections.updateStatus(cfConn.id, 'verified');
 
-    vi.spyOn(CloudflareAdapter.prototype, 'resolveAccountId').mockResolvedValue(ACCOUNT_ID);
+    vi.spyOn(cloudflarePlugin.CloudflareAdapter.prototype, 'resolveAccountId').mockResolvedValue(ACCOUNT_ID);
     const workflowStatus: RegistrarWorkflowStatus = {
       completed: false,
       created_at: '2026-12-01T10:00:00Z',
@@ -446,8 +454,8 @@ describe('Cloudflare pre-extraction upgrade characterization', () => {
       links: { self: `https://api.cloudflare.com/client/v4/accounts/${ACCOUNT_ID}/registrar/domains/example.com/registration` },
       state: 'in_progress',
     };
-    const pollSpy = vi.spyOn(CloudflareAdapter.prototype, 'getRegistrarRegistrationStatus').mockResolvedValue(workflowStatus);
-    const purchaseSpy = vi.spyOn(CloudflareAdapter.prototype, 'createRegistrarRegistration');
+    const pollSpy = vi.spyOn(cloudflarePlugin.CloudflareAdapter.prototype, 'getRegistrarRegistrationStatus').mockResolvedValue(workflowStatus);
+    const purchaseSpy = vi.spyOn(cloudflarePlugin.CloudflareAdapter.prototype, 'createRegistrarRegistration');
 
     const envSpec = environmentSpecSchema.parse({
       hosting: { provider: 'cloudrun' },
@@ -564,7 +572,7 @@ describe('Cloudflare pre-extraction upgrade characterization', () => {
         },
       },
     ]);
-    vi.spyOn(CloudflareAdapter.prototype, 'findZoneByName').mockResolvedValue({
+    vi.spyOn(cloudflarePlugin.CloudflareAdapter.prototype, 'findZoneByName').mockResolvedValue({
       id: 'cf-zone-1',
       name: 'legacy-app.example.com',
       status: 'active',
@@ -572,7 +580,7 @@ describe('Cloudflare pre-extraction upgrade characterization', () => {
       type: 'full',
       name_servers: ['ns1.cloudflare.com'],
     });
-    const listRecordsSpy = vi.spyOn(CloudflareAdapter.prototype, 'listDnsRecords').mockResolvedValue([
+    const listRecordsSpy = vi.spyOn(cloudflarePlugin.CloudflareAdapter.prototype, 'listDnsRecords').mockResolvedValue([
       {
         id: 'cf-rec-2',
         zone_id: 'cf-zone-1',
