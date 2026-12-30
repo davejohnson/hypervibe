@@ -40,3 +40,29 @@ export function turnstileInputGuidance(selected: TurnstileSpec | undefined, miss
   if (!selected || !missing.some(key => key === selected.siteKeySlot || key === selected.secretKeySlot)) return;
   return `Cloudflare issues the declared Turnstile values for ${environment}. Use hv_plan scope="turnstile" to verify its widget, then hv_plan scope="turnstile-install" to review private delivery. Resume the original plan after installation.`;
 }
+
+export interface CloudflareTurnstileWidget {
+  siteKey: string;
+  name: string;
+  domains: string[];
+  mode: typeof turnstileModes[number];
+  /** Widgets carry no labels, so the locally built name is the ownership record. */
+  owner?: string;
+  /** Settings this environment does not choose. An update sends them back unchanged so Cloudflare cannot reset them. */
+  kept: {
+    bot_fight_mode?: boolean;
+    clearance_level?: string;
+    ephemeral_id?: boolean;
+    offlabel?: boolean;
+    region?: 'world' | 'china';
+  };
+  /** Every setting other than the name, hostnames and mode. */
+  preservedFingerprint: string;
+  /** Has a hostname or setting outside what Hypervibe manages. Listed so it still blocks a colliding create; never managed. */
+  unsupported?: true;
+}
+
+/** `Hypervibe <environment> <owner>`: built locally, so a cloud-returned name never enters a review as free text. */
+export function turnstileWidgetName(environmentName: string, owner: string): string {
+  return `Hypervibe ${environmentName.slice(0, 28)} ${owner.slice(0, 24)}`.replace(/[^a-zA-Z0-9 -]/g, '-');
+}

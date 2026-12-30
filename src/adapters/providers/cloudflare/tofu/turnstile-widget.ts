@@ -3,7 +3,7 @@ import { z } from 'zod';
 import type { EngineConfiguration, InfrastructureEngineBackend } from '../../../../domain/ports/infrastructure-engine.port.js';
 import { turnstileSiteKeyPattern, type TurnstileSpec } from '../../../../domain/spec/turnstile.js';
 import { DNS_PROVIDER_REQUIREMENTS } from '../../../dns/tofu/provider-pins.js';
-import type { CloudflareTurnstileWidget } from '../turnstile.client.js';
+import type { CloudflareTurnstileWidget } from '../../../../domain/spec/turnstile.js';
 
 export const widgetType = 'cloudflare_turnstile_widget';
 export const widgetAddress = widgetType + '.website';

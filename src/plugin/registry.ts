@@ -570,9 +570,59 @@ export function registerPlugin(plugin: HypervibePlugin, options: RegisterPluginO
             },
           }
           : {}),
+        ...(cloudflareIntegration.edge
+          ? {
+            edge: async (scopeHint) => {
+              assertRegistrationActive();
+              const resolved = await cloudflareIntegration.edge!(createStandalonePluginReadContext(allowedProviders), scopeHint);
+              assertRegistrationActive();
+              return 'transport' in resolved
+                ? { transport: guardTransport(resolved.transport), scope: resolved.scope }
+                : resolved;
+            },
+          }
+          : {}),
         ...(cloudflareIntegration.dnsObservation ? { dnsObservation: guardTransport(cloudflareIntegration.dnsObservation) } : {}),
         ...(cloudflareIntegration.turnstile ? { turnstile: guardTransport(cloudflareIntegration.turnstile) } : {}),
-        ...(cloudflareIntegration.emailRouting ? { emailRouting: guardTransport(cloudflareIntegration.emailRouting) } : {}),
+        ...(cloudflareIntegration.emailRouting
+          ? (() => {
+            const guardedEmailRouting = guardTransport(cloudflareIntegration.emailRouting!);
+            return {
+              emailRouting: guardedEmailRouting,
+              resolveEmailSession: (scopeHints: string[]) => {
+                assertRegistrationActive();
+                const readCtx = createStandalonePluginReadContext(allowedProviders);
+                const orderedHints = scopeHints.length > 0 ? scopeHints : [undefined];
+                let fallback: { error: string; connectionMissing?: true; unreadable?: true } | undefined;
+                for (const hint of orderedHints) {
+                  const res = readCtx.resolveVerifiedConnection<{ apiToken?: string; accountId?: string }>('cloudflare', hint);
+                  if (res.kind === 'ok') {
+                    if (res.credentials.apiToken) {
+                      return {
+                        transport: guardedEmailRouting,
+                        token: res.credentials.apiToken,
+                        ...(res.credentials.accountId ? { accountId: res.credentials.accountId } : {}),
+                      };
+                    }
+                    if (!fallback) {
+                      fallback = {
+                        error: 'Saved cloudflare connection is missing an API token. Reconnect it before continuing.',
+                        unreadable: true as const,
+                      };
+                    }
+                    continue;
+                  }
+                  if (!fallback) {
+                    fallback = res.kind === 'unreadable'
+                      ? { error: res.error, unreadable: true as const }
+                      : { error: res.error, connectionMissing: true as const };
+                  }
+                }
+                return fallback ?? { error: 'No verified cloudflare connection found.', connectionMissing: true as const };
+              },
+            };
+          })()
+          : {}),
         ...(cloudflareIntegration.domainRedirects ? { domainRedirects: guardTransport(cloudflareIntegration.domainRedirects) } : {}),
         ...(cloudflareIntegration.observeWebDomainPosture
           ? {

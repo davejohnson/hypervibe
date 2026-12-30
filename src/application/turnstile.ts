@@ -2,17 +2,23 @@ import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { engineStatePaths } from '../adapters/engine/opentofu/workspace.js';
 import { hasCreateAttempt } from '../adapters/engine/opentofu/create-attempt.js';
-import type { CloudflareCredentials } from '../adapters/providers/cloudflare/cloudflare.adapter.js';
-import { CloudflareTurnstile, turnstileWidgetName } from '../adapters/providers/cloudflare/turnstile.client.js';
 import {
   reviewTurnstilePlan, turnstileConfiguration, turnstileEngineBackend, turnstileState, widgetAddress, widgetConverged,
   type TurnstileWidgetIntent,
 } from '../adapters/providers/cloudflare/tofu/turnstile-widget.js';
+import { missingCloudflarePluginMessage } from '../domain/plan/cloudflare-plugin.contract.js';
 import { ConvergeExecutor, type ActionResult } from '../domain/plan/converge.executor.js';
 import { turnstileAction, type TurnstileDecision } from '../domain/plan/turnstile.contract.js';
 import type { EngineActionSegment, EngineStateIdentity } from '../domain/ports/infrastructure-engine.port.js';
+import { getActiveCloudflareIntegration } from '../domain/registry/cloudflare-integration.registry.js';
 import { isEngineManaged } from '../domain/services/infrastructure-engine-selection.js';
-import { turnstileProvider, type TurnstileSpec } from '../domain/spec/turnstile.js';
+import {
+  turnstileProvider,
+  turnstileSiteKeyPattern,
+  turnstileWidgetName,
+  type CloudflareTurnstileWidget,
+  type TurnstileSpec,
+} from '../domain/spec/turnstile.js';
 import { canonicalJsonSha256 } from '../lib/canonical-json.js';
 import { parseGitHubRepoFromRemote } from '../lib/git-remote.js';
 import type { EnginePlanParams } from './cloud-engines.js';
@@ -44,8 +50,8 @@ function connectedToken(ctx: CommandContext, selected: TurnstileSpec): string {
     const connection = ctx.repos.connections.findByProviderAndScope('cloudflare', domain);
     if (!connection) continue;
     if (connection.status !== 'verified') return stop(`Verify the saved Cloudflare connection for ${domain} with hv_connections.`);
-    let credentials: CloudflareCredentials;
-    try { credentials = ctx.secretStore.decryptObject<CloudflareCredentials>(connection.credentialsEncrypted); }
+    let credentials: { apiToken?: string; accountId?: string };
+    try { credentials = ctx.secretStore.decryptObject<{ apiToken?: string; accountId?: string }>(connection.credentialsEncrypted); }
     catch { return stop(`The saved Cloudflare connection for ${domain} is unreadable. Reconnect it with hv_connections.`); }
     if (credentials.accountId && credentials.accountId.trim() !== selected.cloudflareAccountId) {
       return stop('The Cloudflare connection belongs to a different account than the one declared for Turnstile.');
@@ -66,6 +72,8 @@ async function access(ctx: CommandContext, target: Target) {
   const recorded = parseGitHubRepoFromRemote(project.gitRemoteUrl);
   if (recorded && recorded.toLowerCase() !== repository?.toLowerCase()) return stop('The declared repository differs from this app’s saved repository. Verify the project identity before using its Cloudflare access.');
   if (!repository) return stop('Select this app’s repository before managing its Turnstile widget.');
+  const turnstileTransport = getActiveCloudflareIntegration()?.turnstile;
+  if (!turnstileTransport) return stop(missingCloudflarePluginMessage('Cloudflare Turnstile'));
   const token = connectedToken(ctx, selected);
   const engine = await openTofuEngine();
   if ('blocked' in engine) return stop('The pinned infrastructure engine is unavailable.');
@@ -74,7 +82,28 @@ async function access(ctx: CommandContext, target: Target) {
   const state: EngineStateIdentity = { provider: turnstileProvider, projectId: project.id, environmentId: environment.id, partition: 'environment' };
   const common = { state, auth: { env: { CLOUDFLARE_API_TOKEN: token }, redact: [token] }, backend: turnstileEngineBackend };
   const owner = canonicalJsonSha256([repository.toLowerCase(), environmentName]).slice(0, 48);
-  const cloudflare = new CloudflareTurnstile(selected.cloudflareAccountId, token);
+  const cloudflare = {
+    list: async (): Promise<CloudflareTurnstileWidget[]> => {
+      const widgets = await turnstileTransport.listWidgets(selected.cloudflareAccountId, token);
+      if (!Array.isArray(widgets)) throw new Error('Invalid Turnstile widget list.');
+      return widgets;
+    },
+    read: async (id: string): Promise<CloudflareTurnstileWidget> => {
+      if (!turnstileSiteKeyPattern.test(id)) throw new Error('Invalid Turnstile site key.');
+      const widgets = await turnstileTransport.listWidgets(selected.cloudflareAccountId, token);
+      const found = Array.isArray(widgets) ? widgets.filter((row) => row.siteKey === id) : [];
+      if (found.length !== 1) throw new Error('Expected one matching Turnstile widget.');
+      return found[0]!;
+    },
+    pair: async (id: string): Promise<Pair> => {
+      if (!turnstileSiteKeyPattern.test(id)) throw new Error('Invalid Turnstile site key.');
+      const result = await turnstileTransport.getWidgetPair(selected.cloudflareAccountId, id, token);
+      if (!result || typeof result !== 'object' || result.siteKey !== id || typeof result.secret !== 'string' || !result.secret) {
+        throw new Error('Invalid Turnstile widget pair response.');
+      }
+      return { siteKey: result.siteKey, secret: result.secret };
+    },
+  };
   const inspect = async () => {
     const observed = await engine.inspectState({ ...common, configuration: { files: {}, resources: {} },
       project: value => turnstileState(value, selected.cloudflareAccountId) });

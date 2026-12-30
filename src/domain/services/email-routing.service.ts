@@ -1,45 +1,52 @@
-import type {
-  CloudflareAdapter,
-  CloudflareEmailRoutingRule,
-  CloudflareZone,
-} from '../../adapters/providers/cloudflare/cloudflare.adapter.js';
-import { findCloudflareZone, getCloudflareAdapterFromHints } from './cloudflare-ops.service.js';
+import {
+  resolveCloudflareEmailSessionThroughRegistry,
+  type CloudflareEmailRoutingRuleSummary,
+  type CloudflareEmailRoutingTransport,
+  type CloudflareZoneSummary,
+} from '../registry/cloudflare-integration.registry.js';
 import { formatConnectionGuidance } from './connection-guidance.js';
 import { cloudflareScopeHintsForDomain } from './domain-scope.js';
 
-type CloudflareEmailContext = {
-  adapter: CloudflareAdapter;
-  zone: CloudflareZone;
+export type CloudflareEmailContext = {
+  transport: CloudflareEmailRoutingTransport;
+  token: string;
+  zone: CloudflareZoneSummary;
   accountId: string;
   provider: 'cloudflare';
 };
 
 export async function resolveCloudflareEmailContext(domain: string): Promise<CloudflareEmailContext | { error: string }> {
-  const adapterResult = getCloudflareAdapterFromHints(cloudflareScopeHintsForDomain(domain));
-  if ('error' in adapterResult) return { error: adapterResult.error };
+  const session = await resolveCloudflareEmailSessionThroughRegistry(cloudflareScopeHintsForDomain(domain));
+  if ('error' in session) return { error: session.error };
 
-  const zone = await findCloudflareZone(adapterResult.adapter, domain);
+  const zone = await session.transport.findZone({
+    domain,
+    token: session.token,
+    ...(session.accountId ? { accountId: session.accountId } : {}),
+  });
   if (!zone) {
     return {
       error: `Domain "${domain}" was not found in Cloudflare. Add the domain to Cloudflare or create a scoped Cloudflare connection for it.`,
     };
   }
 
-  if (!zone.account?.id) {
+  const accountId = zone.account?.id ?? session.accountId;
+  if (!accountId) {
     return {
       error: `Cloudflare zone "${domain}" did not include an account ID. Use an API token with Zone:Zone:Read plus Account Email Routing permissions. ${formatConnectionGuidance('cloudflare', { scope: domain })}`,
     };
   }
 
   return {
-    adapter: adapterResult.adapter,
+    transport: session.transport,
+    token: session.token,
     zone,
-    accountId: zone.account.id,
+    accountId,
     provider: 'cloudflare',
   };
 }
 
-export function routingRuleForAddress(rule: CloudflareEmailRoutingRule, address: string): boolean {
+export function routingRuleForAddress(rule: CloudflareEmailRoutingRuleSummary, address: string): boolean {
   return rule.matchers.some((matcher) =>
     matcher.type === 'literal'
     && matcher.field === 'to'
@@ -47,7 +54,7 @@ export function routingRuleForAddress(rule: CloudflareEmailRoutingRule, address:
   );
 }
 
-export function forwardedTo(rule: CloudflareEmailRoutingRule): string[] {
+export function forwardedTo(rule: CloudflareEmailRoutingRuleSummary): string[] {
   return rule.actions
     .filter((action) => action.type === 'forward')
     .flatMap((action) => action.value ?? []);

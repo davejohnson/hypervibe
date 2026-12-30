@@ -1,13 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import {
-  CloudflareAdapter,
-  type CloudflareCredentials,
-  type CloudflareEmailRoutingAddress,
-  type CloudflareEmailRoutingRule,
-  type CloudflareEmailRoutingSettings,
-} from '../adapters/providers/cloudflare/cloudflare.adapter.js';
-import {
   emailRoutingConfiguration,
   emailRoutingEngineBackend,
   emailRoutingRuleAddress,
@@ -20,6 +13,13 @@ import {
   type EmailRoutingRetiredRuleIntent,
   type EmailRoutingRuleIntent,
 } from '../adapters/providers/cloudflare/tofu/email-routing.js';
+import { missingCloudflarePluginMessage } from '../domain/plan/cloudflare-plugin.contract.js';
+import {
+  getActiveCloudflareIntegration,
+  type CloudflareEmailRoutingAddressSummary as CloudflareEmailRoutingAddress,
+  type CloudflareEmailRoutingRuleSummary as CloudflareEmailRoutingRule,
+  type CloudflareEmailRoutingSettingsSummary as CloudflareEmailRoutingSettings,
+} from '../domain/registry/cloudflare-integration.registry.js';
 import { ConvergeExecutor, type ActionResult } from '../domain/plan/converge.executor.js';
 import {
   emailRoutingAction,
@@ -28,7 +28,6 @@ import {
 } from '../domain/plan/email-routing.contract.js';
 import type { PlanAction } from '../domain/plan/plan.types.js';
 import { engineSegmentOf, type EngineActionSegment, type EngineStateIdentity } from '../domain/ports/infrastructure-engine.port.js';
-import { findCloudflareZone } from '../domain/services/cloudflare-ops.service.js';
 import { formatConnectionGuidance } from '../domain/services/connection-guidance.js';
 import { cloudflareScopeHintsForDomain, normalizeDomainName } from '../domain/services/domain-scope.js';
 import { emailConfigHash, EMAIL_OPERATIONS } from '../domain/services/email-plan.service.js';
@@ -138,20 +137,27 @@ async function access(ctx: CommandContext, target: EnginePlanParams) {
   if (!connection) {
     return stop(`No verified Cloudflare connection matches ${domain}. ${formatConnectionGuidance('cloudflare', { scope: domain })}`);
   }
-  let credentials: CloudflareCredentials;
+  const emailRoutingTransport = getActiveCloudflareIntegration()?.emailRouting;
+  if (!emailRoutingTransport) {
+    return stop(missingCloudflarePluginMessage('Cloudflare Email Routing'));
+  }
+
+  let credentials: { apiToken?: string; accountId?: string };
   try {
-    credentials = ctx.secretStore.decryptObject<CloudflareCredentials>(connection.credentialsEncrypted);
+    credentials = ctx.secretStore.decryptObject<{ apiToken?: string; accountId?: string }>(connection.credentialsEncrypted);
   } catch {
     return stop(`The saved Cloudflare connection for ${domain} is unreadable. Reconnect it with hv_connections.`);
   }
   if (!credentials.apiToken) {
     return stop(`The saved Cloudflare connection for ${domain} is missing an API token. Reconnect it with hv_connections.`);
   }
+  const token = credentials.apiToken;
 
-  const adapter = new CloudflareAdapter();
-  adapter.connect(credentials);
-
-  const zone = await findCloudflareZone(adapter, domain).catch(() => null);
+  const zone = await emailRoutingTransport.findZone({
+    domain,
+    token,
+    ...(credentials.accountId ? { accountId: credentials.accountId } : {}),
+  }).catch(() => null);
   if (!zone) {
     return stop(`Cloudflare zone for ${domain} could not be observed. Confirm the domain is in Cloudflare and the connected token has Zone Read and Email Routing edit permissions.`);
   }
@@ -200,10 +206,10 @@ async function access(ctx: CommandContext, target: EnginePlanParams) {
   const observeLive = async (): Promise<LiveObservation> => {
     try {
       const [settings, addresses, rules, catchAll] = await Promise.all([
-        adapter.getEmailRoutingSettings(zone.id),
-        adapter.listEmailRoutingAddresses(accountId),
-        adapter.listEmailRoutingRules(zone.id),
-        adapter.getEmailRoutingCatchAll(zone.id),
+        emailRoutingTransport.getSettings({ zoneId: zone.id, token, accountId }),
+        emailRoutingTransport.listAddresses({ accountId, token }),
+        emailRoutingTransport.listRules({ zoneId: zone.id, token, accountId }),
+        emailRoutingTransport.getCatchAll({ zoneId: zone.id, token, accountId }),
       ]);
       return { settings, addresses, rules, catchAll };
     } catch {

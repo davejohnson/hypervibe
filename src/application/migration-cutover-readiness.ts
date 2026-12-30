@@ -16,7 +16,7 @@ import { environmentSpecSchema, type EnvironmentSpec, type ProjectSpec } from '.
 import { parseHostingBindings } from '../domain/ports/hosting.port.js';
 import { verifyAdoptedHostingTraffic } from './dns-hosting.js';
 import { importedTrafficClaim } from './dns-engine.js';
-import { getCloudflareAdapter } from '../domain/services/cloudflare-ops.service.js';
+import { resolveCloudflareEdgeTransportThroughRegistry } from '../domain/registry/cloudflare-integration.registry.js';
 
 interface CutoverReadiness {
   domain?: string;
@@ -168,9 +168,11 @@ export async function migrationCutoverReadiness(project: Project, environment: E
     && dnsHostnameSchema.safeParse(action.metadata.hostname).data === domain);
   if (!alreadyForwarding && !edgeReady && !domainReady) problems.push(domainProblem);
   if (!alreadyForwarding && !edgeReady && !routingRequested) {
-    const cloudflare = getCloudflareAdapter(domain);
-    if (!('error' in cloudflare) && typeof cloudflare.adapter.checkMaintenanceEdgePrerequisites === 'function') {
-      const edgeCheck = await cloudflare.adapter.checkMaintenanceEdgePrerequisites(domain, cloudflare.scope ?? undefined);
+    const cloudflare = await resolveCloudflareEdgeTransportThroughRegistry(domain);
+    if ('error' in cloudflare && cloudflare.pluginMissing) {
+      problems.push(cloudflare.error);
+    } else if (!('error' in cloudflare) && typeof cloudflare.transport.checkMaintenanceEdgePrerequisites === 'function') {
+      const edgeCheck = await cloudflare.transport.checkMaintenanceEdgePrerequisites(domain, cloudflare.scope ?? undefined);
       if (!edgeCheck.ready) problems.push(edgeCheck.reason);
     }
   }

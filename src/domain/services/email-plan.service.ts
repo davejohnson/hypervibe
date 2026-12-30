@@ -6,12 +6,13 @@ import type {
   SendGridEventWebhookSettings,
   SendGridVerifiedSender,
 } from '../../adapters/providers/sendgrid/sendgrid.adapter.js';
-import type {
-  CloudflareDnsRecord,
-  CloudflareEmailRoutingAddress,
-  CloudflareEmailRoutingRule,
-  CloudflareEmailRoutingSettings,
-} from '../../adapters/providers/cloudflare/cloudflare.adapter.js';
+import {
+  resolveCloudflareEmailSessionThroughRegistry,
+  type CloudflareDnsRecordSummary as CloudflareDnsRecord,
+  type CloudflareEmailRoutingAddressSummary as CloudflareEmailRoutingAddress,
+  type CloudflareEmailRoutingRuleSummary as CloudflareEmailRoutingRule,
+  type CloudflareEmailRoutingSettingsSummary as CloudflareEmailRoutingSettings,
+} from '../registry/cloudflare-integration.registry.js';
 import type { Environment } from '../entities/environment.entity.js';
 import type { Project } from '../entities/project.entity.js';
 import type { ObservedState } from '../ports/observe.port.js';
@@ -20,7 +21,6 @@ import {
   EMAIL_MANAGED_ENV_KEYS,
   type EnvironmentSpec,
 } from '../spec/spec.schema.js';
-import { findCloudflareZone, getCloudflareAdapterFromHints } from './cloudflare-ops.service.js';
 import { cloudflareScopeHintsForDomain, normalizeDomainName } from './domain-scope.js';
 import { getProjectScopeHints } from './project-scope.js';
 import { hasSendGridEmail } from './infrastructure-engine-selection.js';
@@ -311,12 +311,16 @@ export async function resolveEmailIntegrationState(params: {
 
   if (wantsDns && environmentSpec.domain) {
     const domain = normalizeDomainName(environmentSpec.domain);
-    const cloudflare = getCloudflareAdapterFromHints(cloudflareScopeHintsForDomain(domain));
+    const cloudflare = await resolveCloudflareEmailSessionThroughRegistry(cloudflareScopeHintsForDomain(domain));
     if ('error' in cloudflare) {
       dnsRecords = unknown(cloudflare.error);
     } else {
       try {
-        const zone = await findCloudflareZone(cloudflare.adapter, domain);
+        const zone = await cloudflare.transport.findZone({
+          domain,
+          token: cloudflare.token,
+          ...(cloudflare.accountId ? { accountId: cloudflare.accountId } : {}),
+        });
         if (!zone) {
           dnsRecords = known();
         } else {
@@ -332,7 +336,11 @@ export async function resolveEmailIntegrationState(params: {
           if (environmentSpec.email.inbound) {
             targetNames.add(environmentSpec.email.inbound.hostname.toLowerCase().replace(/\.$/, ''));
           }
-          const records = await cloudflare.adapter.listDnsRecords(zone.id);
+          const records = await cloudflare.transport.listDnsRecords({
+            zoneId: zone.id,
+            token: cloudflare.token,
+            ...(cloudflare.accountId ? { accountId: cloudflare.accountId } : {}),
+          });
           dnsRecords = known(records.filter((record) =>
             targetNames.has(record.name.toLowerCase().replace(/\.$/, ''))
           ));
@@ -359,14 +367,29 @@ export async function resolveEmailIntegrationState(params: {
           return unknown(error instanceof Error ? error.message : String(error));
         }
       };
-      forwardingSettings = await observe(() => cloudflare.adapter.getEmailRoutingSettings(cloudflare.zone.id));
-      const destinations = await observe(() => cloudflare.adapter.listEmailRoutingAddresses(cloudflare.accountId));
+      forwardingSettings = await observe(() => cloudflare.transport.getSettings({
+        zoneId: cloudflare.zone.id,
+        token: cloudflare.token,
+        accountId: cloudflare.accountId,
+      }));
+      const destinations = await observe(() => cloudflare.transport.listAddresses({
+        accountId: cloudflare.accountId,
+        token: cloudflare.token,
+      }));
       forwardingDestinations = destinations.status === 'known'
         ? known(destinations.value)
         : destinations;
-      const rules = await observe(() => cloudflare.adapter.listEmailRoutingRules(cloudflare.zone.id));
+      const rules = await observe(() => cloudflare.transport.listRules({
+        zoneId: cloudflare.zone.id,
+        token: cloudflare.token,
+        accountId: cloudflare.accountId,
+      }));
       forwardingRules = rules.status === 'known' ? known(rules.value) : rules;
-      forwardingCatchAll = await observe(() => cloudflare.adapter.getEmailRoutingCatchAll(cloudflare.zone.id));
+      forwardingCatchAll = await observe(() => cloudflare.transport.getCatchAll({
+        zoneId: cloudflare.zone.id,
+        token: cloudflare.token,
+        accountId: cloudflare.accountId,
+      }));
     }
   }
 

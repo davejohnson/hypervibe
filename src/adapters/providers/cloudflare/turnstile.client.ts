@@ -1,7 +1,15 @@
 import { z } from 'zod';
 import { canonicalJsonSha256 } from '../../../lib/canonical-json.js';
 import { recaptchaHostname } from '../../../domain/spec/recaptcha.js';
-import { cloudflareAccountIdPattern, turnstileModes, turnstileSiteKeyPattern } from '../../../domain/spec/turnstile.js';
+import {
+  cloudflareAccountIdPattern,
+  turnstileModes,
+  turnstileSiteKeyPattern,
+  turnstileWidgetName,
+  type CloudflareTurnstileWidget,
+} from '../../../domain/spec/turnstile.js';
+
+export { turnstileWidgetName, type CloudflareTurnstileWidget };
 
 const widget = z.object({
   sitekey: z.string().regex(turnstileSiteKeyPattern), name: z.string().max(254),
@@ -17,22 +25,6 @@ const page = z.object({ success: z.literal(true), result: z.array(z.unknown()),
   result_info: z.object({ page: z.number().int().positive(), per_page: z.number().int().positive().optional(),
     total_count: z.number().int().nonnegative().optional() }).passthrough() }).passthrough();
 
-export interface CloudflareTurnstileWidget {
-  siteKey: string; name: string; domains: string[]; mode: typeof turnstileModes[number];
-  /** Widgets carry no labels, so the locally built name is the ownership record. */
-  owner?: string;
-  /** Settings this environment does not choose. An update sends them back unchanged so Cloudflare cannot reset them. */
-  kept: { bot_fight_mode?: boolean; clearance_level?: string; ephemeral_id?: boolean; offlabel?: boolean; region?: 'world' | 'china' };
-  /** Every setting other than the name, hostnames and mode. */
-  preservedFingerprint: string;
-  /** Has a hostname or setting outside what Hypervibe manages. Listed so it still blocks a colliding create; never managed. */
-  unsupported?: true;
-}
-
-/** `Hypervibe <environment> <owner>`: built locally, so a cloud-returned name never enters a review as free text. */
-export function turnstileWidgetName(environmentName: string, owner: string): string {
-  return `Hypervibe ${environmentName.slice(0, 28)} ${owner.slice(0, 24)}`.replace(/[^a-zA-Z0-9 -]/g, '-');
-}
 const ownedName = /^Hypervibe [A-Za-z0-9 -]{1,28} ([a-f0-9]{24})$/;
 
 const failed = () => new Error('Cloudflare could not verify Turnstile for the selected account. Check the account ID and that the connected token includes Account > Turnstile > Edit.');

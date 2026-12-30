@@ -12,6 +12,8 @@ import type { CommandContext } from '../../application/context.js';
 import type { Connection } from '../../domain/entities/connection.entity.js';
 import type { DnsProvider, DnsZoneIdentity, DnsZoneObservation } from '../../domain/ports/dns.port.js';
 import type { EngineAuthentication } from '../../domain/ports/infrastructure-engine.port.js';
+import { missingCloudflarePluginMessage } from '../../domain/plan/cloudflare-plugin.contract.js';
+import { getActiveCloudflareIntegration } from '../../domain/registry/cloudflare-integration.registry.js';
 import { HttpDnsObserver, type DnsObserver } from './http-observer.js';
 import { AwsDnsObserver } from './aws-observer.js';
 
@@ -137,8 +139,24 @@ export async function resolveDnsConnection(input: {
     if (zone.provider === 'azure' && values.authMode === 'default') return { blocked: 'Azure DNS currently needs a saved service principal connection for both observation and the infrastructure engine. The default credential chain cannot yet authenticate both.' };
     const material = await dnsAuthentication(zone.provider, values, input.dependencies, input.context.repos.connections.onCredentialRejected(selected.connection));
     if (zone.provider === 'aws' && material.awsAccountId !== zone.scope.accountId) return { blocked: 'The authenticated AWS account differs from the selected DNS account.' };
-    const observer = zone.provider === 'aws' ? new AwsDnsObserver(zone, material.route53!, material.awsAccountId!)
-      : new HttpDnsObserver(zone, material.token!, input.dependencies?.fetch);
+    let observer: DnsObserver;
+    if (zone.provider === 'cloudflare') {
+      const active = getActiveCloudflareIntegration();
+      if (!active?.dnsObservation) {
+        return { blocked: missingCloudflarePluginMessage('Cloudflare DNS observation') };
+      }
+      const transport = active.dnsObservation;
+      const token = material.token!;
+      const fetchImpl = input.dependencies?.fetch;
+      observer = {
+        observeZone: () => transport.observeZone(zone, token, fetchImpl),
+        observeRecordSets: (name, type) => transport.observeRecordSets(zone, token, name, type, fetchImpl),
+      };
+    } else if (zone.provider === 'aws') {
+      observer = new AwsDnsObserver(zone, material.route53!, material.awsAccountId!);
+    } else {
+      observer = new HttpDnsObserver(zone, material.token!, input.dependencies?.fetch);
+    }
     return { observer, auth: material.auth, connectionId: selected.connection.id, connectionProvider: selected.connection.provider };
   } catch (error) { return { blocked: RejectedCloudCredential.reason(error, 'The selected DNS connection could not authenticate. Reconnect this DNS provider and retry; no DNS records were changed.') }; }
 }
