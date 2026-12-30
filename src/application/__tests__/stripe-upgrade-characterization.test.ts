@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import { SqliteAdapter } from '../../adapters/db/sqlite.adapter.js';
 import { StripeAdapter } from '../../adapters/providers/stripe/stripe.adapter.js';
+import { registerBuiltinStripeBridge } from '../../adapters/providers/stripe/builtin-bridge.js';
 import {
   STRIPE_PLUGIN_PACKAGE,
   environmentUsesStripe,
@@ -59,7 +60,7 @@ beforeEach(() => {
 
 afterEach(() => {
   resetPlugins();
-  registerBuiltinStripeIntegration(undefined);
+  registerBuiltinStripeBridge();
   if (savedBuiltinStripe && !providerRegistry.has('stripe')) {
     providerRegistry.register(savedBuiltinStripe);
   }
@@ -365,6 +366,7 @@ describe('Stripe PR 1 contract, shared plugin primitives, and Plugin API v4 hook
     expect(ctx.repos.connections.findById(validSave.connection!.id)?.status).toBe('pending');
 
     // 3. Stripe checklist reflects retained bindings even when payments.stripe is removed, and flags sandbox/live mode mismatch.
+    registerBuiltinStripeBridge();
     const stripeProj = ctx.repos.projects.create({ name: 'stripe-parity', defaultPlatform: 'cloudrun' });
     ctx.repos.environments.create({
       projectId: stripeProj.id,
@@ -431,13 +433,22 @@ describe('Stripe PR 1 contract, shared plugin primitives, and Plugin API v4 hook
     });
     expect(specUsesStripe(spec)).toBe(true);
 
-    // Pre-extraction baseline: requiredConnectionChecklist reports stripe connection requirement.
+    // Without an active Stripe integration, requiredConnectionChecklist fails closed with plugin_missing.
     const ctx = createCommandContext();
+    expect(requiredConnectionChecklist(ctx, spec).required.find((entry) => entry.provider === 'stripe')).toMatchObject({
+      provider: 'stripe',
+      status: 'plugin_missing',
+      scope: 'production',
+    });
+
+    // With the temporary built-in bridge active, requiredConnectionChecklist reports stripe connection requirement.
+    registerBuiltinStripeBridge();
     expect(requiredConnectionChecklist(ctx, spec).required.find((entry) => entry.provider === 'stripe')).toMatchObject({
       provider: 'stripe',
       status: 'missing',
       scope: 'production',
     });
+    registerBuiltinStripeIntegration(undefined);
 
     // Absent integration returns pluginMissing.
     expect(hasActiveStripeIntegration()).toBe(false);

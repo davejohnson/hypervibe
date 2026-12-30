@@ -26,7 +26,7 @@ import {
   resolveStripeEnvironmentValues,
   planStripeEnvironmentSync,
 } from '../stripe-env.service.js';
-import { getStripeAdapter } from '../stripe-ops.service.js';
+import { resolveStripeTransportThroughRegistry } from '../../registry/stripe-integration.registry.js';
 
 const products: StripeProduct[] = [
   {
@@ -231,7 +231,7 @@ describe('Stripe hosting environment sync', () => {
     }
     expect(await resolveStripeEnvironmentValues({ ...base, spec: { ...base.spec, mode: 'live' } }))
       .toMatchObject({ success: false, error: expect.stringContaining('existing catalog') });
-    expect(getStripeAdapter('staging', { mode: 'live' })).toMatchObject({ error: expect.stringContaining('does not match') });
+    expect(await resolveStripeTransportThroughRegistry('staging', { mode: 'live' })).toMatchObject({ error: expect.stringContaining('does not match') });
     const plan = await planStripeEnvironmentSync({ environmentName: 'blue', environment, environmentSpec: spec, observed: null });
     const action = plan.actions.find(entry => entry.metadata?.productKey === 'starter')!;
     expect(action.metadata?.stripeMode).toBe('sandbox');
@@ -250,7 +250,7 @@ describe('Stripe hosting environment sync', () => {
       }),
     });
     repo.updateStatus(global.id, 'verified');
-    const result = getStripeAdapter();
+    const result = await resolveStripeTransportThroughRegistry();
     expect(result).toEqual({
       error: expect.stringContaining('did not select an environment'),
     });

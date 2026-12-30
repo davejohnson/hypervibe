@@ -97,6 +97,11 @@ import {
   missingSendGridPluginMessage,
   sendgridUsageReasonsForEnvironment,
 } from './sendgrid-plugin.contract.js';
+import { hasActiveStripeIntegration } from '../registry/stripe-integration.registry.js';
+import {
+  environmentUsesStripe,
+  missingStripePluginMessage,
+} from './stripe-plugin.contract.js';
 import { hasActiveIosIntegration, planIosThroughRegistry } from '../registry/ios-integration.registry.js';
 import { missingAppStorePluginMessage } from './ios-action.contract.js';
 import { planQueues } from '../services/queue-plan.service.js';
@@ -991,16 +996,25 @@ export class PlanService {
         });
       }
     }
-    if (environmentSpec.payments?.stripe) {
-      required.push({
-        provider: 'stripe',
-        scopeHints: [
-          stripeEnvironmentName(
-            environmentName ?? environmentSpec.payments.stripe.environment ?? 'sandbox',
-            environmentSpec.payments.stripe
-          ),
-        ],
-      });
+    if (environmentUsesStripe(environmentSpec, environment)) {
+      if (!hasActiveStripeIntegration()) {
+        blocked.push({
+          category: 'prerequisite',
+          provider: 'stripe',
+          policy: 'hard',
+          reason: missingStripePluginMessage(),
+        });
+      } else if (environmentSpec.payments?.stripe) {
+        required.push({
+          provider: 'stripe',
+          scopeHints: [
+            stripeEnvironmentName(
+              environmentName ?? environmentSpec.payments.stripe.environment ?? 'sandbox',
+              environmentSpec.payments.stripe
+            ),
+          ],
+        });
+      }
     }
     const seen = new Set<string>();
     for (const requirement of required) {
@@ -2767,7 +2781,13 @@ export class PlanService {
 
     }
     for (const stripeBlock of stripeSync.blocked) {
-      if (!blocked.some((entry) => entry.provider === 'stripe' && entry.scope === stripeBlock.scope)) {
+      if (!blocked.some((entry) =>
+        entry.provider === 'stripe'
+        && (
+          entry.scope === stripeBlock.scope
+          || (entry.category === 'prerequisite' && stripeBlock.category === 'prerequisite')
+        )
+      )) {
         blocked.push(stripeBlock);
       }
     }

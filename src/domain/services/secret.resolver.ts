@@ -2,6 +2,7 @@ import { ConnectionRepository } from '../../adapters/db/repositories/connection.
 import { ProjectRepository } from '../../adapters/db/repositories/project.repository.js';
 import { getSecretStore } from '../../adapters/secrets/secret-store.js';
 import { parseSecretRef, type ISecretManagerAdapter } from '../ports/secretmanager.port.js';
+import { missingOptionalProviderPlugin } from '../registry/optional-provider-plugins.js';
 import { secretManagerRegistry } from '../registry/secretmanager.registry.js';
 import { formatConnectionGuidance } from './connection-guidance.js';
 import { getProjectScopeHints } from './project-scope.js';
@@ -19,7 +20,14 @@ export class SecretResolver {
     context?: { projectId?: string; environmentName?: string }
   ): Promise<{ value: string; version?: string } | { error: string }> {
     const ref = parseSecretRef(secretRef);
-    if (!ref) return { error: 'Invalid or unsupported secret reference' };
+    if (!ref) {
+      const schemeMatch = secretRef.trim().match(/^([a-z][a-z0-9-]*):\/\//i);
+      const missingPlugin = schemeMatch
+        ? missingOptionalProviderPlugin(schemeMatch[1]!, (name) => `Resolving ${name} secrets`)
+        : undefined;
+      if (missingPlugin) return { error: missingPlugin.message };
+      return { error: 'Invalid or unsupported secret reference' };
+    }
 
     const secrets: string[] = [];
     try {
@@ -38,6 +46,13 @@ export class SecretResolver {
   }
 
   private async getAdapter(provider: string, scopeHints?: string[], secrets?: string[]): Promise<ISecretManagerAdapter> {
+    const missingPlugin = missingOptionalProviderPlugin(
+      provider,
+      (name) => `Resolving ${name} secrets`
+    );
+    if (missingPlugin) {
+      throw new Error(missingPlugin.message);
+    }
     const connection = this.connectionRepo.findBestMatchFromHints(provider, scopeHints);
     if (!connection) {
       const metadata = secretManagerRegistry.getMetadata(provider);

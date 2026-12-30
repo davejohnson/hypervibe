@@ -23,16 +23,7 @@ import {
 import { secretManagerRegistry } from '../domain/registry/secretmanager.registry.js';
 import { SpecStore } from '../domain/spec/spec.store.js';
 import { connectProviderKeyInBrowser } from '../application/local-connect-page.js';
-import {
-  CLOUDFLARE_PLUGIN_PACKAGE,
-  missingCloudflarePluginMessage,
-} from '../domain/plan/cloudflare-plugin.contract.js';
-import { hasActiveCloudflareIntegration } from '../domain/registry/cloudflare-integration.registry.js';
-import {
-  SENDGRID_PLUGIN_PACKAGE,
-  missingSendGridPluginMessage,
-} from '../domain/plan/sendgrid-plugin.contract.js';
-import { hasActiveSendGridIntegration } from '../domain/registry/sendgrid-integration.registry.js';
+import { missingOptionalProviderPlugin } from '../domain/registry/optional-provider-plugins.js';
 import { getPluginConnectHandler } from '../plugin/registry.js';
 import { createPluginConnectContext } from '../plugin/runtime-context.js';
 import { aiOidcGuidance, connectAiOidcForProject } from '../application/ai-oidc-setup.js';
@@ -377,18 +368,14 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
       }
       if (view && provider) return commandError('VALIDATION', 'view is only available when listing connections. Omit provider.');
       if (provider && action !== 'remove') {
-        if (provider === 'sendgrid' && !hasActiveSendGridIntegration()) {
-          const msg = missingSendGridPluginMessage(action === 'connect' ? 'Connecting SendGrid' : 'Managing SendGrid connections');
-          return commandError('UNSUPPORTED', msg, {
-            details: { pluginMissing: true, package: SENDGRID_PLUGIN_PACKAGE },
-            hint: msg,
-          });
-        }
-        if (provider === 'cloudflare' && !hasActiveCloudflareIntegration()) {
-          const msg = missingCloudflarePluginMessage(action === 'connect' ? 'Connecting Cloudflare' : 'Managing Cloudflare connections');
-          return commandError('UNSUPPORTED', msg, {
-            details: { pluginMissing: true, package: CLOUDFLARE_PLUGIN_PACKAGE },
-            hint: msg,
+        const missing = missingOptionalProviderPlugin(
+          provider,
+          (name) => (action === 'connect' ? `Connecting ${name}` : `Managing ${name} connections`)
+        );
+        if (missing) {
+          return commandError('UNSUPPORTED', missing.message, {
+            details: { pluginMissing: true, package: missing.packageName },
+            hint: missing.message,
           });
         }
       }
@@ -500,13 +487,6 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
         if (step.status === 'connected') return commandSuccess(step.result, { ...(step.next ? { next: step.next } : {}) });
         return commandSuccess(step.result, { ...(step.hint ? { hint: step.hint } : {}),
           ...(step.ask ? { agentInstruction: { action: 'ask_user', message: step.ask } } : {}), next: ['hv_connections'] });
-      }
-      if (requestedAction === 'connect' && provider === 'sendgrid' && !hasActiveSendGridIntegration()) {
-        const msg = missingSendGridPluginMessage('Connecting SendGrid');
-        return commandError('UNSUPPORTED', msg, {
-          details: { pluginMissing: true, package: SENDGRID_PLUGIN_PACKAGE },
-          hint: msg,
-        });
       }
       const pluginConnect = requestedAction === 'connect' ? getPluginConnectHandler(provider) : undefined;
       if (pluginConnect?.provider.connect) {
@@ -629,34 +609,13 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
         });
       }
       if (requestedAction === 'connect') {
-        if (provider === 'cloudflare' && !hasActiveCloudflareIntegration()) {
-          const msg = missingCloudflarePluginMessage('Connecting Cloudflare');
-          return commandError('UNSUPPORTED', msg, {
-            details: { pluginMissing: true, package: CLOUDFLARE_PLUGIN_PACKAGE },
-            hint: msg,
-          });
-        }
         return commandError('VALIDATION', `action="connect" supports provider="github" (browser sign-in, or role="packageReadToken" for the package key page), ${keyPages.map((page) => `provider="${page.provider}"`).join(' or ')} (a page that takes the key), provider="openai" or provider="anthropic" (one-click keyless OIDC setup), provider="aws" or provider="azure", and installed plugin providers with a connect flow (such as provider="cloudflare" with scope set to the domain, or provider="sendgrid").`, { next: ['hv_connections'] });
       }
       // Re-read live provider registrations so removing a plugin while the server is
       // running immediately fails closed instead of hitting stale metadata.
       const activeProviderNames = [...new Set([...providerRegistry.names(), ...secretManagerRegistry.names()])];
       // Stale connections for unregistered providers must stay removable.
-      if (requestedAction !== 'remove' && provider === 'sendgrid' && !hasActiveSendGridIntegration()) {
-        const msg = missingSendGridPluginMessage('Managing SendGrid connections');
-        return commandError('UNSUPPORTED', msg, {
-          details: { pluginMissing: true, package: SENDGRID_PLUGIN_PACKAGE },
-          hint: msg,
-        });
-      }
       if (requestedAction !== 'remove' && !activeProviderNames.includes(provider)) {
-        if (provider === 'cloudflare' && !hasActiveCloudflareIntegration()) {
-          const msg = missingCloudflarePluginMessage('Managing Cloudflare connections');
-          return commandError('UNSUPPORTED', msg, {
-            details: { pluginMissing: true, package: CLOUDFLARE_PLUGIN_PACKAGE },
-            hint: msg,
-          });
-        }
         return commandError('VALIDATION', `Unknown provider: ${provider}.`, {
           hint: `Available providers: ${activeProviderNames.join(', ')}`,
         });
@@ -679,13 +638,6 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
         };
         const metadata = providerRegistry.getMetadata(provider) ?? secretManagerRegistry.getMetadata(provider);
         if (!metadata) {
-          if (provider === 'cloudflare' && !hasActiveCloudflareIntegration()) {
-            const msg = missingCloudflarePluginMessage('Managing Cloudflare connections');
-            return commandError('UNSUPPORTED', msg, {
-              details: { pluginMissing: true, package: CLOUDFLARE_PLUGIN_PACKAGE },
-              hint: msg,
-            });
-          }
           return commandError('VALIDATION', `Unknown provider: ${provider}.`, {
             hint: `Available providers: ${activeProviderNames.join(', ')}`,
           });
