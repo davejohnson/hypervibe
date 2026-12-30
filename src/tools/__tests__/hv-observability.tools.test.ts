@@ -1115,9 +1115,9 @@ describe('hv_health', () => {
     const request = vi.fn(async (_input: string | URL, init?: RequestInit) => {
       const headers = new Headers(init?.headers);
       expect(headers.get('authorization')).toBe('Bearer secret-oidc-token-123');
-      return new Response(JSON.stringify({ status: 'ok' }), {
+      return new Response(JSON.stringify({ status: 'ok', trace: 'secret-oidc-token-123' }), {
         status: 200,
-        headers: { 'content-type': 'application/json' },
+        headers: { 'content-type': 'application/json', 'x-trace': 'secret-oidc-token-123' },
       });
     });
     vi.stubGlobal('fetch', request);
@@ -1126,6 +1126,7 @@ describe('hv_health', () => {
       defaultPlatform: 'cloudrun',
     });
     const serviceUrl = 'https://transcoder-7aae2f0da4-ccwf67k3ja-uc.a.run.app';
+    new ServiceRepository().create({ projectId: project.id, name: 'transcoder', buildConfig: { healthCheckPath: '/stale' }, envVarSpec: {} });
     new EnvironmentRepository().create({
       projectId: project.id,
       name: 'staging',
@@ -1151,12 +1152,13 @@ describe('hv_health', () => {
       },
     }));
     const engineIdToken = vi.fn(async () => 'secret-oidc-token-123');
+    let observed: { status: string; url?: string } = { status: 'deployed', url: serviceUrl };
     vi.spyOn(adapterFactory, 'getProviderAdapter').mockResolvedValue({
       success: true,
       adapter: {
         name: 'cloudrun',
         engineIdToken,
-        getDeployStatus: async () => ({ status: 'deployed' }),
+        getDeployStatus: async () => observed,
       } as never,
     });
 
@@ -1175,6 +1177,13 @@ describe('hv_health', () => {
       expect(result.data.check.ok).toBe(true);
       expect(result.data.check.status).toBe(200);
       expect(JSON.stringify(result)).not.toContain('secret-oidc-token-123');
+      for (const observation of [{ status: 'deployed', url: 'https://other.a.run.app' }, { status: 'unknown', url: serviceUrl }, { status: 'deployed' }]) {
+        observed = observation;
+        const changed = await t.call('hv_health', { project: project.name, env: 'staging', service: 'transcoder' });
+        expect(changed.data.check.ok).toBe(false);
+        expect(engineIdToken).toHaveBeenCalledTimes(1);
+        expect(request).toHaveBeenCalledTimes(1);
+      }
     } finally {
       await t.close();
     }
@@ -1220,7 +1229,7 @@ describe('hv_health', () => {
       adapter: {
         name: 'cloudrun',
         engineIdToken,
-        getDeployStatus: async () => ({ status: 'deployed' }),
+        getDeployStatus: async () => ({ status: 'deployed', url: serviceUrl }),
       } as never,
     });
 
@@ -1352,6 +1361,7 @@ describe('hv_health', () => {
       expect(result.ok).toBe(true);
       expect(engineIdToken).not.toHaveBeenCalled();
       expect(request).toHaveBeenCalledTimes(1);
+      expect(result.warnings).toEqual(expect.arrayContaining([expect.stringMatching(/redirect.*app/i)]));
     } finally {
       await t.close();
     }

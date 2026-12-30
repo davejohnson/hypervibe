@@ -323,15 +323,32 @@ export function renderReleaseWorkflow(input: ReleaseWorkflowInput): string {
     );
   }
   for (const service of input.services) {
-    if (service.authHealthIdentity !== undefined) plain('health check identity', service.authHealthIdentity);
+    const auth = service.authHealthIdentity ? 'health_auth_' + stepId(service.name) : 'auth';
+    if (service.authHealthIdentity !== undefined) {
+      if (service.authHealthIdentity !== input.releaseIdentity || !service.healthPath) throw new Error('Private health checks require the release identity and a health path.');
+      // Builds can outlive the GitHub assertion. Refresh it just before this workload, without replacing gcloud credentials.
+      lines.push(
+        `      - id: ${auth}`,
+        `        uses: ${PINNED_ACTIONS.googleAuth}`,
+        '        with:',
+        `          workload_identity_provider: ${input.provider}`,
+        `          service_account: ${input.releaseIdentity}`,
+        '          token_format: access_token',
+        '          create_credentials_file: false',
+        '          export_environment_variables: false',
+      );
+    }
     lines.push(
       ...verifySource(`Recheck production branch before releasing ${service.name}`),
       `      - name: Release ${service.name}`,
       `        id: release_${stepId(service.name)}`,
       '        env:',
       ...(service.strictHealth || service.authHealthIdentity ? ["          HYPERVIBE_HEALTH_STRICT: '1'"] : []),
-      ...(service.authHealthIdentity ? [`          HYPERVIBE_HEALTH_AUTH_SA: ${service.authHealthIdentity}`] : []),
-      '          GCP_TOKEN: ${{ steps.auth.outputs.access_token }}',
+      ...(service.authHealthIdentity ? [
+        `          HYPERVIBE_HEALTH_AUTH_SA: ${service.authHealthIdentity}`,
+        `          HYPERVIBE_HEALTH_FEDERATED_TOKEN: \${{ steps.${auth}.outputs.auth_token }}`,
+      ] : []),
+      `          GCP_TOKEN: \${{ steps.${auth}.outputs.access_token }}`,
       '        run: |',
       ...script,
       `          ${cloudRunReleaseInvocation(service)}`,

@@ -18,6 +18,7 @@ describe('release health rule', () => {
     expect(supportsPrivateCloudRunOidcProbe({ workloadKind: 'web', public: false })).toBe(true);
     expect(supportsPrivateCloudRunOidcProbe({ workloadKind: 'web', public: false, gcpIap: true })).toBe(false);
     expect(supportsPrivateCloudRunOidcProbe({ workloadKind: 'worker', public: false })).toBe(false);
+    expect(supportsPrivateCloudRunOidcProbe({ workloadKind: 'cron', public: false })).toBe(false);
     expect(supportsPrivateCloudRunOidcProbe({ workloadKind: 'web', public: true })).toBe(false);
   });
 

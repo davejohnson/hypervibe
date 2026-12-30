@@ -42,7 +42,7 @@ import type { EnvironmentSpec, ProjectSpec } from '../domain/spec/spec.schema.js
 import { ignoredOptionWarnings } from '../application/command-options.js';
 import { readEnvironmentBuildLogs } from '../application/environment-build-logs.js';
 import { boundHostingServices } from '../domain/services/hosting-env.service.js';
-import { supportsPrivateCloudRunOidcProbe } from '../domain/services/release-health.js';
+import { CLOUD_RUN_REDIRECT, supportsPrivateCloudRunOidcProbe } from '../domain/services/release-health.js';
 
 function resolveEnvOrThrow(ctx: CommandContext, projectRef: string | undefined, envName: string | undefined) {
   const project = ctx.resolveProjectOrThrow({ project: projectRef, readOnly: 'existing' });
@@ -426,10 +426,7 @@ export function registerHvObservabilityTools(commands: CommandRegistrar, ctx: Co
           });
         }
         baseUrl = resolved ?? undefined;
-        healthPath = healthPath
-          ?? storedService?.buildConfig.healthCheckPath
-          ?? desiredService?.healthCheckPath
-          ?? '/';
+        healthPath ??= (desiredService ? desiredService.healthCheckPath : storedService?.buildConfig.healthCheckPath) ?? '/';
       }
 
       if (
@@ -472,29 +469,37 @@ export function registerHvObservabilityTools(commands: CommandRegistrar, ctx: Co
           (resolvedEnvironment.platformBindings as { provider?: string }).provider
         )
         : undefined;
-      const requiresPrivateCloudRunOidc = Boolean(
-        !url
-        && !publicEndpointOnly
-        && baseUrl
-        && resolvedProject
-        && resolvedEnvironment
-        && hostingProvider === 'cloudrun'
-        && Boolean(resolvedDesiredService && supportsPrivateCloudRunOidcProbe(resolvedDesiredService))
-      );
-
+      const specEnvironmentNames = Object.keys(projectSpec?.environments ?? {});
+      const deploymentHealth = resolvedProject && !publicEndpointOnly
+        ? await collectProjectDeploymentHealth({
+          project: resolvedProject,
+          environments: ctx.repos.environments
+            .findByProjectId(resolvedProject.id)
+            .filter((environment) => specEnvironmentNames.includes(environment.name)),
+          desiredServiceNamesByEnvironment: Object.fromEntries(
+            Object.entries(projectSpec?.environments ?? {}).map(([environmentName, environmentSpec]) => [
+              environmentName,
+              Object.keys(environmentSpec.services),
+            ])
+          ),
+        })
+        : undefined;
       let check: HealthCheckResult | undefined;
-      let privateAuthFailed = false;
+      let privateAuthHint: string | undefined;
       if (baseUrl) {
         const checkUrl = joinUrl(baseUrl, healthPath ?? '/');
         let checkHeaders: Record<string, string> | undefined;
-        if (requiresPrivateCloudRunOidc && resolvedProject && resolvedEnvironment) {
+        if (hostingProvider === 'cloudrun' && !publicEndpointOnly && resolvedProject && resolvedEnvironment
+          && resolvedService && resolvedDesiredService && supportsPrivateCloudRunOidcProbe(resolvedDesiredService)) {
           const auth = await resolvePrivateCloudRunHealthAuth({
             project: resolvedProject,
             environment: resolvedEnvironment,
+            service: resolvedService,
+            deploymentHealth,
             baseUrl,
           });
           if (!auth.ok) {
-            privateAuthFailed = true;
+            privateAuthHint = auth.hint ?? 'Verify the Google Cloud connection and deploy/runtime service account IAM roles (roles/iam.serviceAccountTokenCreator and roles/run.invoker) with hv_connections.';
             check = {
               name: 'health',
               url: checkUrl,
@@ -525,21 +530,6 @@ export function registerHvObservabilityTools(commands: CommandRegistrar, ctx: Co
         const { ok, status, latencyMs, url: checkedUrl } = check;
         return commandSuccess({ service: resolvedService, check: { ok, status, latencyMs, url: checkedUrl } });
       }
-      const specEnvironmentNames = Object.keys(projectSpec?.environments ?? {});
-      const deploymentHealth = resolvedProject
-        ? await collectProjectDeploymentHealth({
-          project: resolvedProject,
-          environments: ctx.repos.environments
-            .findByProjectId(resolvedProject.id)
-            .filter((environment) => specEnvironmentNames.includes(environment.name)),
-          desiredServiceNamesByEnvironment: Object.fromEntries(
-            Object.entries(projectSpec?.environments ?? {}).map(([environmentName, environmentSpec]) => [
-              environmentName,
-              Object.keys(environmentSpec.services),
-            ])
-          ),
-        })
-        : undefined;
       const deploymentFailure = deploymentHealth?.failures[0];
       const unknownEnvironments = deploymentHealth?.environments
         .filter((environment) => environment.state === 'unknown')
@@ -556,14 +546,13 @@ export function registerHvObservabilityTools(commands: CommandRegistrar, ctx: Co
         },
         {
           hint: check && !check.ok
-            ? privateAuthFailed
-              ? 'Verify the Google Cloud connection and deploy/runtime service account IAM roles (roles/iam.serviceAccountTokenCreator and roles/run.invoker) with hv_connections.'
-              : 'Check hv_logs source="service" errorsOnly=true for the failing service.'
+            ? privateAuthHint ?? 'Check hv_logs source="service" errorsOnly=true for the failing service.'
             : deploymentFailure
               ? `Latest deployment failure: ${deploymentFailure.environment}/${deploymentFailure.service} on ${deploymentFailure.provider} (${deploymentFailure.status}). Inspect that environment with hv_logs source="deployments" and source="build" where supported.`
               : undefined,
           warnings: [
             ...(optionWarnings ?? []),
+            ...(resolvedDesiredService?.gcpIap && check?.status && check.status >= 300 && check.status < 400 ? [CLOUD_RUN_REDIRECT] : []),
             ...(unknownEnvironments.length > 0
               ? [`Deployment status is unknown for: ${unknownEnvironments.join(', ')}.`]
               : []),

@@ -530,6 +530,51 @@ describe('Google release command results and logs', () => {
       sourceRunId: '124', workloads: [{ name: 'web' }, { name: 'worker' }] } });
   });
 
+  it('authenticates the rollback of a private release recorded by the previous workflow and refuses a denied probe', async () => {
+    const f = setup();
+    const env = f.spec.environments.staging;
+    if (!env) throw new Error('Missing staging fixture');
+    delete env.migrations;
+    env.deploy = { strategy: 'branch', branch: 'main', trigger: 'ci' };
+    env.services.web = { workloadKind: 'web', public: false, healthCheckPath: '/health' };
+    new ProjectSpecRepository().insert(f.project.id, 2, f.spec);
+    const workflow = readFileSync(new URL('./fixtures/cloud-run-private-e0c70eca.yml', import.meta.url), 'utf8');
+    const ci = { repository: 'owner/app', provider: 'projects/123/locations/global/workloadIdentityPools/p/providers/g', releaseIdentity: 'release@demo-project.iam.gserviceaccount.com' };
+    const bindings = { ...f.bindings, ...releaseWorkflowRecord(f.bindings, workflow), engine: { kind: 'opentofu', ci },
+      services: { web: f.bindings.services.web } };
+    f.ctx.repos.environments.updatePlatformBindings(f.environment.id, bindings);
+    const restored = `${region}-docker.pkg.dev/demo-project/hypervibe/staging-web@sha256:` + 'c'.repeat(64);
+    const receipt = { version: 1, status: 'released', environment: 'staging', repository: ci.repository, revision: sha, runId: '123',
+      runAttempt: '1', results: [{ service: 'web', serviceId: webIdentity.name, imageUri: restored, resourceUid: webUid, status: 'released' }] };
+    serveReleaseArtifact({ sha, repository: ci.repository, environment: 'staging', spec: f.spec, workflow, receipt,
+      bindings: { version: 1, project: f.project.name, environments: { staging: { platformBindings: bindings } } } });
+    const origin = 'https://web-staging.a.run.app';
+    const token = vi.spyOn(CloudRunAdapter.prototype, 'engineIdToken').mockResolvedValue('rollback-id');
+    const transport = f.fetch.getMockImplementation();
+    if (!transport) throw new Error('Missing fixture transport');
+    let authorization: string | null = null;
+    f.fetch.mockImplementation(async (url, init) => {
+      if (String(url) === origin + '/health') {
+        authorization = new Headers(init?.headers).get('authorization');
+        return new Response(null, { status: 403 });
+      }
+      const response = await transport(url, init);
+      if (String(url) !== f.prefix + '/services/web-staging' || init?.method === 'PATCH') return response;
+      const service = await response.json();
+      if (!service || typeof service !== 'object') throw new Error('Expected a Cloud Run service');
+      return Response.json({ ...service, uri: origin, template: { containers: [{ image: restored }] } });
+    });
+    const restore = { project: f.project.name, env: 'staging', toSha: sha, confirm: true };
+    const preview = await f.commands.execute('hv_rollback', { ...restore, action: 'preview' });
+    expect(preview, JSON.stringify(preview.error)).toMatchObject({ ok: true, data: { workloads: [{ image: restored }] } });
+    const result = await f.commands.execute('hv_rollback', restore);
+    expect(token).toHaveBeenCalledWith(origin);
+    expect(authorization).toBe('Bearer rollback-id');
+    expect(result).toMatchObject({ ok: false, error: { code: 'PROVIDER_ERROR',
+      details: { results: [{ status: 'failed', health: { status: 403, path: '/health' } }] } } });
+    expect(JSON.stringify(result)).not.toContain('rollback-id');
+  });
+
   it('rolls a data-backed app back by SHA without rebuilding or running its release command', async () => {
     const f = setup();
     f.spec.environments.staging!.database = { provider: 'cloudsql', engine: 'postgres' };
@@ -1227,8 +1272,16 @@ describe('GCP release post-deploy health checks for private and IAP-protected Cl
     if ('blocked' in released) throw new Error(released.blocked);
     expect(idTokenSpy).not.toHaveBeenCalled();
     expect(released.results).toEqual([
-      expect.objectContaining({ service: 'web', status: 'released', health: { status: 302, path: '/api/health' } }),
+      expect.objectContaining({ service: 'web', status: 'released', health: { status: 302, path: '/api/health' },
+        message: expect.stringMatching(/redirect.*app/i) }),
     ]);
+
+    healthStatusWhenUnauthed = 403;
+    const refused = await releaseGcpEngineServices(f.ctx, {
+      project: f.project, spec, environmentName: 'staging', specRevision: 1, revision: sha,
+    });
+    if ('blocked' in refused) throw new Error(refused.blocked);
+    expect(refused.results[0]).toMatchObject({ status: 'failed', health: { status: 403, path: '/api/health' } });
 
     // Counterexample: a 5xx from the IAP-protected endpoint still fails the release loudly.
     healthStatusWhenUnauthed = 503;
@@ -1297,5 +1350,14 @@ describe('GCP release post-deploy health checks for private and IAP-protected Cl
     });
     if ('blocked' in denied) throw new Error(denied.blocked);
     expect(denied.results[0]).toMatchObject({ service: 'web', status: 'failed', health: { status: 401, path: '/health' } });
+
+    idTokenSpy.mockResolvedValueOnce(' ');
+    f.fetch.mockClear();
+    const empty = await releaseGcpEngineServices(f.ctx, {
+      project: f.project, spec, environmentName: 'staging', specRevision: 1, revision: sha,
+    });
+    if ('blocked' in empty) throw new Error(empty.blocked);
+    expect(empty.results[0]).toMatchObject({ status: 'failed', health: { status: 0, path: '/health' } });
+    expect(f.fetch.mock.calls.some(([url]) => String(url) === serviceUrl + '/health')).toBe(false);
   });
 });

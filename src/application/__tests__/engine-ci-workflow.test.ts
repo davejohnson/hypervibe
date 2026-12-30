@@ -3,7 +3,87 @@ import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import YAML from 'yaml';
+import { projectSpecSchema } from '../../domain/spec/spec.schema.js';
+import { ciReleaseTargets } from '../launch.js';
 import { renderReleaseWorkflow, writeReleaseWorkflow } from '../infrastructure-engine-ci.js';
+
+describe('Cloud Run health checks in the generated release', () => {
+  const config = { environmentName: 'staging', production: false, branch: 'main', gcpProjectId: 'demo-project', region: 'us-central1',
+    provider: 'projects/123/locations/global/workloadIdentityPools/p/providers/g', releaseIdentity: 'release@demo-project.iam.gserviceaccount.com' };
+  function workflow(iap: boolean) {
+    const spec = projectSpecSchema.parse({ version: 1, project: 'demo', environments: { staging: {
+      hosting: { provider: 'cloudrun', gcpProjectId: config.gcpProjectId, region: config.region }, services: { web: {
+        workloadKind: 'web', public: false, ...(iap && { gcpIap: true }), healthCheckPath: '/health',
+      } },
+    } } });
+    const env = spec.environments.staging;
+    if (!env) throw new Error('Missing staging fixture');
+    const services = ciReleaseTargets(env, { web: { serviceId: 'web' } }, config);
+    return renderReleaseWorkflow({ ...config, services });
+  }
+
+  async function release(status: number, iap = false, uri = 'https://private.a.run.app') {
+    const steps = YAML.parse(workflow(iap)).jobs.release.steps;
+    const step = steps.find((s: { id?: string }) => s.id === 'release_web');
+    const program = step.run.split("<<'HYPERVIBE_RELEASE'\n")[1].split('\nHYPERVIBE_RELEASE\n')[0];
+    const service = { etag: 'original', uri, latestReadyRevision: 'r2', latestCreatedRevision: 'r2',
+      template: { containers: [{ image: 'old' }] } };
+    const requests: string[] = [];
+    const fetch = async (url: string | URL, init: RequestInit = {}) => {
+      const bearer = new Headers(init.headers).get('authorization');
+      if (String(url).endsWith(':generateIdToken')) {
+        expect(bearer).toBe('Bearer federated');
+        expect(JSON.parse(String(init.body)).audience).toBe(uri);
+        requests.push('mint');
+        return Response.json({ token: 'service-id-token' });
+      }
+      if (String(url) === uri + '/health') {
+        expect(init.redirect).toBe('manual');
+        requests.push(bearer ?? 'anonymous');
+        return new Response(null, { status });
+      }
+      expect(bearer).toBe('Bearer access');
+      if (init.method === 'PATCH') {
+        service.template.containers = JSON.parse(String(init.body)).template.containers;
+        return Response.json({ done: true });
+      }
+      return Response.json(service);
+    };
+    const env = { ...step.env, GCP_TOKEN: 'access' };
+    if (env.HYPERVIBE_HEALTH_FEDERATED_TOKEN) {
+      const auth = steps.find((s: { id?: string }) => s.id === 'health_auth_web');
+      expect(auth.with).toMatchObject({ service_account: config.releaseIdentity, workload_identity_provider: config.provider,
+        token_format: 'access_token', create_credentials_file: false, export_environment_variables: false });
+      expect(step.env.GCP_TOKEN).toBe('${{ steps.health_auth_web.outputs.access_token }}');
+      expect(env.HYPERVIBE_HEALTH_FEDERATED_TOKEN).toBe('${{ steps.health_auth_web.outputs.auth_token }}');
+      env.HYPERVIBE_HEALTH_FEDERATED_TOKEN = 'federated';
+    }
+    const execute = Object.getPrototypeOf(async () => {}).constructor('process', 'fetch', 'console', program);
+    await execute({ env, argv: ['node', 'release.mjs', 'web', 'image', '/health', 'services', '-'] }, fetch, { log() {} });
+    return requests;
+  }
+
+  it('checks ordinary private services with the release identity without a service extension', async () => {
+    expect(await release(200)).toEqual(['mint', 'Bearer service-id-token']);
+  });
+
+  it.each([401, 403, 404, 503])('rejects HTTP %i on declared private health paths with and without IAP', async status => {
+    for (const iap of [false, true]) await expect(release(status, iap)).rejects.toThrow('/health returned HTTP ' + status);
+  });
+
+  it('leaves a sign-in redirect at IAP without sending service credentials', async () => {
+    expect(await release(302, true)).toEqual(['anonymous']);
+  });
+
+  it('refuses a non-service audience before sending any identity token', async () => {
+    await expect(release(200, false, 'https://outside.example')).rejects.toThrow(/Cloud Run service URL/);
+  });
+
+  it('cannot use the release grant for a different Google account', () => {
+    expect(() => renderReleaseWorkflow({ ...config, services: [{ name: 'web', resource: 'web', image: 'registry/web',
+      healthPath: '/health', authHealthIdentity: 'other@demo-project.iam.gserviceaccount.com' }] })).toThrow(/release identity/);
+  });
+});
 
 describe('keyless release workflow', () => {
   const workflow = renderReleaseWorkflow({

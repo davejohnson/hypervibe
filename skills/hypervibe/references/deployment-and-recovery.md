@@ -42,6 +42,11 @@ and `hv_ci_status` to monitor the result. Verify service health after a successf
 release. Do not dispatch or inspect managed CI through a code-host connector,
 provider CLI, browser, or direct API to work around a Hypervibe blocker.
 
+On Cloud Run, check the named service in its environment with `hv_health`.
+An HTTP redirect to Google sign-in confirms that the sign-in page is in the
+way. Report the rollout and the signed-in app check separately. Only claim the
+app works behind sign-in after an authorized user has reached it.
+
 Production can release independently when the project also has staging. Set
 `deploy.promoteFrom` when the owner requests promotion of a verified release.
 If an installed workflow already requires staging, explain the effect of
