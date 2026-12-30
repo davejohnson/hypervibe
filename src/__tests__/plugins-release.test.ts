@@ -1,11 +1,12 @@
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 
 const buildPluginsUrl = new URL('../../scripts/build-plugins.mjs', import.meta.url).href;
 const pluginsReleaseUrl = new URL('../../scripts/plugins-release.mjs', import.meta.url).href;
+const releaseWorkflowPath = path.resolve(process.cwd(), '.github/workflows/release.yml');
 
 interface PluginsReleaseModule {
   listPluginDirectories: (repoRoot?: string) => string[];
@@ -111,5 +112,11 @@ describe('first-party plugin release pipeline', () => {
     } finally {
       rmSync(repo, { recursive: true, force: true });
     }
+  });
+
+  it('keeps plugin publishing in a separate retryable job after core publish in release.yml', () => {
+    const workflow = readFileSync(releaseWorkflowPath, 'utf8');
+    expect(workflow).toMatch(/^\s{2}publish-plugins:\n[\s\S]*?needs:\s*\[publish-package\]/m);
+    expect(workflow).toMatch(/needs:\s*\[release-mode,\s*publish-package,\s*publish-plugins,/);
   });
 });
