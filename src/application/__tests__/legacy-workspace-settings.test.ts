@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import * as awsLogin from '../aws-sign-in.js';
 import * as sharedEngine from '../engine-shared.js';
+import * as infrastructure from '../infrastructure-engine.js';
 import { cloudEngines } from '../cloud-engines.js';
 import type { OpenTofuEngine } from '../../adapters/engine/opentofu/engine.js';
 import { canonicalJsonSha256 } from '../../lib/canonical-json.js';
@@ -11,6 +12,7 @@ import path from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
 import { initializeDatabase, SqliteAdapter } from '../../adapters/db/sqlite.adapter.js';
 import { ProjectSpecRepository } from '../../adapters/db/repositories/spec.repository.js';
+import { adapterFactory } from '../../domain/services/adapter.factory.js';
 import { projectSpecSchema } from '../../domain/spec/spec.schema.js';
 import { SecretStore } from '../../adapters/secrets/secret-store.js';
 import { runWithWorkspaceDirectories } from '../../lib/workspace-context.js';
@@ -20,6 +22,7 @@ import * as publishedGit from '../production-git.js';
 
 const directories: string[] = [];
 afterEach(() => {
+  vi.unstubAllGlobals();
   SqliteAdapter.resetInstance();
   SecretStore.resetInstance();
   vi.restoreAllMocks();
@@ -231,6 +234,159 @@ it('can read logs on a fresh checkout and preserves the recorded bindings on lat
   const result = await call('hv_logs', input);
   expect.soft(ctx.repos.environments.findByProjectAndName(project.id, 'staging')?.platformBindings).toEqual(saved.platformBindings);
   expect(result.error?.message).toContain('bindings differ');
+});
+
+it('keeps a conflicting preview out of independent site operations and out of provider reads', async () => {
+  const { ctx, call, checkout } = freshClone(false);
+  const config = path.join(checkout, '.hypervibe');
+  const settings = path.join(config, 'spec.json');
+  const spec = JSON.parse(readFileSync(settings, 'utf8'));
+  spec.primaryEnvironment = 'staging';
+  spec.environments.preview = spec.environments.staging;
+  writeFileSync(settings, JSON.stringify(spec));
+  const file = path.join(config, 'bindings.json');
+  const binding = (name: string) => ({ platformBindings: { provider: 'aws', environmentId: 'us-east-1',
+    services: { web: { serviceId: name, url: `https://${name}.example.test` } } } });
+  const saved = { version: 1, project: 'site', environments: { staging: binding('live'), preview: binding('previous') } };
+  writeFileSync(file, JSON.stringify(saved));
+  expect(await call('hv_spec')).toMatchObject({ ok: true });
+  const project = ctx.repos.projects.findByName('site');
+  if (!project) throw new Error('Missing checkout project');
+  const preview = () => ctx.repos.environments.findByProjectAndName(project.id, 'preview');
+  const original = preview();
+  expect(original?.platformBindings).toMatchObject(saved.environments.preview.platformBindings);
+  saved.environments.preview = binding('replacement');
+  const changed = JSON.stringify(saved);
+  writeFileSync(file, changed);
+  const http = vi.fn(async () => new Response('ok'));
+  vi.stubGlobal('fetch', http);
+  const adapter = vi.spyOn(adapterFactory, 'getProviderAdapter');
+  const health = await call('hv_health', { env: 'staging' });
+  expect.soft(health, JSON.stringify(health.error)).toMatchObject({ ok: true, data: {
+    check: { ok: true, url: 'https://live.example.test/' },
+    deploymentHealth: { state: 'unknown', environments: expect.arrayContaining([
+      expect.objectContaining({ environment: 'preview', provider: 'aws', state: 'unknown', reason: expect.stringMatching(/bindings/i) }),
+    ]) },
+  } });
+  expect.soft(adapter.mock.calls.map(call => call[3]?.environment?.name)).toEqual(['staging']);
+  expect.soft(http).toHaveBeenCalledTimes(1);
+  expect.soft(await call('hv_status')).toMatchObject({ ok: true, data: { environment: 'staging' } });
+  expect.soft(await call('hv_logs', { env: 'staging', source: 'stripe-webhooks' })).toMatchObject({ ok: false, error: { code: 'MISSING_CONNECTION' } });
+  expect.soft(await call('hv_deploy', { env: 'staging' })).toMatchObject({ ok: false, error: { message: expect.stringContaining('no AWS access') } });
+  expect(await call('hv_plan', { env: 'staging' })).toMatchObject({ ok: false, error: { message: expect.stringMatching(/bindings differ/i) } });
+  expect(preview()).toEqual(original);
+  expect(readFileSync(file, 'utf8')).toBe(changed);
+  http.mockClear();
+  adapter.mockClear();
+  for (const command of ['hv_health', 'hv_status', 'hv_deploy']) {
+    const result = await call(command, { env: 'preview' });
+    expect(result).toMatchObject({ ok: false, error: { message: expect.stringMatching(/bindings (conflict|differ)/i) } });
+  }
+  writeFileSync(file, JSON.stringify({ ...saved, project: 'another-site' }));
+  expect(await call('hv_health', { env: 'staging' })).toMatchObject({ ok: false,
+    error: { code: 'VALIDATION', message: expect.stringContaining('belongs to project') } });
+  expect(http).not.toHaveBeenCalled();
+  expect(adapter).not.toHaveBeenCalled();
+});
+
+it('still checks other environments for shared provisioning and hostname transfers', async () => {
+  const { call, checkout } = freshClone(false);
+  const config = path.join(checkout, '.hypervibe');
+  const settings = path.join(config, 'spec.json');
+  const spec = JSON.parse(readFileSync(settings, 'utf8'));
+  spec.environments.staging.hosting.provider = 'railway';
+  spec.environments.next = { hosting: { provider: 'cloudrun' }, services: { web: {} },
+    edgeDomain: { hostname: 'example.com', service: 'web', fromEnvironment: 'production' } };
+  writeFileSync(settings, JSON.stringify(spec));
+  const file = path.join(config, 'bindings.json');
+  const save = (projectId: string) => writeFileSync(file, JSON.stringify({ version: 1, project: 'site',
+    environments: { production: { platformBindings: { provider: 'railway', projectId } } } }));
+  save('original');
+  expect(await call('hv_spec')).toMatchObject({ ok: true });
+  save('replacement');
+  expect.soft(await call('hv_status', { env: 'next' })).toMatchObject({ ok: false, error: { message: expect.stringMatching(/bindings differ/i) } });
+  expect(await call('hv_deploy', { env: 'staging' })).toMatchObject({ ok: false, error: { message: expect.stringMatching(/bindings conflict/i) } });
+});
+
+it('refuses to change established shared state lineage even through a sibling', async () => {
+  const { call, checkout } = freshClone(false);
+  const file = path.join(checkout, '.hypervibe/bindings.json');
+  const project = randomUUID(), environment = randomUUID(), repository = 'example/site', account = '111122223333', region = 'us-east-1';
+  const bucket = 'hv-state-' + canonicalJsonSha256([repository, 'site', account, region]).slice(0, 24);
+  const shared = { environmentId: 'server', partition: 'project-shared', lineage: randomUUID() };
+  const projectState = { version: 1, repository, project, environment, stage: 'active',
+    store: { provider: 'aws', account, region, bucket, key: 'arn:aws:kms:' + region + ':' + account + ':key/' + randomUUID() },
+    partitions: [{ environmentId: environment, partition: 'environment' }, shared] };
+  const save = () => writeFileSync(file, JSON.stringify({ version: 1, project: 'site',
+    environments: { preview: { platformBindings: { projectState } } } }));
+  save();
+  expect(await call('hv_spec')).toMatchObject({ ok: true });
+  shared.lineage = randomUUID();
+  save();
+  for (const command of ['hv_status', 'hv_deploy', 'hv_health']) {
+    expect.soft(await call(command, { env: 'staging' })).toMatchObject({ ok: false,
+      error: { message: expect.stringMatching(/lineage/i) } });
+  }
+});
+
+it.each(['aws', 'cloudrun'])('checks %s placement dependencies without importing an independent third environment', async provider => {
+  const { ctx, call, checkout } = freshClone(false);
+  const config = path.join(checkout, '.hypervibe');
+  const settings = path.join(config, 'spec.json');
+  const spec = JSON.parse(readFileSync(settings, 'utf8'));
+  const aws = provider === 'aws';
+  spec.primaryEnvironment = 'main';
+  const site = { ...spec.environments.staging, hosting: { provider }, ...(aws && { database: { provider: 'rds', placement: 'app' } }) };
+  spec.environments = { main: site, staging: site, preview: spec.environments.staging };
+  writeFileSync(settings, JSON.stringify(spec));
+  const original = aws ? '111122223333' : 'example-main';
+  const replacement = aws ? '444455556666' : 'example-replacement';
+  const save = (projectId: string, region: string) => writeFileSync(path.join(config, 'bindings.json'), JSON.stringify({
+    version: 1, project: 'site', environments: {
+      preview: { platformBindings: { provider: 'aws', environmentId: region } },
+      main: { platformBindings: { provider, projectId } },
+      staging: { platformBindings: { provider, ...(aws && { projectId: original }) } } },
+  }));
+  save(original, 'us-east-1');
+  expect(await call('hv_spec')).toMatchObject({ ok: true });
+  save(original, 'us-west-2');
+  if (!aws) vi.spyOn(infrastructure, 'engineWorkerStatus').mockResolvedValue({ workers: [], warnings: [] });
+  const status = await call('hv_status', { env: 'staging' });
+  expect(status, JSON.stringify(status.error)).toMatchObject({ ok: true });
+  save(replacement, 'us-west-2');
+  expect.soft(await call('hv_logs', { env: 'staging', source: 'stripe-webhooks' })).toMatchObject({
+    ok: false, error: { code: 'MISSING_CONNECTION' },
+  });
+  for (const command of ['hv_deploy', 'hv_rollback']) {
+    expect.soft(await call(command, { env: 'staging' })).toMatchObject({ ok: false,
+      error: { message: expect.stringMatching(/bindings conflict.*main/i) } });
+  }
+  const project = ctx.repos.projects.findByName('site')!;
+  expect(ctx.repos.environments.findByProjectAndName(project.id, 'preview')?.platformBindings.environmentId).toBe('us-east-1');
+});
+
+it('keeps an already bound Google project independent of the primary site', async () => {
+  const { call, checkout } = freshClone(false);
+  const config = path.join(checkout, '.hypervibe');
+  const settings = path.join(config, 'spec.json');
+  const spec = JSON.parse(readFileSync(settings, 'utf8'));
+  spec.primaryEnvironment = 'main';
+  spec.environments.staging.hosting.provider = 'cloudrun';
+  spec.environments.main = spec.environments.staging;
+  writeFileSync(settings, JSON.stringify(spec));
+  const site = (projectId: string) => ({ platformBindings: { provider: 'cloudrun', projectId } });
+  const save = (id: string) => writeFileSync(path.join(config, 'bindings.json'), JSON.stringify({
+    version: 1, project: 'site', environments: { main: site(id), staging: site('staging-own') },
+  }));
+  save('example-main');
+  expect(await call('hv_spec')).toMatchObject({ ok: true });
+  save('example-replacement');
+  const workers = vi.spyOn(infrastructure, 'engineWorkerStatus').mockResolvedValue({ workers: [], warnings: [] });
+  const status = await call('hv_status', { env: 'staging' });
+  expect(status, JSON.stringify(status.error)).toMatchObject({ ok: true, data: { environment: 'staging' } });
+  expect(workers).toHaveBeenCalledOnce();
+  expect(await call('hv_deploy', { env: 'staging' })).toMatchObject({ ok: false,
+    error: { message: expect.stringContaining('no Google Cloud connection of its own') } });
 });
 
 it('refuses an explicit request to enable the retired backup on an ordinary project', async () => {

@@ -835,8 +835,8 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
           return invalidCall('A database import takes only project, env, scope and postgresArchive.');
         }
       } else if (postgresArchive !== undefined) return invalidCall('A backup file requires scope="database-import".');
-      const project = ctx.resolveProjectOrThrow({ project: projectRef,
-        readOnly: scope === 'database-import' && env ? { databaseImport: env.trim() } : true });
+      const project = ctx.resolveProjectOrThrow({ project: projectRef, readOnly: true,
+        ...(scope === 'database-import' && { bindings: { env } }) });
       if (retireForwarder && (scope !== 'domain-handoff' || allowPendingCertificate)) return commandError('VALIDATION', 'Retiring a forwarding script requires a completed direct hostname transfer.');
       if (allowPendingCertificate !== undefined && scope !== 'domain-handoff') return invalidCall('allowPendingCertificate applies to scope="domain-handoff" only.');
       if (sharedRecord !== undefined && scope !== 'domain-handoff') {
@@ -1557,7 +1557,9 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
     'Read-only environment status: reported spend, desired vs observed drift, unmanaged resources, blocked connections, pending rollouts, and service endpoints. Does not persist a plan; runtime health still requires hv_health or hv_logs.',
     { project: projectField, env: envField, scope: z.literal('domain-adoption').optional().describe('Check and reverify the saved DNS adoption receipt for the source hostname.') },
     wrapCommandHandler(withSharedRecordNotes(async ({ project: projectRef, env, scope }, sharedNotes, versions) => {
-      const project = ctx.resolveProjectOrThrow({ project: projectRef, readOnly: true });
+      const project = ctx.resolveProjectOrThrow({ project: projectRef, readOnly: true, bindings: {
+        env, cloudPlacement: true, independent: site => !site.edgeDomain && !site.domainTarget && !site.database?.hostEnvironment,
+      } });
       const specResult = specStore.getForInspection(project);
       if (!specResult) {
         throw noSpec(project.name);
@@ -2150,7 +2152,7 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
       const target = saved?.type === 'plan' && asRecord(saved.plan)?.scope === 'database-import'
         ? ctx.repos.environments.findById(saved.environmentId) : null;
       const project = ctx.resolveProjectOrThrow({ project: projectRef,
-        ...(target && { readOnly: { databaseImport: target.name } }) });
+        ...(target && { readOnly: true, bindings: { env: target.name } }) });
       const specResult = specStore.get(project);
       if (!specResult) {
         throw noSpec(project.name);

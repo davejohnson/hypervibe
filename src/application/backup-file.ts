@@ -84,7 +84,7 @@ export function registerBackupFile(commands: CommandRegistrar, ctx: CommandConte
     if (input.action === 'list' && (input.objectKey || input.outputFile || (input.offset !== undefined && !input.date))) {
       throw new HvError('VALIDATION', 'List takes a bucket and an optional UTC date. Select a date to use offset.');
     }
-    const project = ctx.resolveProjectOrThrow({ project: input.project, readOnly: 'existing' });
+    const project = ctx.resolveProjectOrThrow({ project: input.project, readOnly: 'existing', bindings: { env: input.env } });
     const environment = ctx.resolveEnvironmentOrThrow(project, input.env);
     const spec = new SpecStore().inspect(project)?.environments[environment.name];
     if (!spec?.storage || !Object.hasOwn(spec.storage, input.storageName)) throw new HvError('NOT_FOUND', 'This environment has no bucket with that name.');

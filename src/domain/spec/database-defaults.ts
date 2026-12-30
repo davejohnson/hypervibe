@@ -70,6 +70,20 @@ export function effectiveDatabasePlacement(env: Pick<EnvironmentSpec, 'hosting' 
   return boundDatabasePlacement(env.hosting.provider, binding) ?? requestedDatabasePlacement(env.database) ?? 'app';
 }
 
+/** A saved tenant still shares the cluster after its declaration is removed from Git. */
+export function awsAppDatabaseMembers(spec: ProjectSpec, records: ReadonlyMap<string, Record<string, unknown>>): string[] {
+  const members = new Set<string>();
+  for (const [name, record] of records) {
+    const binding = record.aws as (DatabaseBinding & { tornDownAt?: unknown }) | undefined;
+    if (!binding?.tornDownAt && boundDatabasePlacement('aws', binding) === 'app') members.add(name);
+  }
+  for (const [name, env] of Object.entries(spec.environments)) {
+    if (env.hosting.provider === 'aws' && env.database &&
+      effectiveDatabasePlacement(env, records.get(name)?.aws as DatabaseBinding | undefined) === 'app') members.add(name);
+  }
+  return [...members].sort();
+}
+
 type Servers = NonNullable<ProjectSpec['databaseServers']>;
 export function awsDatabaseServerSettings(env: EnvironmentSpec): Servers['aws'] { return env.database?.server as Servers['aws']; }
 export function azureDatabaseServerSettings(env: EnvironmentSpec): Servers['azure'] { return env.database?.server as Servers['azure']; }

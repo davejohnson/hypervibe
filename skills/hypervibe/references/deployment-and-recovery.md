@@ -463,6 +463,10 @@ read-only capability for the user's question. Preserve known public URLs and
 their environment/source even when DNS is unmanaged. Do not infer a domain or
 DNS provider from an application name.
 
+When `hv_health` reports a bindings conflict for another environment, it skipped
+that deployment. Report the selected endpoint’s result separately. Check the
+other environment’s recorded identities before drawing conclusions about it.
+
 `hv_inspect` performs read-only provider forensics. Start with its advertised
 discovery mode if selectors or capabilities are unknown, then use only the exact
 supported scope. A same-named resource is a candidate, not proof of ownership.
