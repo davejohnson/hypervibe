@@ -394,9 +394,11 @@ deployment identity's project-scoped load-balancing and certificate permissions.
 Use the ordinary target infrastructure plan and apply steps. First Google supplies
 a per-project certificate DNS authorization.
 
-With `public: false`, preparation stops at the authorization. Run `hv_plan` again
-after applying it. Give the current DNS administrator only the name, type and value
-in `customDomains[].verificationRecord`. Keep the existing traffic records and
+With `public: false`, preparation stops at the authorization. Give the current DNS
+administrator only the name, type and value in the verified
+`customDomains[].verificationRecord` returned by `hv_apply`. If it is missing,
+leave DNS unchanged, publish the ownership record and run `hv_plan` for a
+fresh read. Do not repeat the apply. Keep the existing traffic records and
 nameservers. This step does not issue a certificate, publish DNS, open a listener
 or grant public access. Keep existing public frontends in place during preparation.
 Changing the service to public requires a separate review and approval.

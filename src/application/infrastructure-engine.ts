@@ -1147,6 +1147,12 @@ export interface DomainReadiness {
   verificationRecord?: { name: string; type: 'CNAME'; value: string };
 }
 
+function frontendReadiness(hostname: string, privateService: boolean, observed?: FrontendObservation): DomainReadiness {
+  const proof = privateService ? observed?.records.find(r => r.purpose === 'verification' && r.type === 'CNAME') : undefined;
+  return { name: hostname, status: observed?.publicReady ? 'serving' : 'pending',
+    ...(proof?.values[0] && { verificationRecord: { name: proof.name, type: 'CNAME', value: proof.values[0] } }) };
+}
+
 export interface InfrastructurePlanResult {
   customDomain?: DomainReadiness;
   customDomains?: DomainReadiness[];
@@ -1687,11 +1693,8 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
 
   // DNS and hosting use separate saved engine stages: proof, claim, traffic, readiness.
   const desiredDomains = environmentDomains(environmentSpec!);
-  const proof = selectedFrontend && environmentSpec?.services[selectedFrontend.service]?.public === false
-    ? googleHttps.observed?.records.find(r => r.purpose === 'verification' && r.type === 'CNAME') : undefined;
-  const customDomains: DomainReadiness[] = selectedFrontend ? [{ name: selectedFrontend.hostname,
-    status: googleHttps.observed?.publicReady ? 'serving' : 'pending',
-    ...(proof?.values[0] && { verificationRecord: { name: proof.name, type: 'CNAME', value: proof.values[0] } }) }] : [];
+  const customDomains = selectedFrontend ? [frontendReadiness(selectedFrontend.hostname,
+    environmentSpec?.services[selectedFrontend.service]?.public === false, googleHttps.observed)] : [];
   const primary = environmentSpec!.domain && desiredDomains[0]?.domain;
   const domainContext = { adapter: context.adapter, gcpProjectId: context.gcpProjectId, region: context.region };
   const nativeDomains: NonNullable<GcpCloudRunEngineInput['domains']> = [];
@@ -2950,8 +2953,27 @@ export async function applyGcpInfrastructureEngine(ctx: CommandContext, params: 
     runtimeServiceAccountEmail: context.runtimeServiceAccountEmail,
     accessToken: async () => token,
     runtimeSecretGrantOrigins: (current.platformBindings as { engine?: EngineBinding }).engine?.runtimeSecretGrantOrigins });
+  const env = params.spec.environments[environmentName];
+  const selected = env?.googleHttpsLoadBalancer;
+  const web = selected && env.services[selected.service];
+  let readback: DomainReadiness | undefined;
+  // Publishing the new ownership receipt can take a full review cycle. Read back the proof now.
+  if (result.success && selected && web?.public === false && reviewed.frontend?.phase === 'authorize'
+    && result.receipts.some(r => r.actionId === 'google-https:' + selected.hostname && r.status === 'succeeded')) {
+    try {
+      const observed = await observeGoogleHttps({ ...context, environment: current }, selected, web.healthCheckPath ?? '/', engine,
+        undefined, loadBalancerOrigin(env, current), true);
+      readback = frontendReadiness(selected.hostname, true, observed);
+      if (!readback.verificationRecord) warnings.push('Google has not returned a verification record yet.');
+    } catch {
+      // The mutation succeeded. Do not invite a second apply or disclose an unverified provider response.
+      readback = { name: selected.hostname, status: 'pending' };
+      warnings.push('Google authorization was created but its DNS record could not be verified.');
+    }
+  }
   if (document.warnings?.includes(gcpInfrastructureNotes.monitoring)) warnings.push(gcpInfrastructureNotes.monitoring);
-  return { kind: 'executed', envName: environmentName, result, ...(warnings.length ? { warnings } : {}) };
+  return { kind: 'executed', envName: environmentName, result, ...(warnings.length ? { warnings } : {}),
+    ...(readback && { customDomains: [readback] }) };
 }
 
 function sameGrantOrigin(binding: EngineBinding, grant: ReviewedRuntimeSecretGrant): boolean {

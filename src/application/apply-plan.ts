@@ -38,7 +38,7 @@ import {
 import { executeBootstrap } from '../domain/services/bootstrap.service.js';
 import { isManualNativeDeploy } from '../domain/services/deploy-source.js';
 import { adapterFactory } from '../domain/services/adapter.factory.js';
-import { applyInfrastructureEngine } from './infrastructure-engine.js';
+import { applyInfrastructureEngine, type DomainReadiness } from './infrastructure-engine.js';
 import { cloudEngineFor } from './cloud-engines.js';
 import { anyBucketBackupDescriptorSchema } from '../domain/plan/bucket-backup-plan.contract.js';
 import { applyDnsPlan } from './dns-hosting.js';
@@ -695,6 +695,7 @@ export type PlanApplyOutcome =
     envName: string;
     result: ConvergeResult;
     bootstrapSummary?: Record<string, unknown>;
+    customDomains?: DomainReadiness[];
     actionScopedWarnings: string[];
   };
 
@@ -996,7 +997,7 @@ export async function executePlanApply(ctx: CommandContext, params: {
       planId, confirmActions: params.confirmActions }, loaded);
     return engineOutcome.kind === 'blocked'
       ? { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: engineOutcome.provider ?? 'hypervibe', reason: engineOutcome.reason }] }
-      : { kind: engineOutcome.kind, envName: engineOutcome.envName, result: engineOutcome.result, actionScopedWarnings: engineOutcome.warnings ?? [] };
+      : { ...engineOutcome, actionScopedWarnings: engineOutcome.warnings ?? [] };
   }
   const secretsOnly = planScope === 'secrets';
   const retainedCleanupOnly = planScope === 'retained-cleanup';

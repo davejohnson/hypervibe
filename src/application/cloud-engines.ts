@@ -21,7 +21,7 @@ import { gcpProjectSelection } from '../domain/spec/gcp-environment-defaults.js'
 import { awsAppDatabaseMembers } from '../domain/spec/database-defaults.js';
 import type { CommandContext } from './context.js';
 import type { EngineSecretStore, SecretStoreBlocked } from './engine-secrets.js';
-import type { EngineReleaseResult, InfrastructurePlanResult } from './infrastructure-engine.js';
+import type { DomainReadiness, EngineReleaseResult, InfrastructurePlanResult } from './infrastructure-engine.js';
 
 export interface EnginePlanParams { project: Project; spec: ProjectSpec; specRevision: number; environmentName: string }
 export interface EngineApplyParams { project: Project; spec: ProjectSpec; specRevision: number; planId: string; confirmActions: string[] }
@@ -42,7 +42,8 @@ export type EnginePlanOutcome = InfrastructurePlanResult | {
   suggestedDnsHostname?: string;
   suggestedDnsEntries?: Array<{ hostname: string; dns: DnsSpec }>;
 };
-export type EngineApplyOutcome = { kind: 'executed'; envName: string; result: ConvergeResult; warnings?: string[] } | { kind: 'blocked'; reason: string; provider?: string };
+export type EngineApplyOutcome = { kind: 'executed'; envName: string; result: ConvergeResult; warnings?: string[]; customDomains?: DomainReadiness[] }
+  | { kind: 'blocked'; reason: string; provider?: string };
 export type EngineReleaseOutcome =
   | { results: EngineReleaseResult[]; applyRunId: string; source?: { kind: string; revision: string; commitSha?: string; uncommittedChangesExcluded?: boolean } }
   | { blocked: string };
