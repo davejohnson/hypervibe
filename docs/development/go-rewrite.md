@@ -52,6 +52,9 @@ requires editing both interfaces.
   registered catalog and test its contents for a given installation. Avoid
   copying optional integrations into Go or freezing their count in tests.
   A missing required extension must block the affected plan.
+- Railway is outside the Go rewrite. Keep Railway account checks and provider
+  operations in TypeScript. Preserve existing apps and data when switching
+  callers to Go.
 
 ## Run the read-only candidate
 
@@ -256,8 +259,7 @@ use the [browser catalog](../../src/adapters/storage/local-review-catalog.ts)
 to approve disposable plans. Go checks consent again at reservation and
 before releasing each action. The writer reads the plan through its SQLite
 transaction and copies only the separate journal. The test provider supplies
-an account ID. Current Railway volume targets omit it and remain outside
-this Go path. TypeScript still handles installed clients and provider writes.
+an account ID. TypeScript still handles installed clients and provider writes.
 
 ### Reserving an apply attempt
 
@@ -367,8 +369,7 @@ node test/runtime/project.mjs .build/hypervibe
 4. **Live journeys.** With separate approval, prove the
    [first launch](user-journey.md#build-order-and-scope) on GCP, then AWS
    and Azure. Extend through updates, CI, diagnosis, rollback, restore and
-   verified removal. Preserve existing Railway apps and data. Track evidence
-   against the [support matrix](support-matrix.md).
+   verified removal. Track evidence against the [support matrix](support-matrix.md).
 5. **Switch callers separately.** Test unchanged agent registrations, both
    desktop companions, generated workflows pinned to npm, the
    [Hypercloud exports](../../ARCHITECTURE.md#hosted-consumer) and
