@@ -262,13 +262,15 @@ describe('Plugin API v4: version gates, provider metadata seams, and authoritati
     });
   });
 
-  it('registers, invokes, revokes cross-process, and cleanly unregisters a Cloudflare API v4 integration', () => {
-    expect(resolveCloudflareRegistrarTransportThroughRegistry()).toMatchObject({
+  it('registers, invokes, revokes cross-process, and cleanly unregisters a Cloudflare API v4 integration', async () => {
+    expect(await resolveCloudflareRegistrarTransportThroughRegistry()).toMatchObject({
       pluginMissing: true,
       error: expect.stringContaining(`hypervibe plugin add ${CLOUDFLARE_PLUGIN_PACKAGE}`),
     });
 
-    withBuiltInCloudflareSuspended(() => {
+    const existing = providerRegistry.get('cloudflare');
+    if (existing) providerRegistry.unregister('cloudflare');
+    try {
       let enabledOnDisk = true;
       const registrarSpy = vi.fn((ctx) => {
         expect(() => ctx.resolveVerifiedConnection('github')).toThrow(/undeclared provider/);
@@ -306,7 +308,7 @@ describe('Plugin API v4: version gates, provider metadata seams, and authoritati
 
       expect(hasActiveCloudflareIntegration()).toBe(true);
       expect(getActiveCloudflareIntegration()?.owner).toBe(CLOUDFLARE_PLUGIN_PACKAGE);
-      expect(resolveCloudflareRegistrarTransportThroughRegistry('example.com')).toEqual({
+      expect(await resolveCloudflareRegistrarTransportThroughRegistry('example.com')).toEqual({
         error: 'No verified cloudflare connection',
         connectionMissing: true,
       });
@@ -320,12 +322,17 @@ describe('Plugin API v4: version gates, provider metadata seams, and authoritati
         { provider: 'cloudflare', zoneId: 'a'.repeat(32), zoneName: 'example.com', scope: { accountId: 'b'.repeat(32) } },
         'tok'
       )).toThrow(/no longer active/);
-      expect(resolveCloudflareRegistrarTransportThroughRegistry('example.com')).toMatchObject({
+      expect(await resolveCloudflareRegistrarTransportThroughRegistry('example.com')).toMatchObject({
         pluginMissing: true,
         error: expect.stringContaining(`hypervibe plugin add ${CLOUDFLARE_PLUGIN_PACKAGE}`),
       });
       expect(registrarSpy).toHaveBeenCalledTimes(1);
-    });
+    } finally {
+      resetPlugins();
+      if (existing && !providerRegistry.has('cloudflare')) {
+        providerRegistry.register(existing);
+      }
+    }
   });
 
   it('validates structured cross-bundle Cloudflare transport rejections without instanceof', () => {

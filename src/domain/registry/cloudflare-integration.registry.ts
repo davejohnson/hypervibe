@@ -162,6 +162,10 @@ export interface CloudflareWebDomainPostureResult {
   diagnostic?: FailureDiagnostic;
 }
 
+export type CloudflareRegistrarResolution =
+  | { transport: CloudflareRegistrarTransport }
+  | { error: string; connectionMissing?: true; unreadable?: true; pluginMissing?: true };
+
 export interface CloudflareIntegrationHandler {
   /** Plugin or temporary built-in source name for ownership/diagnostics. */
   owner: string;
@@ -169,9 +173,7 @@ export interface CloudflareIntegrationHandler {
   isActive?: () => boolean;
   /** Authoritative Cloudflare OpenTofu pin validated against host-owned hashes. */
   providerPin?: EngineProviderRequirement;
-  registrar?: (scopeHint?: string) =>
-    | { transport: CloudflareRegistrarTransport }
-    | { error: string; connectionMissing?: true; unreadable?: true; pluginMissing?: true };
+  registrar?: (scopeHint?: string) => CloudflareRegistrarResolution | Promise<CloudflareRegistrarResolution>;
   dnsObservation?: CloudflareDnsObservationTransport;
   turnstile?: CloudflareTurnstileTransport;
   emailRouting?: CloudflareEmailRoutingTransport;
@@ -227,9 +229,9 @@ export function hasActiveCloudflareIntegration(): boolean {
   return Boolean(getActiveCloudflareIntegration());
 }
 
-export function resolveCloudflareRegistrarTransportThroughRegistry(scopeHint?: string):
-  | { transport: CloudflareRegistrarTransport }
-  | { error: string; connectionMissing?: true; unreadable?: true; pluginMissing?: true } {
+export async function resolveCloudflareRegistrarTransportThroughRegistry(
+  scopeHint?: string
+): Promise<CloudflareRegistrarResolution> {
   const active = getActiveCloudflareIntegration();
   if (!active?.registrar) {
     return {
@@ -237,5 +239,5 @@ export function resolveCloudflareRegistrarTransportThroughRegistry(scopeHint?: s
       pluginMissing: true,
     };
   }
-  return active.registrar(scopeHint);
+  return await active.registrar(scopeHint);
 }

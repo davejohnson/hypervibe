@@ -398,7 +398,11 @@ export interface HypervibePluginCloudflareIntegration {
     scopeHint?: string
   ) =>
     | { transport: CloudflareRegistrarTransport }
-    | { error: string; connectionMissing?: true; unreadable?: true };
+    | { error: string; connectionMissing?: true; unreadable?: true }
+    | Promise<
+      | { transport: CloudflareRegistrarTransport }
+      | { error: string; connectionMissing?: true; unreadable?: true }
+    >;
   dnsObservation?: CloudflareDnsObservationTransport;
   turnstile?: CloudflareTurnstileTransport;
   emailRouting?: CloudflareEmailRoutingTransport;

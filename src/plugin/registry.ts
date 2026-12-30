@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import {
   assertAuthoritativeCloudflareProviderPin,
+  createPluginInactiveError,
 } from '../domain/plan/cloudflare-plugin.contract.js';
 import {
   registerPluginCloudflareIntegration,
@@ -460,7 +461,7 @@ export function registerPlugin(plugin: HypervibePlugin, options: RegisterPluginO
     ensurePluginActive(name) && registeredPlugins.get(name)?.token === registrationToken;
   const assertRegistrationActive = (): void => {
     if (!isRegistrationActive()) {
-      throw new Error(`Plugin "${name}" is no longer active.`);
+      throw createPluginInactiveError(name);
     }
   };
   const guardTransport = <T extends object>(transport: T): T => new Proxy(transport, {
@@ -559,9 +560,10 @@ export function registerPlugin(plugin: HypervibePlugin, options: RegisterPluginO
         ...(cloudflareIntegration.providerPin ? { providerPin: cloudflareIntegration.providerPin } : {}),
         ...(cloudflareIntegration.registrar
           ? {
-            registrar: (scopeHint) => {
+            registrar: async (scopeHint) => {
               assertRegistrationActive();
-              const resolved = cloudflareIntegration.registrar!(createStandalonePluginReadContext(allowedProviders), scopeHint);
+              const resolved = await cloudflareIntegration.registrar!(createStandalonePluginReadContext(allowedProviders), scopeHint);
+              assertRegistrationActive();
               return 'transport' in resolved
                 ? { transport: guardTransport(resolved.transport) }
                 : resolved;

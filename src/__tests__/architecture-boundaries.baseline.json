@@ -43,7 +43,6 @@
     "src/domain/services/deploy.orchestrator.ts -> src/adapters/db/repositories/service.repository",
     "src/domain/services/domain-registration.service.ts -> src/adapters/db/repositories/connection.repository",
     "src/domain/services/domain-registration.service.ts -> src/adapters/db/repositories/environment.repository",
-    "src/domain/services/domain-registration.service.ts -> src/adapters/providers/cloudflare/cloudflare.adapter",
     "src/domain/services/domain-registration.service.ts -> src/adapters/secrets/secret-store",
     "src/domain/services/domain-security.service.ts -> src/adapters/dns/public-dns.client",
     "src/domain/services/domain-target.service.ts -> src/adapters/db/repositories/environment.repository",
