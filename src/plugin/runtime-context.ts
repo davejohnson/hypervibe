@@ -1,13 +1,14 @@
-import { ConnectionRepository } from '../adapters/db/repositories/connection.repository.js';
 import { ignoredOptionWarnings } from '../application/command-options.js';
 import type { CommandContext } from '../application/context.js';
 import { servePastePage } from '../application/local-paste-page.js';
 import { requestingAgent } from '../application/requesting-agent.js';
 import { commandError, commandSuccess, describeError, HvError } from '../application/results.js';
+import { normalizeConnectionScope } from '../domain/entities/connection.entity.js';
+import { providerRegistry } from '../domain/registry/provider.registry.js';
 import { connectionSetupDetails, connectionSetupOptions, connectionVerificationMessage, formatConnectionGuidance } from '../domain/services/connection-guidance.js';
-import { saveConnection } from '../domain/services/connection-ops.service.js';
 import { SpecStore } from '../domain/spec/spec.store.js';
 import { redactExactValues } from '../utils/redact-exact-values.js';
+import { redactSensitiveString } from '../utils/redact-sensitive-string.js';
 import type {
   PluginCommandContext,
   PluginConnectContext,
@@ -169,18 +170,90 @@ export function createPluginConnectContext(
     ...base,
 
     async saveVerifiedConnection(params) {
-      assertAllowedProvider(params.provider);
-      const saved = await saveConnection(
-        params.provider,
-        params.credentials,
-        params.scope,
-        { credentialsSource: params.credentialsSource ?? 'plugin' }
-      );
-      if (!saved.success || !saved.connection) {
-        return { ok: false, error: saved.error ?? `Hypervibe could not save the ${params.provider} connection.` };
+      // Snapshot primitive inputs once so caller mutation during async verification cannot switch providers or scopes.
+      const provider = String(params.provider);
+      const credentialsSource = params.credentialsSource ?? 'plugin';
+      assertAllowedProvider(provider);
+      const registered = providerRegistry.get(provider);
+      if (!registered) {
+        return { ok: false, error: `Provider "${provider}" is not registered.` };
       }
-      new ConnectionRepository().updateStatus(saved.connection.id, 'verified');
-      return { ok: true, id: saved.connection.id };
+      const normalizedScope = normalizeConnectionScope(params.scope) ?? undefined;
+      const secretValues: string[] = [];
+      const collectSecrets = (value: unknown): void => {
+        if (typeof value === 'string' && value.length > 0) secretValues.push(value);
+        else if (value && typeof value === 'object') Object.values(value).forEach(collectSecrets);
+      };
+      // Collect raw credentials BEFORE schema parsing so custom validator messages can never disclose secrets.
+      collectSecrets(params.credentials);
+      const scrub = (text: string): string => redactSensitiveString(redactExactValues(text, secretValues));
+
+      const parsed = registered.metadata.credentialsSchema.safeParse(params.credentials);
+      if (!parsed.success) {
+        return { ok: false, error: scrub(`Invalid ${provider} credentials: ${parsed.error.issues[0]?.message ?? 'schema validation failed'}.`) };
+      }
+      collectSecrets(parsed.data);
+
+      // Snapshot the current row BEFORE awaiting live provider verification so a concurrent
+      // credential rotation or replacement cannot be overwritten or misattributed (OWASP A08).
+      const expectedConnection = ctx.repos.connections.findByProviderAndScope(provider, normalizedScope ?? null);
+
+      // Verify live with the provider adapter (including scope and async factory support)
+      // BEFORE persisting or marking verified (OWASP A01/A07).
+      let adapter: { verify?: (scope?: string) => Promise<unknown> };
+      try {
+        adapter = await registered.factory(parsed.data) as {
+          verify?: (scope?: string) => Promise<unknown>;
+        };
+      } catch (error) {
+        return { ok: false, error: scrub(describeError(error)) };
+      }
+      if (!adapter || typeof adapter.verify !== 'function') {
+        return { ok: false, error: `Provider "${provider}" does not implement credential verification.` };
+      }
+      let check: unknown;
+      try {
+        check = await adapter.verify(normalizedScope);
+      } catch (error) {
+        return { ok: false, error: scrub(describeError(error)) };
+      }
+      if (!check || typeof check !== 'object' || (check as { success?: unknown }).success !== true) {
+        const rawError = check && typeof check === 'object' && typeof (check as { error?: unknown }).error === 'string'
+          ? (check as { error: string }).error
+          : `${provider} rejected the supplied credentials.`;
+        return { ok: false, error: scrub(rawError) };
+      }
+
+      // Recheck exact provider registration identity immediately before persisting so a plugin
+      // removed or replaced while verification was in flight cannot save credentials (OWASP A01).
+      if (providerRegistry.get(provider) !== registered) {
+        return { ok: false, error: `Provider "${provider}" is no longer active.` };
+      }
+
+      // Encrypt the exact verified parsed payload (without re-running schema transforms) and commit
+      // atomically with status='verified' only if the connection snapshot is unchanged.
+      const encoded = registered.credentialStorage ? registered.credentialStorage.encode(parsed.data) : parsed.data;
+      const credentialsEncrypted = ctx.secretStore.encryptObject(encoded);
+      const saved = ctx.repos.connections.upsertVerifiedIfUnchanged(
+        { provider, scope: normalizedScope ?? null, credentialsEncrypted },
+        expectedConnection,
+        {
+          action: 'connection.verified',
+          resourceType: 'connection',
+          details: redactExactValues({
+            provider,
+            scope: normalizedScope ?? null,
+            credentialsSource,
+          }, secretValues),
+        }
+      );
+      if (!saved) {
+        return {
+          ok: false,
+          error: `The saved ${provider} connection changed during verification. Retry against its current state.`,
+        };
+      }
+      return { ok: true, id: saved.id };
     },
 
     async servePastePage(params) {

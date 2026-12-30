@@ -358,6 +358,52 @@ export class ConnectionRepository {
   }
 
   /**
+   * Atomically persist credentials that have already passed live provider verification,
+   * preserving any concurrent replacement or rotation that landed while verification was in flight.
+   */
+  upsertVerifiedIfUnchanged(
+    input: CreateConnectionInput,
+    expected: Connection | null,
+    audit?: Omit<CreateAuditEventInput, 'resourceId'>
+  ): Connection | null {
+    const db = getDb();
+    const normalizedScope = normalizeConnectionScope(input.scope);
+    return db.transaction(() => {
+      const current = this.findByProviderAndScope(input.provider, normalizedScope);
+      if (
+        current?.id !== expected?.id
+        || current?.status !== expected?.status
+        || current?.credentialsEncrypted !== expected?.credentialsEncrypted
+      ) {
+        return null;
+      }
+      const now = new Date().toISOString();
+      let id: string;
+      if (current) {
+        id = current.id;
+        db.prepare(`
+          UPDATE connections
+          SET credentials_encrypted = ?, status = 'verified', last_verified_at = ?, updated_at = ?
+          WHERE id = ?
+        `).run(input.credentialsEncrypted, now, now, id);
+      } else {
+        id = randomUUID();
+        db.prepare(`
+          INSERT INTO connections (
+            id, provider, scope, credentials_encrypted, status,
+            last_verified_at, created_at, updated_at
+          )
+          VALUES (?, ?, ?, ?, 'verified', ?, ?, ?)
+        `).run(id, input.provider, normalizedScope, input.credentialsEncrypted, now, now, now);
+      }
+      if (audit) {
+        new AuditRepository().create({ ...audit, resourceId: id });
+      }
+      return this.findById(id)!;
+    }).immediate();
+  }
+
+  /**
    * Atomically stores a batch whose credentials have already been verified
    * against every provider. This intentionally bypasses the ordinary pending
    * state only for the orchestration boundary that completed those probes.

@@ -1,5 +1,12 @@
 import { z } from 'zod';
 import {
+  assertAuthoritativeCloudflareProviderPin,
+} from '../domain/plan/cloudflare-plugin.contract.js';
+import {
+  registerPluginCloudflareIntegration,
+  unregisterPluginCloudflareIntegration,
+} from '../domain/registry/cloudflare-integration.registry.js';
+import {
   registerPluginIosIntegration,
   unregisterPluginIosIntegration,
 } from '../domain/registry/ios-integration.registry.js';
@@ -71,6 +78,8 @@ export const BUILTIN_LOG_OPTION_NAMES = new Set([
 export interface RegisteredPluginRecord {
   plugin: HypervibePlugin;
   allowedProviders: ReadonlySet<string>;
+  /** Unique per-registration identity so stale closures cannot revive after re-registration. */
+  token: symbol;
   isEnabledOnDisk?: () => boolean;
 }
 
@@ -263,6 +272,9 @@ function validatePluginShape(plugin: unknown): asserts plugin is HypervibePlugin
   if (candidate.iosIntegration !== undefined && apiVersion < 3) {
     throw new Error(`Plugin "${candidate.name}" declares iosIntegration which requires apiVersion 3.`);
   }
+  if (candidate.cloudflareIntegration !== undefined && apiVersion < 4) {
+    throw new Error(`Plugin "${candidate.name}" declares cloudflareIntegration which requires apiVersion 4.`);
+  }
 }
 
 export function registerPlugin(plugin: HypervibePlugin, options: RegisterPluginOptions = {}): void {
@@ -277,6 +289,7 @@ export function registerPlugin(plugin: HypervibePlugin, options: RegisterPluginO
   const serviceExtensions = plugin.serviceExtensions ?? [];
   const commands = plugin.commands ?? [];
   const iosIntegration = plugin.iosIntegration;
+  const cloudflareIntegration = plugin.cloudflareIntegration;
   const providerNames = new Set<string>();
   for (const provider of providers) {
     if (!/^[a-z][a-z0-9-]{0,31}$/.test(provider.name)) {
@@ -292,6 +305,21 @@ export function registerPlugin(plugin: HypervibePlugin, options: RegisterPluginO
     }
     if (!(provider.credentialsSchema instanceof z.ZodType)) {
       throw new Error(`Plugin "${name}" provider "${provider.name}" credentialsSchema must be a Zod schema created with the provided SDK.`);
+    }
+    if (
+      plugin.apiVersion < 4
+      && (provider.localEnvInputs || provider.hostedMonitoring || provider.lifecycle || provider.dnsMaturity || provider.inspection)
+    ) {
+      throw new Error(
+        `Plugin "${name}" provider "${provider.name}" declares API v4 provider capabilities (localEnvInputs/hostedMonitoring/lifecycle/inspection) which require apiVersion 4.`
+      );
+    }
+    for (const input of provider.localEnvInputs ?? []) {
+      if (!isProviderOnlyDeployEnvKey(input.envKey)) {
+        throw new Error(
+          `Plugin "${name}" provider "${provider.name}" local env input "${input.envKey}" must be excluded from application deploy env files.`
+        );
+      }
     }
     for (const role of provider.roles ?? []) {
       if (role.credentialKey) {
@@ -366,6 +394,21 @@ export function registerPlugin(plugin: HypervibePlugin, options: RegisterPluginO
     }
   }
 
+  if (cloudflareIntegration !== undefined) {
+    if (!cloudflareIntegration || typeof cloudflareIntegration !== 'object' || Array.isArray(cloudflareIntegration)) {
+      throw new Error(`Plugin "${name}" cloudflareIntegration must be an object.`);
+    }
+    if (cloudflareIntegration.provider !== 'cloudflare') {
+      throw new Error(`Plugin "${name}" cloudflareIntegration must target provider "cloudflare".`);
+    }
+    if (!providerNames.has('cloudflare')) {
+      throw new Error(`Plugin "${name}" declares cloudflareIntegration without declaring the "cloudflare" provider.`);
+    }
+    if (cloudflareIntegration.providerPin !== undefined) {
+      assertAuthoritativeCloudflareProviderPin(cloudflareIntegration.providerPin, `Plugin "${name}"`);
+    }
+  }
+
   const commandNames = new Set<string>();
   const existingCliPaths = new Set(
     [...pluginCommands.keys()].map((id) => id.replace(/^hv_/, '').split('_').join(' '))
@@ -412,6 +455,24 @@ export function registerPlugin(plugin: HypervibePlugin, options: RegisterPluginO
   }
 
   const allowedProviders: ReadonlySet<string> = providerNames;
+  const registrationToken = Symbol(name);
+  const isRegistrationActive = (): boolean =>
+    ensurePluginActive(name) && registeredPlugins.get(name)?.token === registrationToken;
+  const assertRegistrationActive = (): void => {
+    if (!isRegistrationActive()) {
+      throw new Error(`Plugin "${name}" is no longer active.`);
+    }
+  };
+  const guardTransport = <T extends object>(transport: T): T => new Proxy(transport, {
+    get(target, prop, receiver) {
+      const value = Reflect.get(target, prop, receiver);
+      if (typeof value !== 'function') return value;
+      return (...args: unknown[]) => {
+        assertRegistrationActive();
+        return (value as (...fnArgs: unknown[]) => unknown).apply(target, args);
+      };
+    },
+  });
   const registeredProviderNames: string[] = [];
   try {
     for (const provider of providers) {
@@ -422,19 +483,47 @@ export function registerPlugin(plugin: HypervibePlugin, options: RegisterPluginO
         ...provider.guidance,
         provider: provider.name,
       } as ConnectionGuidance);
+      const combinedLocalEnvInputs = [
+        ...(provider.localEnvInputs ?? []),
+        ...localConnectionRoleInputs(provider.name),
+      ];
       providerRegistry.register({
         metadata: {
           name: provider.name,
           displayName: provider.displayName,
           category: provider.category,
           credentialsSchema: provider.credentialsSchema,
-          ...(provider.maturity ? { maturity: { integration: provider.maturity } } : {}),
+          ...((provider.maturity || provider.dnsMaturity)
+            ? {
+              maturity: {
+                ...(provider.maturity ? { integration: provider.maturity } : {}),
+                ...(provider.dnsMaturity ? { lifecycle: { dns: provider.dnsMaturity } } : {}),
+              },
+            }
+            : {}),
+          ...(provider.lifecycle ? { lifecycle: provider.lifecycle } : {}),
           credentials: {
             ...(provider.defaultScalarKey ? { defaultScalarKey: provider.defaultScalarKey } : {}),
-            localEnvInputs: localConnectionRoleInputs(provider.name),
+            ...(provider.hostedMonitoring ? { hostedMonitoring: provider.hostedMonitoring } : {}),
+            localEnvInputs: combinedLocalEnvInputs,
           },
         },
-        factory: provider.factory,
+        isActive: isRegistrationActive,
+        factory: (credentials) => {
+          assertRegistrationActive();
+          return provider.factory(credentials);
+        },
+        ...(provider.inspection
+          ? {
+            inspection: {
+              ...provider.inspection,
+              inspect: async (adapter, request) => {
+                assertRegistrationActive();
+                return provider.inspection!.inspect(adapter, request);
+              },
+            },
+          }
+          : {}),
       });
       if (provider.connect) {
         pluginConnectHandlers.set(provider.name, { provider, pluginName: name, allowedProviders });
@@ -444,15 +533,58 @@ export function registerPlugin(plugin: HypervibePlugin, options: RegisterPluginO
     if (iosIntegration) {
       registerPluginIosIntegration({
         owner: name,
-        isActive: () => ensurePluginActive(name),
-        plan: (params) => iosIntegration.plan(createPluginIosPlanContext(allowedProviders, params.environment?.id ?? null), params),
-        applyAction: (params) => iosIntegration.applyAction(createPluginIosApplyContext(allowedProviders, params.project.id, params.envName), params),
-        ciSecrets: (params) => iosIntegration.ciSecrets(createStandalonePluginReadContext(allowedProviders), params),
-        submissionClient: (scopeHint) => iosIntegration.submissionClient(createStandalonePluginReadContext(allowedProviders), scopeHint),
+        isActive: isRegistrationActive,
+        plan: (params) => {
+          assertRegistrationActive();
+          return iosIntegration.plan(createPluginIosPlanContext(allowedProviders, params.environment?.id ?? null), params);
+        },
+        applyAction: (params) => {
+          assertRegistrationActive();
+          return iosIntegration.applyAction(createPluginIosApplyContext(allowedProviders, params.project.id, params.envName), params);
+        },
+        ciSecrets: (params) => {
+          assertRegistrationActive();
+          return iosIntegration.ciSecrets(createStandalonePluginReadContext(allowedProviders), params);
+        },
+        submissionClient: (scopeHint) => {
+          assertRegistrationActive();
+          return iosIntegration.submissionClient(createStandalonePluginReadContext(allowedProviders), scopeHint);
+        },
+      });
+    }
+    if (cloudflareIntegration) {
+      registerPluginCloudflareIntegration({
+        owner: name,
+        isActive: isRegistrationActive,
+        ...(cloudflareIntegration.providerPin ? { providerPin: cloudflareIntegration.providerPin } : {}),
+        ...(cloudflareIntegration.registrar
+          ? {
+            registrar: (scopeHint) => {
+              assertRegistrationActive();
+              const resolved = cloudflareIntegration.registrar!(createStandalonePluginReadContext(allowedProviders), scopeHint);
+              return 'transport' in resolved
+                ? { transport: guardTransport(resolved.transport) }
+                : resolved;
+            },
+          }
+          : {}),
+        ...(cloudflareIntegration.dnsObservation ? { dnsObservation: guardTransport(cloudflareIntegration.dnsObservation) } : {}),
+        ...(cloudflareIntegration.turnstile ? { turnstile: guardTransport(cloudflareIntegration.turnstile) } : {}),
+        ...(cloudflareIntegration.emailRouting ? { emailRouting: guardTransport(cloudflareIntegration.emailRouting) } : {}),
+        ...(cloudflareIntegration.domainRedirects ? { domainRedirects: guardTransport(cloudflareIntegration.domainRedirects) } : {}),
+        ...(cloudflareIntegration.observeWebDomainPosture
+          ? {
+            observeWebDomainPosture: (params) => {
+              assertRegistrationActive();
+              return cloudflareIntegration.observeWebDomainPosture!(createStandalonePluginReadContext(allowedProviders), params);
+            },
+          }
+          : {}),
       });
     }
   } catch (error) {
     unregisterPluginIosIntegration(name);
+    unregisterPluginCloudflareIntegration(name);
     for (const providerName of registeredProviderNames) {
       providerRegistry.unregister(providerName);
       unregisterPluginConnectionGuidance(providerName);
@@ -487,6 +619,7 @@ export function registerPlugin(plugin: HypervibePlugin, options: RegisterPluginO
   registeredPlugins.set(name, {
     plugin,
     allowedProviders,
+    token: registrationToken,
     ...(options.isEnabledOnDisk ? { isEnabledOnDisk: options.isEnabledOnDisk } : {}),
   });
 }
@@ -510,6 +643,7 @@ export function unregisterPlugin(name: string): boolean {
   const existing = registeredPlugins.get(name);
   if (!existing) return false;
   unregisterPluginIosIntegration(name);
+  unregisterPluginCloudflareIntegration(name);
   for (const provider of existing.plugin.providers ?? []) {
     providerRegistry.unregister(provider.name);
     unregisterPluginConnectionGuidance(provider.name);
@@ -553,31 +687,35 @@ export function listPluginFailures(): PluginLoadFailure[] {
 }
 
 export function getPluginLogSources(): Array<{ source: HypervibePluginLogSource; pluginName: string; allowedProviders: ReadonlySet<string> }> {
-  return [...pluginLogSources.values()];
+  return [...pluginLogSources.values()].filter((entry) => ensurePluginActive(entry.pluginName));
 }
 
 export function getPluginLogSource(name: string) {
-  return pluginLogSources.get(name);
+  const entry = pluginLogSources.get(name);
+  return entry && ensurePluginActive(entry.pluginName) ? entry : undefined;
 }
 
 export function getPluginConnectHandler(providerName: string) {
-  return pluginConnectHandlers.get(providerName);
+  const entry = pluginConnectHandlers.get(providerName);
+  return entry && ensurePluginActive(entry.pluginName) ? entry : undefined;
 }
 
 export function getPluginServiceExtensions(): Array<{ extension: HypervibePluginServiceExtension; pluginName: string }> {
-  return [...pluginServiceExtensions.values()];
+  return [...pluginServiceExtensions.values()].filter((entry) => ensurePluginActive(entry.pluginName));
 }
 
 export function getPluginServiceExtension(name: string) {
-  return pluginServiceExtensions.get(name);
+  const entry = pluginServiceExtensions.get(name);
+  return entry && ensurePluginActive(entry.pluginName) ? entry : undefined;
 }
 
 export function getPluginCommands() {
-  return [...pluginCommands.values()];
+  return [...pluginCommands.values()].filter((entry) => ensurePluginActive(entry.pluginName));
 }
 
 export function getPluginCommand(name: string) {
-  return pluginCommands.get(name);
+  const entry = pluginCommands.get(name);
+  return entry && ensurePluginActive(entry.pluginName) ? entry : undefined;
 }
 
 export function recommendedPluginPackageForExtension(extensionName: string): string {

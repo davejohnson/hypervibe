@@ -363,13 +363,22 @@ export async function installPlugin(
   const previousPlugin = getRegisteredPlugin(plugin.name);
 
   if (previousPlugin) unregisterPlugin(plugin.name);
-  const diskEnabledCheck = () => isConfiguredPluginEnabled(plugin.name, dataDir);
+  let committed = false;
+  const diskEnabledCheck = () => !committed || isConfiguredPluginEnabled(plugin.name, dataDir);
+  const restorePrevious = () => {
+    // Only restore a previously loaded plugin if plugins.json on disk still has it enabled;
+    // never resurrect a plugin removed out-of-band by another process (OWASP A01/A08).
+    if (!previousPlugin || !previousEntry?.enabled) return;
+    try {
+      registerPlugin(previousPlugin, {
+        isEnabledOnDisk: () => isConfiguredPluginEnabled(previousPlugin.name, dataDir),
+      });
+    } catch { /* best-effort restore */ }
+  };
   try {
     registerPlugin(plugin, { isEnabledOnDisk: diskEnabledCheck });
   } catch (error) {
-    if (previousPlugin) {
-      try { registerPlugin(previousPlugin); } catch { /* best-effort restore */ }
-    }
+    restorePrevious();
     if (stagedInstallDir) rmSync(stagedInstallDir, { recursive: true, force: true });
     throw error;
   }
@@ -386,11 +395,10 @@ export async function installPlugin(
   const filtered = config.plugins.filter((entry) => entry.name !== plugin.name);
   try {
     writePluginConfig({ schema: 1, plugins: [...filtered, record] }, dataDir);
+    committed = true;
   } catch (error) {
     unregisterPlugin(plugin.name);
-    if (previousPlugin) {
-      try { registerPlugin(previousPlugin); } catch { /* best-effort restore */ }
-    }
+    restorePrevious();
     if (stagedInstallDir) rmSync(stagedInstallDir, { recursive: true, force: true });
     throw error;
   }
@@ -448,6 +456,7 @@ export function getPluginInventory(dataDir = getDataDir()) {
         serviceExtensions: (plugin.serviceExtensions ?? []).map((e) => e.name),
         commands: (plugin.commands ?? []).map((c) => c.name),
         ...(plugin.iosIntegration ? { iosIntegration: plugin.iosIntegration.provider } : {}),
+        ...(plugin.cloudflareIntegration ? { cloudflareIntegration: plugin.cloudflareIntegration.provider } : {}),
       } : {}),
       ...(error ? { error } : {}),
     };

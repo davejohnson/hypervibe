@@ -19,7 +19,7 @@
     "build": "rm -rf dist && tsc -p tsconfig.json"
   },
   "peerDependencies": {
-    "@hypervibe/hypervibe": ">=0.1.55"
+    "@hypervibe/hypervibe": ">=0.1.56"
   },
   "engines": {
     "node": ">=22.0.0"

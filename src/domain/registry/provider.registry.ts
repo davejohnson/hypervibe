@@ -367,6 +367,8 @@ export interface ProviderCredentialUpdateCapability {
 export interface RegisteredProvider {
   metadata: ProviderMetadata;
   factory: (credentials: unknown, onCredentialRejected?: () => boolean) => unknown | Promise<unknown>;
+  /** Optional cross-process liveness predicate (used by dynamically loaded plugins). */
+  isActive?: () => boolean;
   /** Optional hook to install CLI tools or other dependencies when a connection is created. */
   ensureDependencies?: () => Promise<{ installed: string[]; errors: string[] }>;
   /** Optional narrow update which preserves an existing primary credential. */
@@ -407,7 +409,7 @@ export class ProviderRegistry {
    * Register a provider adapter
    */
   register(provider: RegisteredProvider): void {
-    if (this.providers.has(provider.metadata.name)) {
+    if (this.resolveActive(provider.metadata.name)) {
       throw new Error(`Provider "${provider.metadata.name}" is already registered`);
     }
     for (const [capability, evidence] of Object.entries(provider.metadata.maturity?.integration ?? {})) {
@@ -769,30 +771,52 @@ export class ProviderRegistry {
     }
   }
 
+  private resolveActive(name: string): RegisteredProvider | undefined {
+    const provider = this.providers.get(name);
+    if (!provider) return undefined;
+    if (provider.isActive && !provider.isActive()) {
+      this.providers.delete(name);
+      return undefined;
+    }
+    return provider;
+  }
+
+  private activeEntries(): RegisteredProvider[] {
+    const active: RegisteredProvider[] = [];
+    for (const [name, provider] of [...this.providers.entries()]) {
+      if (provider.isActive && !provider.isActive()) {
+        this.providers.delete(name);
+        continue;
+      }
+      active.push(provider);
+    }
+    return active;
+  }
+
   /**
    * Get a provider by name
    */
   get(name: string): RegisteredProvider | undefined {
-    return this.providers.get(name);
+    return this.resolveActive(name);
   }
 
   /**
    * Get all providers in a category
    */
   getByCategory(category: ProviderCategory): RegisteredProvider[] {
-    return [...this.providers.values()].filter((p) => p.metadata.category === category);
+    return this.activeEntries().filter((p) => p.metadata.category === category);
   }
 
   /**
    * Get all registered provider names
    */
   names(): string[] {
-    return [...this.providers.keys()];
+    return this.activeEntries().map((p) => p.metadata.name);
   }
 
   /** Exact connection provider first, followed by explicitly compatible aliases. */
   connectionProviders(name: string): string[] {
-    const aliases = this.providers.get(name)?.metadata.connectionAliases ?? [];
+    const aliases = this.resolveActive(name)?.metadata.connectionAliases ?? [];
     return [name, ...aliases.filter((alias) => alias !== name)];
   }
 
@@ -800,14 +824,14 @@ export class ProviderRegistry {
    * Get all registered providers
    */
   all(): RegisteredProvider[] {
-    return [...this.providers.values()];
+    return this.activeEntries();
   }
 
   /**
    * Check if a provider is registered
    */
   has(name: string): boolean {
-    return this.providers.has(name);
+    return Boolean(this.resolveActive(name));
   }
 
   /**
@@ -824,7 +848,7 @@ export class ProviderRegistry {
    * expose database or storage through derived adapters.
    */
   supports(name: string, capability: ProviderLifecycleCapability): boolean {
-    const provider = this.providers.get(name);
+    const provider = this.resolveActive(name);
     if (!provider) return false;
     if (capability === 'hosting') {
       return provider.metadata.category === 'deployment'
@@ -860,7 +884,7 @@ export class ProviderRegistry {
     name: string,
     capability: ProviderLifecycleCapability
   ): ProviderCapabilityMaturity | undefined {
-    return this.providers.get(name)?.metadata.maturity?.lifecycle?.[capability];
+    return this.resolveActive(name)?.metadata.maturity?.lifecycle?.[capability];
   }
 
   /** Planned capabilities remain discoverable/readable but cannot authorize mutation. */
@@ -875,7 +899,7 @@ export class ProviderRegistry {
   }
 
   supportsEngine(name: string, capability: 'database' | 'cache', engine: string): boolean {
-    const provider = this.providers.get(name);
+    const provider = this.resolveActive(name);
     if (!provider || !this.supports(name, capability)) return false;
     const engines = capability === 'database'
       ? provider.metadata.lifecycle?.databaseEngines
@@ -885,7 +909,7 @@ export class ProviderRegistry {
 
   supportsWorkloadKind(name: string, workloadKind: WorkloadKind): boolean {
     if (!this.supports(name, 'hosting')) return false;
-    return this.providers.get(name)?.metadata.lifecycle?.hosting?.workloadKinds
+    return this.resolveActive(name)?.metadata.lifecycle?.hosting?.workloadKinds
       .includes(workloadKind) === true;
   }
 
@@ -896,7 +920,7 @@ export class ProviderRegistry {
     name: string,
     creds: unknown
   ): { success: boolean; error?: string; data?: unknown } {
-    const provider = this.providers.get(name);
+    const provider = this.resolveActive(name);
     if (!provider) {
       return { success: false, error: `Unknown provider: ${name}` };
     }
@@ -911,7 +935,7 @@ export class ProviderRegistry {
    * Create an adapter instance for a provider
    */
   async createAdapter<T = unknown>(name: string, creds: unknown, onCredentialRejected?: () => boolean): Promise<T> {
-    const provider = this.providers.get(name);
+    const provider = this.resolveActive(name);
     if (!provider) {
       throw new Error(`Unknown provider: ${name}`);
     }
@@ -922,7 +946,7 @@ export class ProviderRegistry {
    * Get provider metadata
    */
   getMetadata(name: string): ProviderMetadata | undefined {
-    return this.providers.get(name)?.metadata;
+    return this.resolveActive(name)?.metadata;
   }
 }
 

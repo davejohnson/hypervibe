@@ -43,7 +43,7 @@ export function createTestmailPlugin(sdk: HypervibePluginSdk): HypervibePlugin {
   const credentialsSchema = createTestmailCredentialsSchema(z);
 
   return definePlugin({
-    apiVersion: 1,
+    apiVersion: 4,
     name: '@hypervibe/plugin-testmail',
     version: '0.1.0',
     description: 'Temporary non-production test inboxes via Testmail.app for verifying signup, password-reset, and notification emails.',
@@ -131,16 +131,6 @@ export function createTestmailPlugin(sdk: HypervibePluginSdk): HypervibePlugin {
               if (!namespace) {
                 return { ok: false as const, error: 'Enter your Testmail.app namespace (lowercase letters, digits, or dashes, for example "abc12").' };
               }
-              const adapter = new TestmailAdapter();
-              try {
-                adapter.connect({ apiKey, namespace });
-                const checked = await adapter.verify(namespace);
-                if (!checked.success) {
-                  return { ok: false as const, error: checked.error ?? 'Testmail.app did not accept that API key and namespace.' };
-                }
-              } catch {
-                return { ok: false as const, error: 'Testmail.app did not accept that API key and namespace. Check both values in the Testmail console.' };
-              }
               const saved = await ctx.saveVerifiedConnection({
                 provider: 'testmail',
                 scope: namespace,
@@ -148,7 +138,7 @@ export function createTestmailPlugin(sdk: HypervibePluginSdk): HypervibePlugin {
                 credentialsSource: 'local-connect-page',
               });
               if (!saved.ok) {
-                return { ok: false as const, error: saved.error };
+                return { ok: false as const, error: saved.error || 'Testmail.app did not accept that API key and namespace.' };
               }
               const message = `Testmail.app is connected. Send test emails to ${testmailAddressPattern(namespace)}.`;
               completedConnects.set(pageKey, {
