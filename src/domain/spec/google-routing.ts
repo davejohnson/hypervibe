@@ -1,3 +1,11 @@
+import type { EnvironmentSpec } from './spec.schema.js';
+
+/** A private backend reserves the name for verification only. */
+export function publicGoogleFrontend(env: EnvironmentSpec) {
+  const route = env.googleHttpsLoadBalancer;
+  return route && env.services[route.service]?.public !== false ? route : undefined;
+}
+
 /** Google prices the first group of global forwarding rules per project at $0.025/hour.
  * Estimate each dedicated frontend independently. Existing discounts and sharing are not assumed. */
 const hourlyUsd = 0.025;

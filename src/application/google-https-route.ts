@@ -53,29 +53,46 @@ function directHealth(hostname: string, path: string, address: string): Promise<
 }
 
 /** Correlate the live project-scoped native objects with the original private OpenTofu resource identities. */
-export async function observeGoogleHttps(context: EngineContext, selected: Desired, path: string, engine: Pick<OpenTofuEngine, 'inspectState'>, probe = directHealth, trafficHostname = selected.hostname): Promise<FrontendObservation> {
+export const authorizationAddress = 'google_certificate_manager_dns_authorization.https';
+const privateConflict = 'This hostname already has a publication or an existing Google route. Keep it in place until the change is reviewed.';
+
+export async function observeGoogleHttps(context: EngineContext, selected: Desired, path: string, engine: Pick<OpenTofuEngine, 'inspectState'>,
+  probe = directHealth, trafficHostname = selected.hostname, prepareOnly = false): Promise<FrontendObservation> {
   const project = context.gcpProjectId;
   const short = googleFrontendName(context.environment.id, selected.hostname);
   const authorizationPath = 'dnsAuthorizations/' + short;
   const authId = 'projects/' + project + '/locations/global/' + authorizationPath;
   const google = new GoogleHttpsFrontendReader(project, context.region, short, await context.adapter.engineAccessToken());
   const auth = await google.read('dnsAuthorizations');
-  if (!auth) return { phase: 'authorize', records: [], fingerprint: 'absent', publicReady: false };
+  const absent: FrontendObservation = { phase: 'authorize', records: [], fingerprint: 'absent', publicReady: false };
+  if (auth === undefined && !prepareOnly) return absent;
+  const state = await engine.inspectState({ backend: gcpEngineBackend, state: context.state, auth: context.auth, configuration: { files: {}, resources: {} },
+    project: value => stateSchema.parse(value).values?.root_module.resources.filter(r => (r.address.endsWith('.https') || r.address.endsWith('.http_redirect')) && r.mode === 'managed')
+      .map(r => ({ address: r.address, tainted: r.tainted, id: r.values.id, native: r.values.forwarding_rule_id, dns: r.values.dns_resource_record })) ?? [] });
+  if (!state.ok) throw new Error(proofError);
+  if (prepareOnly) {
+    const prior = (context.environment.platformBindings.engine as { httpsFrontend?: FrontendReceipt } | undefined)?.httpsFrontend;
+    if (trafficHostname !== selected.hostname || getDnsOwnedDomain(context.environment, owner)
+      || (prior && (prior.dnsPublication !== 'unstarted' || prior.redirectHttpAttempted || prior.hostname !== selected.hostname
+        || prior.service !== selected.service || !isDeepStrictEqual(prior.zone, dnsZoneIdentity(selected.dns)) || prior.connectionScope !== selected.dns.connectionScope))
+      || (state.present && state.value.some(r => auth === undefined || r.address !== authorizationAddress))) throw new Error(privateConflict);
+    const existing = await Promise.all([google.read('certificates'), google.read('forwardingRules'), google.readRedirect('forwardingRules')]);
+    if (existing.some(resource => resource !== undefined)) throw new Error(privateConflict);
+  }
+  if (auth === undefined) return absent;
   const parsed = authSchema.safeParse(auth);
   if (!parsed.success || parsed.data.domain !== selected.hostname) throw new Error(proofError);
   if (!await google.matchesCertificateResource(parsed.data.name, authorizationPath)) throw new Error(proofError);
   const proof = parsed.data.dnsResourceRecord;
   const label = name(proof.name);
   if (!label.endsWith('.' + selected.hostname) || !/^_acme-challenge_[a-z0-9-]+\./.test(label) || !name(proof.data).endsWith('.authorize.certificatemanager.goog')) throw new Error(proofError);
-  const state = await engine.inspectState({ backend: gcpEngineBackend, state: context.state, auth: context.auth, configuration: { files: {}, resources: {} },
-    project: value => stateSchema.parse(value).values?.root_module.resources.filter(r => (r.address.endsWith('.https') || r.address.endsWith('.http_redirect')) && r.mode === 'managed')
-      .map(r => ({ address: r.address, tainted: r.tainted, id: r.values.id, native: r.values.forwarding_rule_id, dns: r.values.dns_resource_record })) ?? [] });
-  if (!state.ok || !state.present) throw new Error(proofError);
-  const saved = state.value.find(r => r.address === 'google_certificate_manager_dns_authorization.https');
+  if (!state.present) throw new Error(proofError);
+  const saved = state.value.find(r => r.address === authorizationAddress);
   const storedProof = z.array(dnsRecord).length(1).safeParse(saved?.dns);
   if (saved?.tainted || saved?.id !== authId || !storedProof.success || name(storedProof.data[0]!.name) !== label || name(storedProof.data[0]!.data) !== name(proof.data)) throw new Error(proofError);
   const records: DesiredDnsRecord[] = [{ key: 'certificate', purpose: 'verification', name: label, type: 'CNAME', values: [name(proof.data)], ttl: 300, proxied: false }];
   const stamp = [authId, label, name(proof.data)];
+  if (prepareOnly) return { phase: 'authorize', records, publicReady: false, fingerprint: fingerprint(stamp) };
   const cert = await google.read('certificates');
   const forward = await google.read('forwardingRules');
   const c = cert === undefined ? undefined : certSchema.parse(cert).managed;
@@ -222,7 +239,8 @@ export async function planGoogleHttpsRoute(ctx: CommandContext, params: EnginePl
   if (!selected && !prior) throw new Error('The retained Google HTTPS DNS has no matching original frontend ownership.');
   const engine = await openTofuEngine();
   if ('blocked' in engine) throw new Error(engine.blocked);
-  const observed = selected ? await observeGoogleHttps(context, selected, env.services[selected.service]!.healthCheckPath ?? '/', engine, undefined, staged) : undefined;
+  const observed = selected ? await observeGoogleHttps(context, selected, env.services[selected.service]!.healthCheckPath ?? '/', engine,
+    undefined, staged, env.services[selected.service]?.public === false) : undefined;
   if (observed?.phase === 'authorize') {
     if (domain) throw new Error('The previous certificate authorization disappeared while DNS was still held. Preserve existing traffic.');
     return { observed };
@@ -273,6 +291,7 @@ export async function checkGoogleHttpsDns(ctx: CommandContext, params: EnginePla
     if (getDnsOwnedDomain(context.environment, owner) !== descriptor.domain) throw new Error('The retired frontend DNS is no longer owned by this environment.');
     return;
   }
+  if (env.services[selected.service]?.public === false) throw new Error('A private service cannot publish Google frontend DNS.');
   if (selected.hostname !== descriptor.domain || !isDeepStrictEqual(dnsZoneIdentity(selected.dns), descriptor.zone)) throw new Error('The selected Google hostname or DNS zone changed.');
   const engine = await openTofuEngine();
   if ('blocked' in engine) throw new Error(engine.blocked);

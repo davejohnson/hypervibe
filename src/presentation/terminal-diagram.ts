@@ -2,7 +2,7 @@ import type { PlanReport, PlanReportAction } from '../domain/plan/plan-report.js
 import { environmentName } from '../domain/spec/environment-names.js';
 import { configuredWorkerMode } from '../domain/spec/worker-mode.js';
 import type { EnvironmentSpec, ProjectSpec } from '../domain/spec/spec.schema.js';
-import { environmentDomains } from '../domain/services/infrastructure-engine-selection.js';
+import { environmentHttpsRoutes } from '../domain/services/infrastructure-engine-selection.js';
 import { actionTitle, buildReportMap, isNamedResource, lanes as reportLanes, providerName } from './plan-report-map.js';
 
 export type NodeTone = 'ok' | 'warn' | 'err' | 'info' | 'replace' | 'muted' | 'default';
@@ -328,15 +328,12 @@ export function buildEnvironmentDiagramModel(
   const edges: DiagramEdge[] = [];
   const notices: DiagramModel['notices'] = [];
 
-  const routes = environmentDomains(env);
+  const routes = environmentHttpsRoutes(env);
   const edge = env.edgeDomain;
   if (edge && !routes.some(route => route.domain === edge.hostname)) {
     routes.push({ domain: edge.hostname, service: edge.service, dns: undefined });
   }
   const lb = env.googleHttpsLoadBalancer;
-  if (lb && !routes.some(route => route.domain === lb.hostname)) {
-    routes.push({ domain: lb.hostname, service: lb.service, dns: lb.dns });
-  }
 
   const serviceEntries = Object.entries(env.services);
   const serviceNameSet = new Set(serviceEntries.map(([name]) => name));

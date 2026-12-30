@@ -2801,14 +2801,15 @@ export const currentProjectSpecSchema = projectSpecFieldsSchema.superRefine((spe
         (name !== environmentName && (other.domain === hostname || other.domains?.some(alias => alias.domain === hostname)
           || other.edgeDomain?.hostname === hostname || other.googleHttpsLoadBalancer?.hostname === hostname))
         || (name === environmentName && other.domains?.some(alias => alias.domain === hostname
-          && (alias.service !== service || !isDeepStrictEqual(alias.dns, dns))))
-        || (name === environmentName && other.domain === hostname));
-      if (environment.hosting.provider !== 'cloudrun' || !web || web.public === false || web.workloadKind !== 'web'
+          && (web?.public === false || alias.service !== service || !isDeepStrictEqual(alias.dns, dns))))
+        || (name === environmentName && other.domain === hostname)
+        || (web?.public === false && other.domainRedirects?.some(redirect => redirect.to === hostname)));
+      if (environment.hosting.provider !== 'cloudrun' || !web || web.workloadKind !== 'web'
         || !dnsHostnameBelongsToZone(hostname, dns.zone.name) || dns.policy?.proxy === 'on' || conflict
         || dns.policy?.tls === 'disabled' || dns.policy?.exposure === 'private' || environment.domainProxy
         || environment.edgeDomain?.hostname === hostname) {
         ctx.addIssue({ code: 'custom', path: ['environments', environmentName, 'googleHttpsLoadBalancer'],
-          message: 'Choose one public Cloud Run service and its DNS-only hostname in the selected zone. The hostname can have only one Google frontend.' });
+          message: 'Choose one Cloud Run web service and its DNS-only hostname in the selected zone. Private services can only prepare certificate verification.' });
       }
     }
     if (environment.inboundTestEmail !== undefined) {

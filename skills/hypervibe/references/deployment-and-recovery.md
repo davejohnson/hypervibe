@@ -356,7 +356,7 @@ results for this move; offline tests are not proof of live compatibility.
 
 ## Opt in to a dedicated Google HTTPS load balancer
 
-For a public Cloud Run web service, `hv_spec` accepts an environment `googleHttpsLoadBalancer` and an optional app-wide
+For a Cloud Run web service, `hv_spec` accepts an environment `googleHttpsLoadBalancer` and an optional app-wide
 `googleRoutingBudgetUsd`.
 The frontend needs a hostname, logical service and an independently selected
 existing DNS zone. For example:
@@ -392,7 +392,16 @@ Use `hv_connections provider="cloudrun" action="prepare" frontendAccess="lifecyc
 with the selected project and environment to review the Google APIs and the
 deployment identity's project-scoped load-balancing and certificate permissions.
 Use the ordinary target infrastructure plan and apply steps. First Google supplies
-a per-project certificate DNS authorization. The saved DNS plan publishes it and
+a per-project certificate DNS authorization.
+
+With `public: false`, preparation stops at the authorization. Run `hv_plan` again
+after applying it. Give the current DNS administrator only the name, type and value
+in `customDomains[].verificationRecord`. Keep the existing traffic records and
+nameservers. This step does not issue a certificate, publish DNS, open a listener
+or grant public access. Keep existing public frontends in place during preparation.
+Changing the service to public requires a separate review and approval.
+
+For a public service, the saved DNS plan publishes the authorization and
 Hypervibe waits for public DNS and an issued certificate before preparing the paid
 listener. Traffic uses IPv4, HTTPS on port 443, and the declared regional Cloud
 Run backend. Set `redirectHttp: true` when existing HTTP links should redirect to
