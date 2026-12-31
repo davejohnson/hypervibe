@@ -408,7 +408,6 @@ export interface NativeCommitReleaseResult {
  * Hosting adapters handle deploying services to cloud platforms.
  */
 export interface IHostingAdapter {
-  readonly privateMigrationSourceInspection?: import('../plan/migration-version.contract.js').PrivateMigrationSourceInspection;
   readonly serviceVolumes?: import('./service-volume.port.js').IServiceVolumes;
   readonly name: string;
 

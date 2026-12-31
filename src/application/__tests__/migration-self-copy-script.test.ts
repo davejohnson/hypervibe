@@ -3,7 +3,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { databaseExportScript, databaseRestoreScript, databaseTransferScript, parseTransferResult } from '../migration-transfer-gcp.js';
+import { databaseTransferScript, parseTransferResult } from '../migration-transfer-gcp.js';
 
 // Cluster identifiers must stay strings: these adjacent valid uint64 values
 // become indistinguishable if a JavaScript Number is used to compare them.
@@ -166,55 +166,5 @@ describe('direct copy database identity boundary', () => {
     expectBlockedBeforeTargetWrites(execution);
     expect(execution.trace).toContain('dump');
     expect(execution.result).toMatchObject({ ok: false, error: expect.stringContaining('pg_dump exit 7') });
-  });
-});
-
-describe('private-network export source identity', () => {
-  it('carries the observed source identity with the successfully uploaded archive', () => {
-    const execution = execute(databaseExportScript());
-    expect(execution.status).toBe(0);
-    expect(execution.result).toMatchObject({ ok: true, sourceIdentity, source: { totalRows: '1' } });
-    expect(execution.trace).toContain('identity:source');
-    expect(execution.trace.indexOf('identity:source')).toBeLessThan(execution.trace.indexOf('dump'));
-    expect(execution.trace.indexOf('dump')).toBeLessThan(execution.trace.indexOf('upload'));
-  });
-
-  it.each(unknownIdentities)('does not export with $label', ({ identity, exit }) => {
-    const execution = execute(databaseExportScript(), { sourceIdentity: identity, sourceIdentityExit: exit });
-    expect(execution.status).toBe(0);
-    expect(execution.result).toEqual({ ok: false, error: expect.stringContaining('no data was replaced') });
-    expect(execution.trace).not.toContain('dump');
-    expect(execution.trace).not.toContain('upload');
-  });
-});
-
-describe('private-network restore database identity boundary', () => {
-  it('rejects the exported source identity when it is the actual target identity', () => {
-    const execution = execute(databaseRestoreScript(), { exportedSourceIdentity: sourceIdentity, targetIdentity: sourceIdentity });
-    expectBlockedBeforeTargetWrites(execution);
-    expect(execution.trace).toContain('identity:target');
-  });
-
-  it.each([
-    { label: 'missing', identity: undefined },
-    { label: 'empty', identity: '' },
-    { label: 'malformed', identity: 'not-a-database-identity' },
-  ])('rejects a $label exported source identity before ALTER, DROP or restore', ({ identity }) => {
-    expectBlockedBeforeTargetWrites(execute(databaseRestoreScript(), { exportedSourceIdentity: identity }));
-  });
-
-  it.each(unknownIdentities)('rejects target $label before ALTER, DROP or restore', ({ identity, exit }) => {
-    expectBlockedBeforeTargetWrites(execute(databaseRestoreScript(), {
-      exportedSourceIdentity: sourceIdentity, targetIdentity: identity, targetIdentityExit: exit,
-    }));
-  });
-
-  it('restores the archive only after establishing a different target identity', () => {
-    const execution = execute(databaseRestoreScript(), { exportedSourceIdentity: sourceIdentity });
-    expect(execution.status).toBe(0);
-    expect(execution.result).toMatchObject({ ok: true, target: { totalRows: '1' } });
-    expect(execution.trace).toContain('write:target');
-    expect(execution.trace).toContain('restore');
-    expect(execution.trace.indexOf('write:target')).toBeLessThan(execution.trace.indexOf('restore'));
   });
 });

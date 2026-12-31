@@ -1,4 +1,3 @@
-import { migrationVersionActionSchema } from './migration-version.contract.js';
 import { scheduleActivationActionMetadataSchema } from '../services/schedule-activation.service.js';
 import { INBOUND_SIGNING_KEY_OPERATION } from '../services/email-inbound-signing.service.js';
 import { DATABASE_SCOPE_BIND_OPERATION, isDatabaseScopeBindingAction } from '../services/database-scope-binding.service.js';
@@ -68,7 +67,6 @@ import {
 } from '../services/maintenance-plan.service.js';
 
 export type PlanMutationCapability =
-  | 'database.source-version'
   | 'database.scope.bind'
   | 'api.policy.accept'
   | 'hosting.volume.mutate'
@@ -406,7 +404,6 @@ export function resolvePlanActionAuthority(
   action: PlanAction
 ): PlanActionAuthority | null {
   if (action.type === 'noop') return null;
-  if (migrationVersionActionSchema.safeParse(action).success) return authority(action, 'database.source-version');
   if (!action.id.trim() || !action.resource.name.trim() || !action.resource.provider.trim()) {
     return null;
   }

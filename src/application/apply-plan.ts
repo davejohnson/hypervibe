@@ -6,8 +6,6 @@ import { billingReadAction } from '../domain/plan/billing-read.contract.js';
 import { reviewedDatabaseImport } from '../domain/plan/database-import.contract.js';
 import { browserApprovedRunActions } from './browser-approved-run.js';
 import { isDeepStrictEqual } from 'node:util';
-import { migrationVersionActionSchema } from '../domain/plan/migration-version.contract.js';
-import { applyMigrationSourceVersion } from './migration-version-inspection.js';
 import { applyScheduleActivation } from '../domain/services/schedule-activation.service.js';
 import { classifyPlanBlocks, type PlanBlock } from '../domain/plan/plan-block.js';
 import { applyApiPolicy, planApiPolicy } from '../domain/services/api-policy.js';
@@ -1099,15 +1097,6 @@ export async function executePlanApply(ctx: CommandContext, params: {
       : { kind: 'env_missing', envName };
   }
 
-  if (planScope === 'migration-source-version') {
-    const reviewed = migrationVersionActionSchema.safeParse(loaded.document.actions[0]);
-    if (!reviewed.success || !environment || params.alwaysRunBootstrap || loaded.run.projectId !== project.id || loaded.run.environmentId !== environment.id) {
-      return { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: 'railway', reason: 'The saved private version check belongs to a different environment or workflow.' }] };
-    }
-    const result = await executor.execute({ planRunId: planId, currentSpecRevision: params.specRevision, confirmActions: params.confirmActions,
-      handler: action => applyMigrationSourceVersion(ctx, { project, spec, source: environment, targetName: reviewed.data.metadata.targetEnvironment }, planId, action) });
-    return { kind: 'executed', envName, result, actionScopedWarnings: [] };
-  }
   if (secretsOnly && (!environment || loaded.run.projectId !== project.id || loaded.run.environmentId !== environment.id
     || envSpec.deploy?.strategy !== 'branch' || envSpec.deploy.trigger !== 'ci' || params.alwaysRunBootstrap)) {
     return { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: 'hypervibe',

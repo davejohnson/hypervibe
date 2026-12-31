@@ -1,28 +1,12 @@
 import { execFileSync, spawnSync } from 'child_process';
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
 import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { databaseCopyTools, databaseManifestScript, databaseRestoreScript, databaseTransferScript, manifestsMatch, parseTransferResult, storageCheckScript, storageTransferScript } from '../migration-transfer-gcp.js';
-import { railwayExportPrefix } from '../../domain/services/railway-export-prefix.js';
+import { databaseManifestScript, databaseTransferScript, manifestsMatch, parseTransferResult, storageCheckScript, storageTransferScript } from '../migration-transfer-gcp.js';
+import { signedObjectUrl } from '../../adapters/providers/gcp/gcp-data.client.js';
 import { transferPostgresDatabase } from '../../domain/services/postgres-transfer.service.js';
-import { POSTGRES_DATABASE_IDENTITY_SQL, PostgresDatabaseIdentityError } from '../../domain/services/postgres-database-identity.js';
+import { PostgresDatabaseIdentityError } from '../../domain/services/postgres-database-identity.js';
 import { initializeTestPostgres } from '../../test/postgres-fixture.js';
-
-describe('the PostgreSQL tools a copy runs with', () => {
-  it('export with the source server\'s version and restore with the target server\'s, never a fixed newer one', () => {
-    // The first live copy (2026-11-26) used version 18 tools on two version 16 servers; the restore's first statement was a setting 16 does not know.
-    expect(databaseCopyTools(16, 16)).toEqual({ exportImage: 'postgres:16-alpine', restoreImage: 'postgres:16-alpine' });
-    // Restore tools read a dump made by the same or an older version, so a newer target is fine.
-    expect(databaseCopyTools(15, 17)).toEqual({ exportImage: 'postgres:15-alpine', restoreImage: 'postgres:17-alpine' });
-  });
-  it('refuse in plain words when the source version is not known or the target is older than the source', () => {
-    expect(databaseCopyTools(undefined, 16)).toEqual({ problem: expect.stringMatching(/version of the source database is not known.*inspectSource=true/) });
-    expect(databaseCopyTools(16, undefined)).toEqual({ problem: expect.stringMatching(/version of the new database is not known/) });
-    expect(databaseCopyTools(17, 16)).toEqual({ problem: 'The source database runs PostgreSQL 17 and the new database PostgreSQL 16. A copy can only go to the same or a newer version; nothing was exported or changed.' });
-    for (const odd of [16.5, 0, -1, NaN, 99]) expect(databaseCopyTools(odd, 16)).toHaveProperty('problem');
-  });
-});
 
 describe('transfer scripts', () => {
   it('are valid POSIX shell', () => {
@@ -221,97 +205,12 @@ describe('copy check with table names no separator survives (live PostgreSQL, #8
   });
 });
 
-describe('private-network export and restore scripts (live PostgreSQL)', () => {
-  it('preserves the configured effective owner when replacing the target', () => {
-    const psql = (url: string, sql: string) => execFileSync(`${bin}/psql`, [url, '-XAt', '-v', 'ON_ERROR_STOP=1', '-c', sql], { encoding: 'utf8' });
-    const suffix = Date.now(), sourceDb = `hv_owner_src_${suffix}`, targetDb = `hv_owner_dst_${suffix}`;
-    const owner = `hv_app_owner_${suffix}`, login = `hv_app_login_${suffix}`;
-    const directory = mkdtempSync(path.join(tmpdir(), 'hv-owner-restore-'));
-    const url = (db: string) => admin!.replace(/\/[^/?]*(\?|$)/, `/${db}$1`);
-    psql(admin!, `CREATE ROLE ${owner}; CREATE ROLE ${login} LOGIN IN ROLE ${owner}; ALTER ROLE ${login} SET role = '${owner}';`);
-    psql(admin!, `CREATE DATABASE ${sourceDb}`);
-    // Engine bootstrap gives app_owner the database as well as public.
-    psql(admin!, `CREATE DATABASE ${targetDb} OWNER ${owner}`);
-    const target = new URL(url(targetDb)); target.username = login; target.password = '';
-    try {
-      psql(url(sourceDb), "CREATE TABLE sentinel(value text); INSERT INTO sentinel VALUES ('copied');");
-      psql(url(targetDb), `ALTER SCHEMA public OWNER TO ${owner};`);
-      psql(target.toString(), 'CREATE TABLE stale(id int);');
-      const dump = path.join(directory, 'dump');
-      execFileSync(`${bin}/pg_dump`, ['--format=custom', '--no-owner', '--no-privileges', '-f', dump, url(sourceDb)]);
-      const restored = spawnSync('bash', ['-c', databaseRestoreScript().replaceAll('/tmp/', directory + '/')], { encoding: 'utf8', env: {
-        PATH: `${bin}:/usr/bin:/bin`, DATABASE_URL: target.toString(), DUMP_URL: new URL('file://' + dump).toString(),
-        SOURCE_DATABASE_IDENTITY: psql(url(sourceDb), POSTGRES_DATABASE_IDENTITY_SQL).trim(),
-      } });
-      expect(restored.status, restored.stdout + restored.stderr + (restored.status ? readFileSync(path.join(directory, 'identity-guard.log'), 'utf8') : '')).toBe(0);
-      expect(psql(target.toString(), 'SELECT value FROM sentinel').trim()).toBe('copied');
-      expect(psql(target.toString(), "SELECT to_regclass('public.stale') IS NULL").trim()).toBe('t');
-      expect(psql(target.toString(), "SELECT pg_get_userbyid(nspowner) FROM pg_namespace WHERE nspname='public'").trim()).toBe(owner);
-    } finally {
-      psql(admin!, `DROP DATABASE IF EXISTS ${sourceDb}`);
-      psql(admin!, `DROP DATABASE IF EXISTS ${targetDb}`);
-      psql(admin!, `DROP ROLE ${login}; DROP ROLE ${owner};`);
-      rmSync(directory, { recursive: true, force: true });
-    }
-  });
-
-  it('export uploads a dump through a URL; restore replaces the target with matching counts', async () => {
-    const http = await import('http');
-    const { databaseExportScript, databaseRestoreScript, parseTransferResult } = await import('../migration-transfer-gcp.js');
-    const { execFile } = await import('child_process');
-    const run = (script: string, env: Record<string, string>) => new Promise<string>((resolve, reject) =>
-      execFile('bash', ['-c', isolatedScript(script)], { env: { PATH: `${bin}:/usr/bin:/bin`, ...env }, maxBuffer: 1 << 24 }, (error, stdout, stderr) => error ? reject(new Error(stderr || error.message)) : resolve(stdout)));
-    let stored: Buffer | undefined;
-    const server = http.createServer((request, response) => {
-      if (request.method === 'PUT') {
-        const chunks: Buffer[] = [];
-        request.on('data', (chunk: Buffer) => chunks.push(chunk));
-        request.on('end', () => { stored = Buffer.concat(chunks); response.writeHead(200).end(); });
-      } else if (request.method === 'GET' && stored) response.writeHead(200).end(stored);
-      else response.writeHead(404).end();
-    });
-    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
-    const base = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
-    const psql = (url: string, sql: string) => execFileSync(`${bin}/psql`, [url, '-v', 'ON_ERROR_STOP=1', '-qAt', '-c', sql], { encoding: 'utf8' });
-    const suffix = Date.now();
-    const owner = `hv_export_owner_${suffix}`;
-    const url = (db: string) => { const value = new URL(admin!.replace(/\/[^/?]*(\?|$)/, `/${db}$1`)); value.username = owner; value.password = ''; return value.toString(); };
-    psql(admin!, `CREATE ROLE ${owner} LOGIN`);
-    psql(admin!, `CREATE DATABASE hv_esrc_${suffix} OWNER ${owner}`);
-    psql(admin!, `CREATE DATABASE hv_edst_${suffix} OWNER ${owner}`);
-    try {
-      psql(url(`hv_esrc_${suffix}`), 'CREATE TABLE "Invoices" (id serial PRIMARY KEY, total numeric); INSERT INTO "Invoices" (total) SELECT g FROM generate_series(1, 42) g;');
-      psql(url(`hv_edst_${suffix}`), 'CREATE TABLE stale (id int);');
-      const exported = parseTransferResult(await run(databaseExportScript(), { SOURCE_DATABASE_URL: url(`hv_esrc_${suffix}`), UPLOAD_URL: `${base}/upload` })) as any;
-      expect(exported).toMatchObject({ ok: true, source: { tables: { 'public."Invoices"': expect.stringMatching(/^42:\d+$/) }, totalRows: '42' } });
-      expect(stored?.length).toBeGreaterThan(0);
-      const rejected = spawnSync('bash', ['-c', isolatedScript(databaseRestoreScript())], { encoding: 'utf8', env: {
-        PATH: `${bin}:/usr/bin:/bin`, DATABASE_URL: url(`hv_esrc_${suffix}`),
-        DUMP_URL: `${base}/dump`, SOURCE_DATABASE_IDENTITY: exported.sourceIdentity,
-      } });
-      expect(rejected.status, rejected.stderr).toBe(0);
-      expect(parseTransferResult(rejected.stdout)).toMatchObject({ ok: false, error: expect.stringContaining('same database') });
-      expect(psql(url(`hv_esrc_${suffix}`), 'SELECT count(*) FROM "Invoices"').trim()).toBe('42');
-      const restored = parseTransferResult(await run(databaseRestoreScript(), { DATABASE_URL: url(`hv_edst_${suffix}`), DUMP_URL: `${base}/dump`, SOURCE_DATABASE_IDENTITY: exported.sourceIdentity })) as any;
-      expect(restored).toMatchObject({ ok: true, target: { tables: { 'public."Invoices"': expect.stringMatching(/^42:\d+$/) } } });
-      expect(manifestsMatch(exported.source, restored.target)).toEqual({ match: true, differences: [] });
-      expect(psql(url(`hv_edst_${suffix}`), "SELECT count(*) FROM information_schema.tables WHERE table_name = 'stale'").trim()).toBe('0');
-    } finally {
-      server.close();
-      psql(admin!, `DROP DATABASE IF EXISTS hv_esrc_${suffix}`);
-      psql(admin!, `DROP DATABASE IF EXISTS hv_edst_${suffix}`);
-      psql(admin!, `DROP ROLE ${owner}`);
-    }
-  });
-});
-
 describe('signed object URLs', () => {
   it('produce a GOOG4 V4 URL for exactly one object and method', async () => {
-    const { signedObjectUrl } = await import('../migration-transfer-gcp.js');
     const { generateKeyPairSync, createVerify } = await import('crypto');
     const { privateKey, publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
     const url = new URL(signedObjectUrl({ clientEmail: 'deploy@p.iam.gserviceaccount.com', privateKey: privateKey.export({ type: 'pkcs8', format: 'pem' }).toString(),
-      bucket: 'b', object: railwayExportPrefix('production-gcp') + 'db 1.dump', method: 'PUT', expiresSeconds: 3600, now: new Date('2026-11-07T00:00:00Z') }));
+      bucket: 'b', object: 'migrations/production-gcp/db 1.dump', method: 'PUT', expiresSeconds: 3600, now: new Date('2026-11-07T00:00:00Z') }));
     expect(url.pathname).toBe('/b/migrations/production-gcp/db%201.dump');
     expect(url.searchParams.get('X-Goog-Expires')).toBe('3600');
     expect(url.searchParams.get('X-Goog-Credential')).toBe('deploy@p.iam.gserviceaccount.com/20261107/auto/storage/goog4_request');

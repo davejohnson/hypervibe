@@ -31,7 +31,6 @@ import { planNoticeSchema } from './plan-notices.js';
 import { validBucketBackupActions } from './bucket-backup-plan.contract.js';
 import { handoffReviewSchema, handoffSteps } from './domain-handoff.js';
 import { resolvePlanActionAuthority } from './action-authority.js';
-import { migrationVersionActionSchema } from './migration-version.contract.js';
 import { requiresActionConfirmation, type PlanAction } from './plan.types.js';
 import { isManagedCiCredentialAction } from './plan-stage.js';
 import { isScopedSecretAction } from './scoped-secrets.js';
@@ -272,7 +271,6 @@ export const planRunDocumentSchema = z.object({
     'hosting-bindings',
     'service-volumes',
     'database-bindings',
-    'migration-source-version',
     'spend',
     'database-import',
     'recaptcha',
@@ -464,17 +462,6 @@ export const planRunDocumentSchema = z.object({
   }
   if (bucketBackup !== undefined || document.actions.some(action => action.id.startsWith('bucket-backup:'))) {
     ctx.addIssue({ code: 'custom', message: 'Bucket backups require a separate backup plan.' });
-  }
-  if (document.scope === 'migration-source-version') {
-    const fields = ['kind', 'productionSource', 'scope', 'environmentName', 'specRevision', 'observedFingerprint', 'actions', 'reviewBlockers'];
-    if (Object.keys(document).some(key => !fields.includes(key)) || document.observedFingerprint !== null
-      || document.actions.length !== 1 || !migrationVersionActionSchema.safeParse(document.actions[0]).success) {
-      ctx.addIssue({ code: 'custom', message: 'A source version plan must contain only its exact reviewed inspection.' });
-    }
-    return;
-  }
-  if (document.actions.some(action => action.metadata?.operation === 'migrationSourceVersion')) {
-    ctx.addIssue({ code: 'custom', message: 'Private source version inspection requires its own plan.' });
   }
   if (document.scope === 'domain-adoption') {
     const [action] = document.actions;

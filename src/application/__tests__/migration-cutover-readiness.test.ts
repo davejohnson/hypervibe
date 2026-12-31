@@ -20,10 +20,6 @@ import {
   registerCloudflarePluginForTest,
   unregisterCloudflarePluginForTest,
 } from '../../test/cloudflare-plugin-fixture.js';
-import {
-  registerSendGridPluginForTest,
-  unregisterSendGridPluginForTest,
-} from '../../test/sendgrid-plugin-fixture.js';
 
 let directory: string;
 beforeEach(async () => {
@@ -31,11 +27,9 @@ beforeEach(async () => {
   SqliteAdapter.resetInstance();
   SqliteAdapter.getInstance(path.join(directory, 'state.db')).migrate();
   await registerCloudflarePluginForTest();
-  await registerSendGridPluginForTest();
 });
 afterEach(() => {
   unregisterCloudflarePluginForTest();
-  unregisterSendGridPluginForTest();
   vi.restoreAllMocks();
   SqliteAdapter.resetInstance();
   rmSync(directory, { recursive: true, force: true });
@@ -58,8 +52,8 @@ function fixture(sourceSettings = {}, targetSettings = {}) {
   } } });
   const store = new SpecStore();
   store.replace(project, { version: 1, project: project.name, gitRemoteUrl: 'https://github.com/example/fixture.git', environments: {
-    staging: { hosting: { provider: 'railway' }, services: web, deploy: { strategy: 'branch', trigger: 'ci' } },
-    production: { hosting: { provider: 'railway' }, services: web, domain, ...sourceSettings },
+    staging: { hosting: { provider: 'cloudrun' }, services: web, deploy: { strategy: 'branch', trigger: 'ci' } },
+    production: { hosting: { provider: 'cloudrun' }, services: web, domain, ...sourceSettings },
     gcp: { hosting: { provider: 'cloudrun' }, services: web, ...targetSettings },
   } });
   vi.spyOn(launch, 'launchEnvironment').mockImplementation(async (_ctx, params) => params.stopAfter
@@ -76,119 +70,10 @@ function fixture(sourceSettings = {}, targetSettings = {}) {
 }
 
 const domainProof: Partial<PlanAction> = { id: 'domain:' + domain, type: 'noop', verified: true,
-  resource: { kind: 'domain', name: domain, provider: 'railway' } };
+  resource: { kind: 'domain', name: domain, provider: 'cloudrun' } };
 const routeProof: Partial<PlanAction> = { id: 'maintenance:production:traffic', type: 'noop', verified: true,
   resource: { kind: 'maintenance', name: domain, provider: 'cloudflare' },
   metadata: { hostname: domain, targetEnvironment: 'gcp', targetService: 'web', operation: 'maintenanceEdgeRoute' } };
-
-const mailbox = 'mail.app.example.com';
-const testMailbox = 'signup-tests.app.example.com';
-const inbound = { hostname: mailbox, service: 'web', path: '/receive' };
-const railway = 'https://source-web.up.railway.app';
-const nativeGoogle = 'https://target-web-uc.a.run.app';
-
-function inboundFixture(settings: { declared?: boolean; forwarded?: boolean; data?: boolean; separateService?: boolean } = {}) {
-  const receiver = { ...inbound, service: settings.separateService ? 'parser' : 'web' };
-  const workloads = settings.separateService ? { services: { ...web, parser: { workloadKind: 'web', public: true } } } : {};
-  const f = fixture({ ...workloads, ...(settings.data && { database: { provider: 'railway' } }),
-    domainProxy: true, dns: { provider: 'cloudflare', zone: { id: 'z', name: domain, accountId: 'account' } }, email: { enabled: true,
-    ...(settings.declared !== false && { inbound: receiver }) }, ...(settings.forwarded && desiredRoute) },
-  { ...workloads, ...(settings.separateService && { domainService: 'web', domain: 'target.example.com' }), ...(settings.data && { database: { provider: 'cloudsql' } }) });
-  const source = f.ctx.repos.environments.findByProjectAndName(f.project.id, 'production')!;
-  f.ctx.repos.environments.updatePlatformBindings(source.id, { services: { web: { serviceId: 'src', url: railway } },
-    email: { inbound: { ...receiver, url: railway + inbound.path } } });
-  const connection = f.ctx.repos.connections.create({ provider: 'sendgrid',
-    credentialsEncrypted: f.ctx.secretStore.encryptObject({ apiKey: 'synthetic-key' }) });
-  f.ctx.repos.connections.updateStatus(connection.id, 'verified');
-  const sender = { url: railway + inbound.path, hostname: mailbox, status: 200 };
-  // Synthetic transport reconstructed from SendGrid's exact-hostname GET contract.
-  const requests: string[] = [];
-  vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
-    const request = new Request(input, init);
-    requests.push(request.method + ' ' + request.url);
-    if (request.method !== 'GET' || request.url !== 'https://api.sendgrid.com/v3/user/webhooks/parse/settings/' + mailbox)
-      throw new Error('Unexpected provider request');
-    return Response.json({ hostname: sender.hostname, url: sender.url, spam_check: true, send_raw: false }, { status: sender.status });
-  });
-  vi.spyOn(domainTarget, 'observeEngineDomainOrigin').mockImplementation(async (_project, _env, _spec, _host, service) => ({
-    state: 'ready', target: { origin: service === 'parser' ? 'https://parser-uc.a.run.app' : nativeGoogle, targetFingerprint: 'synthetic-target' } }));
-  f.actions(domainProof, ...(settings.forwarded ? [routeProof] : []));
-  return { ...f, sender, requests };
-}
-
-it.each([{ declared: true, confirmCutover: false }, { declared: true, confirmCutover: true }, { declared: false, confirmCutover: true }])(
-  'protects mail to the original hostname before pause (declared $declared, confirm $confirmCutover)', async ({ declared, confirmCutover }) => {
-    const f = inboundFixture({ declared });
-    const before = f.spec();
-    const result = await f.migrate({ cutover: true, confirmCutover });
-    expect(result).toMatchObject({ status: 'blocked', message: expect.stringContaining(mailbox) });
-    expect(result).toMatchObject({ message: expect.stringMatching(/Railway/) });
-    expect(f.spec()).toEqual(before);
-    expect(f.apply).not.toHaveBeenCalled();
-    expect(f.requests).toEqual(['GET https://api.sendgrid.com/v3/user/webhooks/parse/settings/' + mailbox]);
-  });
-
-it('rechecks the actual sender on confirmation after a valid preview and recognizes a repaired route', async () => {
-  const f = inboundFixture();
-  const before = f.spec();
-  for (const origin of ['https://' + domain, nativeGoogle]) {
-    f.sender.url = origin + inbound.path;
-    const reviewed = await f.migrate({ cutover: true });
-    expect(reviewed).toMatchObject({ status: 'needs_cutover_approval', steps: expect.arrayContaining([expect.stringContaining(mailbox)]) });
-    f.sender.url = railway + inbound.path;
-    expect(await f.migrate({ cutover: true, confirmCutover: true })).toMatchObject({ status: 'blocked', message: expect.stringContaining(mailbox) });
-    expect(f.spec()).toEqual(before);
-    expect(f.apply).not.toHaveBeenCalled();
-  }
-});
-
-it.each([{ status: 403 }, { status: 404 }, { hostname: testMailbox }, { url: nativeGoogle + '/different?private=private-test' }])(
-  'keeps the source on an unreadable or different inbound route %#', async change => {
-    const f = inboundFixture();
-    Object.assign(f.sender, change);
-    const result = await f.migrate({ cutover: true });
-    expect(result).toMatchObject({ status: 'blocked', message: expect.stringContaining(mailbox) });
-    expect(JSON.stringify(result)).not.toMatch(/private-test|synthetic-key/);
-  });
-
-it('preserves an already forwarding web route and reports the unresolved mail handoff on resume', async () => {
-  const f = inboundFixture({ forwarded: true });
-  const before = f.spec();
-  const result = await f.migrate({ cutover: true, confirmCutover: true });
-  expect(result).toMatchObject({ status: 'blocked', message: expect.stringContaining(mailbox) });
-  expect(result).toMatchObject({ message: expect.stringMatching(/already forwards/) });
-  expect(f.spec()).toEqual(before);
-  expect(f.apply).not.toHaveBeenCalled();
-});
-
-it('reports the mail left on the source after a hostname handoff has started', async () => {
-  const f = inboundFixture();
-  f.ctx.repos.environments.updatePlatformBindings(f.target.id, { domainHandoffIncoming: { hostname: domain } });
-  expect(await f.migrate({ cutover: true })).toMatchObject({ status: 'blocked', message: expect.stringContaining(mailbox) });
-  expect(f.apply).not.toHaveBeenCalled();
-});
-
-it('prevents restoring over mail already accepted on Google', async () => {
-  const f = inboundFixture({ data: true });
-  f.sender.url = nativeGoogle + inbound.path;
-  const before = f.spec();
-  expect(await f.migrate({ cutover: true, confirmCutover: true })).toMatchObject({
-    status: 'blocked', message: expect.stringMatching(/writes|messages.*copy|copy.*messages/) });
-  expect(f.spec()).toEqual(before);
-  expect(f.apply).not.toHaveBeenCalled();
-  f.sender.url = 'https://' + domain + inbound.path;
-  expect(await f.migrate({ cutover: true })).toMatchObject({ status: 'needs_cutover_approval' });
-});
-
-it('distinguishes the mail receiver from the public website', async () => {
-  const f = inboundFixture({ separateService: true });
-  for (const origin of ['https://' + domain, nativeGoogle]) {
-    f.sender.url = origin + inbound.path;
-    expect(await f.migrate({ cutover: true })).toMatchObject({ status: 'blocked', message: expect.stringContaining(mailbox) });
-  }
-  f.sender.url = 'https://parser-uc.a.run.app' + inbound.path;
-  expect(await f.migrate({ cutover: true })).toMatchObject({ status: 'needs_cutover_approval' });
-});
 
 it('keeps outbound-only email outside the inbound handoff', async () => {
   const f = fixture({ email: { enabled: true } });
@@ -200,8 +85,8 @@ it('keeps outbound-only email outside the inbound handoff', async () => {
   expect(fetch).not.toHaveBeenCalled();
 });
 
-const dailyDatabase = { backups: { mode: 'daily' }, database: { provider: 'railway' } };
-it('offers cutover from daily Railway backups without requiring Cloud SQL backups', async () => {
+const dailyDatabase = { backups: { mode: 'daily' }, database: { provider: 'cloudsql' } };
+it('offers cutover from daily backups without requiring Cloud SQL backups', async () => {
   const f = fixture(dailyDatabase, { database: { provider: 'cloudsql' } });
   f.actions(domainProof);
   expect(await f.migrate({ cutover: true })).toMatchObject({ status: 'needs_cutover_approval', domain });

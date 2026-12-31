@@ -29,8 +29,3 @@ import './devops-providers.js';
 
 // Secret manager providers
 import '../adapters/providers/secretmanagers/aws-secrets.adapter.js';
-
-import { registerProviderImport } from './import-provider.js';
-import { importRailwayProvider } from './provider-imports/railway.js';
-
-registerProviderImport('railway', importRailwayProvider);

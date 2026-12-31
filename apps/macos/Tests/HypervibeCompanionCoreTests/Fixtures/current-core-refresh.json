@@ -195,7 +195,6 @@
                     "railway"
                   ]
                 },
-                "privateMigrationSourceInspection": "railway-postgres-ssh",
                 "serviceVolumes": {
                   "workloadKinds": [
                     "web"
@@ -568,7 +567,6 @@
                     "railway"
                   ]
                 },
-                "privateMigrationSourceInspection": "railway-postgres-ssh",
                 "serviceVolumes": {
                   "workloadKinds": [
                     "web"
@@ -1725,7 +1723,6 @@
                     "railway"
                   ]
                 },
-                "privateMigrationSourceInspection": "railway-postgres-ssh",
                 "serviceVolumes": {
                   "workloadKinds": [
                     "web"
@@ -2098,7 +2095,6 @@
                     "railway"
                   ]
                 },
-                "privateMigrationSourceInspection": "railway-postgres-ssh",
                 "serviceVolumes": {
                   "workloadKinds": [
                     "web"

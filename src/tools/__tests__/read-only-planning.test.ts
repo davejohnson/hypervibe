@@ -59,7 +59,6 @@ function fixture() {
 const previews = [
   ['plan', 'hv_plan', { env: 'staging' }],
   ['migrate', 'hv_migrate', { from: 'staging', to: 'candidate' }],
-  ['inspectSource', 'hv_migrate', { from: 'staging', to: 'candidate', inspectSource: true }],
 ] as const;
 
 it.each(previews.flatMap(([label, command, input]) => ['settings', 'bindings'].map(change => ({ label, command, input, change }))))

@@ -16,12 +16,12 @@ import { projectField } from './schemas.js';
 export function registerHvMigrateTools(commands: CommandRegistrar, ctx: CommandContext): void {
   commands.register(
     'hv_migrate',
-    'Guide a migration between named environments or inspect a private PostgreSQL source (inspectSource=true). New destinations default to Google Cloud (existing AWS supports settings only; Azure unavailable). The source keeps serving during preparation; temporary transfer secrets in the target project are deleted after copying. Use copyOnly="preview" for a data-only rehearsal/refresh, verifyOnly to compare data, or cutover to review moving traffic. Resume pending work with the same planId.',
+    'Guide a migration between named environments. New destinations default to Google Cloud (existing AWS supports settings only; Azure unavailable). The source keeps serving during preparation; temporary transfer secrets in the target project are deleted after copying. Use copyOnly="preview" for a data-only rehearsal/refresh, verifyOnly to compare data, or cutover to review moving traffic. Resume pending work with the same planId.',
     {
       project: projectField,
       retirementStatus: z.boolean().optional().describe('Read the dependencies that still need the source. Use only with project, from and to.'),
       from: z.string().min(1).describe('Source environment name, for example "staging".'),
-      to: z.string().min(1).describe('Destination environment name. Source inspection binds its receipt to this name and does not access or create the destination.'),
+      to: z.string().min(1).describe('Destination environment name.'),
       gcpProjectId: z.string().regex(GCP_PROJECT_ID_PATTERN).optional().describe('Google Cloud project ID for a new target environment. Saved on the target for subsequent calls. Omit to use the repository connection.'),
       region: z.string().min(1).optional().describe('Google Cloud region for a new target (default us-central1).'),
       domain: z.string().min(1).optional().describe('Hostname for the new target, for example gcp.example.com.'),
@@ -33,7 +33,6 @@ export function registerHvMigrateTools(commands: CommandRegistrar, ctx: CommandC
       confirmActions: z.array(z.string().min(1)).optional(),
       confirmRelease: z.string().min(1).optional().describe('Exact release returned by needs_release_approval for a target with no new data to copy.'),
       confirmSetup: z.string().min(1).optional().describe('Exact change returned by needs_setup_approval. Saves only the reviewed target setup.'),
-      inspectSource: z.boolean().optional().describe('Review one query of the running PostgreSQL version, user-table count and estimated live rows through the source provider’s private connection. Works with any named destination, including one that has not been created.'),
       importSecrets: z.boolean().optional().describe('true only after the user approved copying the listed runtime settings.'),
       copyOnly: z.union([z.literal('preview'), z.string().regex(/^[a-f0-9]{64}$/)]).optional().describe('Copy and verify data in an existing Google Cloud destination without importing settings, releasing code or moving traffic. Use "preview" first, then the returned confirmCopyOnly after approval. Pass only project, from and to alongside it.'),
       copyData: z.boolean().optional().describe('Approve replacing data as part of a full migration that also releases the app. For data alone use copyOnly.'),
@@ -109,8 +108,6 @@ export function registerHvMigrateTools(commands: CommandRegistrar, ctx: CommandC
           return commandSuccess(result, ask('Ask which billing account should pay for the new environment, then call again with billingAccountName. Billing selection does not approve infrastructure or permissions; review the saved plan at needs_access.'));
         case 'needs_access':
           return commandSuccess(result, ask(result.confirmationHint ?? `Explain this Google Cloud access, then call again with approveAccess including "${result.accessId}".`));
-        case 'source_inspected':
-          return commandSuccess(result, { warnings });
         case 'needs_confirmation':
           return commandSuccess(result, ask(`Show the changes and any meaningful monthly spend (skip asking separately about pennies or sub-dollar plumbing), then call again with planId ${JSON.stringify(result.planId)} and confirmActions ${JSON.stringify(result.confirmActions)}.`));
         case 'needs_connection':

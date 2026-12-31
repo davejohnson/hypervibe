@@ -28,10 +28,7 @@ import type { Environment } from '../../../domain/entities/environment.entity.js
 import type { Service } from '../../../domain/entities/service.entity.js';
 import type { IServiceVolumes, ServiceVolumeTarget, ServiceVolumeObservation } from '../../../domain/ports/service-volume.port.js';
 import { railwayDeployedConfiguration } from './railway-runtime-configuration.js';
-import { railwayInspectionProgramHash } from './railway-version-program.js';
-import { createRailwayVersionInspection } from './railway-version-inspection.js';
-import { createRailwayRuntimeEvidence, railwaySshCredentialsForProject, railwaySshProjectAllowed, readRailwayServerVersion, trustedRailwaySshCredentials } from './railway-runtime-evidence.js';
-import type { MigrationInspectionAccess } from '../../../domain/plan/migration-version.contract.js';
+import { createRailwayRuntimeEvidence, trustedRailwaySshCredentials } from './railway-runtime-evidence.js';
 import { railwayReplicaConfiguration } from './railway-replica-configuration.js';
 import {
   createHostingServiceCreateRecovery,
@@ -282,14 +279,6 @@ export class RailwayAdapter implements
   IProviderBuildLogsAdapter,
   IProviderEnvironmentVariablesAdapter {
   readonly name = 'railway';
-  readonly privateMigrationSourceInspection = {
-    programHash: railwayInspectionProgramHash,
-    ...createRailwayVersionInspection(() => this.client, target => this.resolveBackupVolume(target),
-      source => readRailwayServerVersion(source, this.credentials)),
-    hasTrustedAccess: async (projectId: string, purpose: MigrationInspectionAccess) => purpose === 'reuse-receipt'
-      ? railwaySshProjectAllowed(this.credentials, projectId)
-      : Boolean(await railwaySshCredentialsForProject(this.credentials, projectId)),
-  };
   readonly railwayRuntimeEvidence = createRailwayRuntimeEvidence(() => this.client, () => this.credentials);
 
   readonly capabilities: ProviderCapabilities = {
@@ -7916,7 +7905,6 @@ providerRegistry.register({
       hosting: { workloadKinds: ['web', 'worker', 'cron'], customDomains: 'managed', customDomainRetarget: 'managed', maintenance: 'managed', teardownBoundary: 'environment',
         environmentTasks: { variableMode: 'references', execution: 'temporary-workload', status: 'ready-for-live' },
         recoveryTasks: { variableMode: 'references', execution: 'temporary-workload', status: 'ready-for-live', databaseProviders: ['railway'] },
-        privateMigrationSourceInspection: 'railway-postgres-ssh',
         serviceVolumes: { workloadKinds: ['web'], retention: 'retain-only' } },
       databaseEngines: ['postgres'],
       databaseTeardownVolume: true,
@@ -7978,7 +7966,6 @@ providerRegistry.register({
     },
     inspect: (adapter, request) => inspectRailwayResources(adapter as RailwayAdapter, request),
   },
-  adoption: { project: true },
   databaseRuntime: {
     project: projectRailwayDatabaseRuntime,
   },

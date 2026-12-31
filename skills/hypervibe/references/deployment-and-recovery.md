@@ -636,12 +636,6 @@ for a private temporary copy of the backup.
 Use `hv_migrate` to move an app's data and settings between environments; it
 needs no separate transfer-access preparation.
 
-- **Inspecting a private Railway PostgreSQL source:** Call `hv_migrate` with
-  `inspectSource=true` (requires pre-registered SSH identity and trusted host
-  keys) to review one query returning PostgreSQL version, user-table count, and
-  estimated live rows. Works with any destination name, even undeclared. If the
-  source spec already records `database.version`, `hv_migrate` uses it directly
-  without SSH inspection.
 - **Target support:** New destinations default to OpenTofu-managed Google Cloud.
   At `needs_setup_approval`, show the target/version changes and confirm with
   `confirmSetup`. Empty first releases ask for `confirmRelease`. Existing AWS
@@ -652,11 +646,9 @@ needs no separate transfer-access preparation.
   live-verified; say so before relying on them. Before asking approval to copy,
   disclose in plain words that while the copy job runs, source access is held in
   a temporary secret in the target GCP project (which the app there could read)
-  and deleted when the job ends. Fresh post-copy comparison (`verifyOnly`) of a
-  private Railway database is refused; the copy's own check is its proof. Copy
-  and verification read objects across providers and can incur transfer charges.
-  A prior file receipt without byte verification needs a reviewed refresh before
-  release or cutover.
+  and deleted when the job ends. Copy and verification read objects across
+  providers and can incur transfer charges. A prior file receipt without byte
+  verification needs a reviewed refresh before release or cutover.
 - **Data-only rehearsal / refresh:** Use `hv_migrate` with `from`, `to`, and
   `copyOnly="preview"` on an existing Google Cloud destination. Review database,
   buckets, replacement, temporary access, and costs, then pass `confirmCopyOnly`.

@@ -5,8 +5,6 @@ import { isAbsolute } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { gql, type GraphQLClient } from 'graphql-request';
 import { z } from 'zod';
-import { MigrationInspectionError, migrationSourceInventorySchema, type MigrationSourceInventory, type MigrationVersionSource } from '../../../domain/plan/migration-version.contract.js';
-import { versionProgram } from './railway-version-program.js';
 
 const POSTGRES_AUTHENTICATION_PROGRAM_SOURCE = String.raw`
 async function authenticatePostgresUrls(values, authentication) {
@@ -122,24 +120,7 @@ export async function railwaySshCredentialsForProject(credentials: RailwayRuntim
   if (railwaySshProjectAllowed(credentials, projectId)) return trustedRailwaySshCredentials(credentials);
 }
 
-// These lines can include remote output. They only select fixed advice after
-// a failed session and never establish trust, successful access or a receipt.
-function sshFailure(instanceId: string, diagnostic: string | undefined, output: string): MigrationInspectionError['reason'] {
-  if (diagnostic === undefined) return 'ssh';
-  const lines = diagnostic.split(/\r?\n/);
-  if (lines.includes('Host key verification failed.')) return 'hostKey';
-  if (lines.some(line => line.startsWith('sign_and_send_pubkey: signing failed') && line.endsWith('agent refused operation'))) return 'agent';
-  if (lines.includes(`${instanceId}@ssh.railway.com: Permission denied (publickey).`)) return 'authentication';
-  const missingTarget = `No target found for '${instanceId}'`;
-  if (lines.includes(missingTarget) || output.trim() === missingTarget) return 'target';
-  if (lines.some(line => line.startsWith('ssh: connect to host ssh.railway.com port 22: ')
-    || line.startsWith('ssh: Could not resolve hostname ssh.railway.com: ')
-    || line === 'Connection timed out during banner exchange')) return 'network';
-  return 'ssh';
-}
-
-async function executeRailwayEvidence(instanceId: string, credentials: RailwaySshFiles, input: string,
-  interpreter: 'runtime-node' | 'database-sh' = 'runtime-node'): Promise<unknown> {
+async function executeRailwayEvidence(instanceId: string, credentials: RailwaySshFiles, input: string): Promise<unknown> {
   // No user ssh config, forwarding, prompts, host-key writes or implicit key
   // discovery. CLI source documents exact deployment-instance SSH usernames.
   const quotedHosts = `"${credentials.sshKnownHostsFile.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
@@ -147,56 +128,30 @@ async function executeRailwayEvidence(instanceId: string, credentials: RailwaySs
     '-o', 'UpdateHostKeys=no', '-o', 'IdentitiesOnly=yes', '-o', 'ForwardAgent=no', '-o', 'ClearAllForwardings=yes',
     '-o', 'RequestTTY=no', '-o', 'PermitLocalCommand=no', '-o', 'ConnectTimeout=5', '-o', 'ConnectionAttempts=1',
     '-o', 'LogLevel=ERROR', '-o', `UserKnownHostsFile=${quotedHosts}`, '-o', 'GlobalKnownHostsFile=/dev/null',
-    '-i', credentials.sshIdentityFile, `${instanceId}@ssh.railway.com`,
-    interpreter === 'runtime-node' ? runtimeCommand : '/bin/sh -s'];
-  return new Promise((resolve, reject) => {
+    '-i', credentials.sshIdentityFile, `${instanceId}@ssh.railway.com`, runtimeCommand];
+  return new Promise(resolve => {
     let output = '';
-    let failure: MigrationInspectionError['reason'] | undefined;
-    const child = interpreter === 'database-sh'
-      ? childProcess.spawn('/usr/bin/ssh', args, { stdio: ['pipe', 'pipe', 'pipe'], shell: false })
-      : childProcess.spawn('/usr/bin/ssh', args, { stdio: ['pipe', 'pipe', 'ignore'], shell: false });
-    // Keep draining the pipe, but discard incomplete or oversized diagnostics.
-    let diagnostic: string | undefined = '';
-    child.stderr?.setEncoding('utf8').on('data', (chunk: string) => {
-      if (diagnostic !== undefined) diagnostic = diagnostic.length + chunk.length <= 8192 ? diagnostic + chunk : undefined;
-    }).on('error', () => { diagnostic = undefined; });
-    const abort = (reason: MigrationInspectionError['reason']) => {
-      if (failure) return;
-      failure = reason;
+    let failed = false;
+    const child = childProcess.spawn('/usr/bin/ssh', args, { stdio: ['pipe', 'pipe', 'ignore'], shell: false });
+    const abort = () => {
+      if (failed) return;
+      failed = true;
       child.kill('SIGKILL');
     };
-    const timer = setTimeout(() => abort('timeout'), 60_000);
-    child.on('error', () => { failure ??= 'ssh'; });
-    child.stdin.on('error', () => abort('interrupted'));
+    const timer = setTimeout(abort, 60_000);
+    child.on('error', () => { failed = true; });
+    child.stdin.on('error', abort);
     child.stdout.on('data', (data: Buffer) => {
-      if (failure) return;
+      if (failed) return;
       output += data.toString('utf8');
-      if (Buffer.byteLength(output) > 65_536) abort('reply');
+      if (Buffer.byteLength(output) > 65_536) abort();
     });
-    // Node emits close after exit or spawn error and after the stdio streams close.
     child.once('close', code => {
       clearTimeout(timer);
-      // OpenSSH reserves 255 for session errors. Other exit codes are the
-      // remote command's status, even if it wrote a plausible reply first.
-      if (interpreter === 'database-sh') {
-        if (failure) return reject(new MigrationInspectionError(failure));
-        if (code === null) return reject(new MigrationInspectionError('interrupted'));
-        if (code !== 0) return reject(new MigrationInspectionError(code === 255 ? sshFailure(instanceId, diagnostic, output) : 'command'));
-      }
-      try { resolve(!failure && code === 0 ? JSON.parse(output) : null); } catch { resolve(null); }
+      try { resolve(!failed && code === 0 ? JSON.parse(output) : null); } catch { resolve(null); }
     });
     child.stdin.end(input);
   });
-}
-
-export async function readRailwayServerVersion(source: MigrationVersionSource, credentials?: RailwayRuntimeCredentials | null): Promise<MigrationSourceInventory> {
-  const trusted = await railwaySshCredentialsForProject(credentials, source.projectId);
-  if (!trusted) throw new MigrationInspectionError('access');
-  const nonce = randomBytes(16).toString('hex');
-  const value = await executeRailwayEvidence(source.replicaId, trusted, versionProgram(source, nonce), 'database-sh');
-  const receipt = z.object({ nonce: z.literal(nonce), inventory: migrationSourceInventorySchema }).strict().safeParse(value);
-  if (!receipt.success) throw new MigrationInspectionError('reply');
-  return receipt.data.inventory;
 }
 
 /** Existing-key-only workload evidence; no provider mutation or access setup. */

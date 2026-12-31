@@ -361,7 +361,7 @@ describe('guided connection through the engine registry', () => {
 describe('settings-only migration', () => {
   function fixture(write: (key: string, value: string) => Promise<string | undefined> = async () => undefined) {
     const ctx = createCommandContext();
-    const project = ctx.repos.projects.create({ name: 'migrate-fixture', defaultPlatform: 'railway' });
+    const project = ctx.repos.projects.create({ name: 'migrate-fixture', defaultPlatform: 'cloudrun' });
     const source = ctx.repos.environments.create({ projectId: project.id, name: 'production' });
     const target = ctx.repos.environments.create({ projectId: project.id, name: 'testing' });
     ctx.repos.services.create({ projectId: project.id, name: 'web' });
@@ -369,12 +369,12 @@ describe('settings-only migration', () => {
       ANTHROPIC_API_KEY: { ownership: 'federated', provider: 'anthropic', environments: ['testing'],
         federation: { federationRuleId: 'fdrl_demo', organizationId: '11111111-1111-1111-1111-111111111111' } },
     }, environments: {
-      production: { hosting: { provider: 'railway' }, database: { provider: 'railway' },
+      production: { hosting: { provider: 'cloudrun' }, database: { provider: 'cloudsql' },
         services: { web: { databaseEnvAliases: { SOURCE_APP_DB: 'DATABASE_URL' } } } },
       testing: { hosting: { provider: 'aws', engine: 'opentofu' }, database: { provider: 'rds' },
         services: { web: { databaseEnvAliases: { TARGET_APP_DB: 'DATABASE_URL' } } }, envVars: { PORT: '3000' } },
     } }));
-    vi.spyOn(hostingEnv, 'readHostingEnvVars').mockResolvedValue({ success: true, provider: 'railway',
+    vi.spyOn(hostingEnv, 'readHostingEnvVars').mockResolvedValue({ success: true, provider: 'cloudrun',
       variables: { STRIPE_KEY: 'sk_live_value', SENTRY_DSN: 'https://dsn.example', PORT: '8080', EMPTY: '',
         ANTHROPIC_API_KEY: 'obsolete', ANTHROPIC_AUTH_TOKEN: 'obsolete',
         SOURCE_APP_DB: 'service=legacy', TARGET_APP_DB: 'service=old' } } as never);

@@ -9,7 +9,6 @@ import type { Environment } from '../../entities/environment.entity.js';
 import type { PlanAction } from '../../plan/plan.types.js';
 import { environmentSpecSchema } from '../../spec/spec.schema.js';
 import { adapterFactory } from '../adapter.factory.js';
-import { importRailwayProject } from '../import.service.js';
 import {
   applyStorageAction,
   planStorage,
@@ -667,81 +666,5 @@ describe('storage create-recovery apply boundary', () => {
     expect(persisted?.platformBindings).toMatchObject({
       storageCreateRecovery: { uploads: recovery },
     });
-  });
-
-  it('clears a marker only when hv_import exactly adopts the inspected bucket and scope', async () => {
-    new EnvironmentRepository().updatePlatformBindings(environment.id, {
-      storageCreateRecovery: { uploads: recovery },
-    });
-    const details = {
-      id: 'rp',
-      name: 'storage-recovery',
-      environments: {
-        edges: [{
-          node: {
-            id: 're', name: 'staging',
-            config: { buckets: { 'bucket-1': { region: 'sjc', isDeleted: false } } },
-          },
-        }],
-      },
-      services: { edges: [] },
-      plugins: { edges: [] },
-      buckets: { edges: [{ node: { id: 'bucket-1', name: 'uploads' } }] },
-    };
-
-    const imported = await importRailwayProject(details, { staging: 'staging' }, [], [], {
-      force: true,
-      storageMappings: { 'bucket-1': 'uploads' },
-    });
-    const persisted = new EnvironmentRepository().findById(environment.id);
-
-    expect(imported.status).toBe('imported');
-    expect(persisted?.platformBindings).toMatchObject({
-      storage: {
-        uploads: {
-          provider: 'railway',
-          externalId: 'bucket-1',
-          instanceScope: { projectId: 'rp', environmentId: 're' },
-        },
-      },
-    });
-    expect(persisted?.platformBindings.storageCreateRecovery).toBeUndefined();
-  });
-
-  it('rejects a nonmatching hv_import bucket without clearing the marker', async () => {
-    new EnvironmentRepository().updatePlatformBindings(environment.id, {
-      storageCreateRecovery: {
-        uploads: {
-          ...recovery,
-          state: 'identified',
-          externalId: 'bucket-expected',
-          returnedName: 'uploads',
-        },
-      },
-    });
-    const details = {
-      id: 'rp',
-      name: 'storage-recovery',
-      environments: {
-        edges: [{
-          node: {
-            id: 're', name: 'staging',
-            config: { buckets: { 'bucket-other': { region: 'sjc', isDeleted: false } } },
-          },
-        }],
-      },
-      services: { edges: [] },
-      plugins: { edges: [] },
-      buckets: { edges: [{ node: { id: 'bucket-other', name: 'uploads' } }] },
-    };
-
-    await expect(importRailwayProject(details, { staging: 'staging' }, [], [], {
-      force: true,
-      storageMappings: { 'bucket-other': 'uploads' },
-    })).rejects.toThrow('does not exactly resolve');
-
-    const persisted = new EnvironmentRepository().findById(environment.id);
-    expect(persisted?.platformBindings.storageCreateRecovery).toBeDefined();
-    expect(persisted?.platformBindings.storage).toBeUndefined();
   });
 });

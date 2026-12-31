@@ -105,12 +105,12 @@ export async function checkedProductionSource(ctx: CommandContext, command: stri
   } = {}): Promise<ProductionSource | null | undefined> {
   if (!sourceCommands.has(command) || input.scope === 'spend'
     || (command === 'hv_plan' && input.scope === 'shared-database' && input.intent === 'remove')
-    || (command === 'hv_migrate' && (input.verifyOnly || input.retirementStatus || input.inspectSource))
+    || (command === 'hv_migrate' && (input.verifyOnly || input.retirementStatus))
     || (command === 'hv_rollback' && input.action === 'preview')
     || (command === 'hv_secrets' && input.action !== 'collect')) return;
   const saved = typeof input.planId === 'string' ? ctx.repos.runs.findById(input.planId) : null;
   const plan = saved?.plan as Record<string, unknown> | undefined;
-  if (['spend', 'migration-source-version'].includes(String(plan?.scope))
+  if (String(plan?.scope) === 'spend'
     || (command === 'hv_apply' && isSharedServerRemovalPlan(plan))) return;
   const isTeardown = (command === 'hv_plan' && input.scope === 'teardown')
     || (command === 'hv_apply' && plan?.scope === 'infrastructure-engine' && (plan.engine as { teardown?: unknown } | undefined)?.teardown === true);

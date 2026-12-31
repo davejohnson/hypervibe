@@ -7,7 +7,6 @@ import { z } from 'zod';
 import { definePlugin, registerPlugin, resetPlugins } from '../../plugin/index.js';
 import { createCommandContext } from '../context.js';
 import { verifyDnsIntegrationSource } from '../dns-integrations.js';
-import { migrationInboundHandoff } from '../migration-inbound-email.js';
 import '../providers.js';
 import { requiredConnectionChecklist } from '../spec-connections.js';
 import { createCommandRegistry } from '../commands.js';
@@ -307,7 +306,7 @@ describe('SendGrid PR 2 transport routing and plugin_missing boundaries', () => 
 
   it('routes DNS consumer verification, migration inbound checks, and sender readiness through the registry', async () => {
     const ctx = createCommandContext();
-    const { project, env } = seedProjectAndEnv(ctx, 'sg-dns-app');
+    const { project } = seedProjectAndEnv(ctx, 'sg-dns-app');
     const conn = ctx.repos.connections.create({
       provider: 'sendgrid',
       credentialsEncrypted: ctx.secretStore.encryptObject({ apiKey: 'SG.verify-key' }),
@@ -347,29 +346,12 @@ describe('SendGrid PR 2 transport routing and plugin_missing boundaries', () => 
       ],
     };
 
-    // Missing integration blocks DNS verification, migration inbound check, and degrades sender readiness with install guidance.
+    // Missing integration blocks DNS verification and degrades sender readiness with install guidance.
     // No SendGrid plugin is registered by default.
     const blockedDns = await verifyDnsIntegrationSource(ctx, project, envSpec, frozenSource);
     expect(blockedDns).toEqual({
       ready: false,
       reason: missingSendGridPluginMessage('SendGrid email DNS verification'),
-    });
-
-    const railwaySourceSpec = environmentSpecSchema.parse({
-      hosting: { provider: 'railway' },
-      domain: 'example.com',
-      email: {
-        enabled: true,
-        inbound: { hostname: 'mail.example.com', service: 'web', path: '/webhooks/inbound', aliases: ['support'] },
-      },
-      services: { web: {} },
-    });
-    const blockedMigration = await migrationInboundHandoff(
-      project, env, railwaySourceSpec, env, envSpec, 'example.com', 'web'
-    );
-    expect(blockedMigration).toEqual({
-      state: 'blocked',
-      problem: missingSendGridPluginMessage('Inspecting SendGrid Inbound Parse routes'),
     });
 
     const readinessMissing = await inspectEmailSenderReadiness({
@@ -381,31 +363,19 @@ describe('SendGrid PR 2 transport routing and plugin_missing boundaries', () => 
     expect(readinessMissing?.status).toBe('unknown');
     expect(readinessMissing?.guidance).toContain(SENDGRID_PLUGIN_PACKAGE);
 
-    // Active plugin transport succeeds for DNS verification and migration inbound read.
+    // Active plugin transport succeeds for DNS verification.
     const clientForApiKey = vi.fn().mockReturnValue(makeMockTransport({
       listDomainAuthentications: vi.fn().mockResolvedValue([auth]),
     }));
-    const getInboundParseWebhook = vi.fn().mockResolvedValue({
-      hostname: 'mail.example.com',
-      url: 'https://example.com/webhooks/inbound',
-      spam_check: true,
-      send_raw: false,
-    });
     registerPluginSendGridIntegration({
       owner: 'test-plugin',
-      client: () => ({ transport: makeMockTransport({ getInboundParseWebhook }) }),
+      client: () => ({ transport: makeMockTransport() }),
       clientForApiKey,
     });
 
     const verifiedDns = await verifyDnsIntegrationSource(ctx, project, envSpec, frozenSource);
     expect(verifiedDns).toEqual({ ready: true });
     expect(clientForApiKey).toHaveBeenCalledWith('SG.verify-key');
-
-    const migrationResult = await migrationInboundHandoff(
-      project, env, railwaySourceSpec, env, envSpec, 'example.com', 'web'
-    );
-    expect(migrationResult).toMatchObject({ state: 'public', hostname: 'mail.example.com' });
-    expect(getInboundParseWebhook).toHaveBeenCalledWith('mail.example.com');
   });
 
   it('degrades email observation and fails email apply cleanly when SendGrid integration is absent', async () => {
@@ -452,7 +422,7 @@ describe('SendGrid PR 2 transport routing and plugin_missing boundaries', () => 
 
   it('hardens sender readiness, migration rejection handling, and plugin connect guard (Astra review regressions)', async () => {
     const ctx = createCommandContext();
-    const { project, env } = seedProjectAndEnv(ctx, 'sg-hardening');
+    const { project } = seedProjectAndEnv(ctx, 'sg-hardening');
     const envSpec = environmentSpecSchema.parse({
       hosting: { provider: 'cloudrun', region: 'us-central1' },
       domain: 'example.com',
@@ -492,31 +462,7 @@ describe('SendGrid PR 2 transport routing and plugin_missing boundaries', () => 
     });
     expect(shortReadiness?.status).toBe('unknown');
 
-    // 2. Rejecting transport resolution in migrationInboundHandoff returns blocked instead of throwing (OWASP A10).
-    unregisterPluginSendGridIntegration('test-plugin');
-    registerPluginSendGridIntegration({
-      owner: 'test-plugin',
-      client: async () => { throw new Error('plugin revoked mid-call'); },
-      clientForApiKey: () => makeMockTransport(),
-    });
-    const railwaySourceSpec = environmentSpecSchema.parse({
-      hosting: { provider: 'railway' },
-      domain: 'example.com',
-      email: {
-        enabled: true,
-        inbound: { hostname: 'mail.example.com', service: 'web', path: '/webhooks/inbound', aliases: ['support'] },
-      },
-      services: { web: {} },
-    });
-    const rejectedMigration = await migrationInboundHandoff(
-      project, env, railwaySourceSpec, env, envSpec, 'example.com', 'web'
-    );
-    expect(rejectedMigration).toEqual({
-      state: 'blocked',
-      problem: 'Verify SendGrid read access and the current Inbound Parse destination for @mail.example.com before cutover.',
-    });
-
-    // 3. A plugin registering a SendGrid connect handler without sendgridIntegration is blocked before dispatch (OWASP A06).
+    // 2. A plugin registering a SendGrid connect handler without sendgridIntegration is blocked before dispatch (OWASP A06).
     unregisterPluginSendGridIntegration('test-plugin');
     const connectSpy = vi.fn().mockResolvedValue({ status: 'connected', provider: 'sendgrid' });
     registerPlugin(definePlugin({

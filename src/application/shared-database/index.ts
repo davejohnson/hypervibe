@@ -8,7 +8,7 @@ import type { ActionResult } from '../../domain/plan/converge.executor.js';
 import type { PlanAction } from '../../domain/plan/plan.types.js';
 import { engineSegmentOf } from '../../domain/ports/infrastructure-engine.port.js';
 import type { EnvironmentSpec } from '../../domain/spec/spec.schema.js';
-import { gcpDatabaseOnSharedServer, gcpDatabasePlanBlocker, type GcpDatabaseBinding, type GcpDatabaseHost } from '../gcp-database-location.js';
+import { gcpDatabaseOnSharedServer, type GcpDatabaseBinding, type GcpDatabaseHost } from '../gcp-database-location.js';
 import { Stop, blocked } from './administrator.js';
 import type { SharedDatabaseCloud, SharedDatabaseEngine } from './ports.js';
 import {
@@ -103,8 +103,6 @@ export interface SharedDatabaseEntry {
    * Planning reads no database: the step itself refuses, at the last moment, while any database is on the server.
    */
   planServerRemoval(request: SharedServerRequest): Promise<SharedServerRemovalPlan | { none: true } | { blocked: string; diagnostic?: FailureDiagnostic }>;
-  /** Which database, owned by which role, a copy into this environment may clear and fill; or why none may run now. Reads only the saved record. */
-  migrationTarget(request: Pick<SharedDatabaseRequest, 'environment' | 'gcpProjectId' | 'binding'>): { databaseName: string; owner: string } | { blocked: string };
   applyServerRemoval(request: SharedServerRequest & { action: PlanAction; reviewed: unknown }): Promise<ActionResult>;
 }
 
@@ -165,34 +163,6 @@ async function planServerChange(request: Pick<SharedDatabaseRequest, 'engine'>, 
     throw blocked(`The engine would ${changes.map((action) => action.type).join(' and ')} the app's shared database server (${instanceName}) where only "${expected}" was expected. Hypervibe will not change it.`);
   }
   return { planId, state, segment: { ...planned.segment, addresses: [...new Set(changes.flatMap((action) => engineSegmentOf(action)?.addresses ?? []))] } };
-}
-
-/**
- * For a copy into this environment's database from elsewhere (hv_migrate): the one database on the server the copy may
- * clear and fill, and the role that owns what is in it. Answered from the saved record alone, and only for a finished
- * database on the app's own shared server that is not on its way to or from another server.
- */
-function migrationTarget(request: Pick<SharedDatabaseRequest, 'environment' | 'gcpProjectId' | 'binding'>): { databaseName: string; owner: string } | { blocked: string } {
-  const { environment, binding } = request;
-  const name = environment.name;
-  const record = binding?.database;
-  try {
-    if (!record) return { blocked: `${name}'s database on the app's shared database server is not ready yet. Run hv_migrate again.` };
-    if (!gcpDatabaseOnSharedServer(binding)) {
-      return { blocked: `${name} asks for the app's shared database server, but its database is on a server of its own (${record.instanceName}). Keep its current placement or create a fresh environment. Nothing was copied.` };
-    }
-    if (record.hostEnvironment) return { blocked: `Migration is not available yet for a database on a shared host (${name}). Nothing was changed.` };
-    const problem = gcpDatabasePlanBlocker(request.gcpProjectId, binding, environment.id);
-    if (problem) return { blocked: `${problem} Nothing was copied.` };
-    const raw = record as Record<string, unknown>;
-    if (raw.move || raw.movedFrom || raw.moveTo) return { blocked: `${name}'s database has an unfinished legacy move record (being moved between servers). Resolve it before copying data into it. Nothing was copied.` };
-    const identity = tenantFor(environment, binding);
-    if (recordedAllocation(binding, identity) !== 'finished') return { blocked: `${name}'s database on the app's shared database server is not ready yet. Run hv_migrate again.` };
-    return { databaseName: identity.names.database, owner: identity.names.owner };
-  } catch (error) {
-    if (error instanceof Stop) return { blocked: `${error.result.message} Nothing was copied.` };
-    throw error;
-  }
 }
 
 async function plan(request: SharedDatabasePlanRequest): Promise<SharedDatabasePlan | { blocked: string; diagnostic?: FailureDiagnostic } | undefined> {
@@ -431,7 +401,6 @@ export const sharedDatabase: SharedDatabaseEntry = {
     return result;
   },
   planServerRemoval,
-  migrationTarget,
   async applyServerRemoval(request) {
     const users = recordedOn(scopeOf(request), request.recorded);
     if (users.length) return { success: false, status: 'blocked', message: stillRecorded(users) };

@@ -9,7 +9,6 @@ import { SqliteAdapter } from '../../adapters/db/sqlite.adapter.js';
 import { getSecretStore } from '../../adapters/secrets/secret-store.js';
 import { RailwayAdapter } from '../../adapters/providers/railway/railway.adapter.js';
 import { runCli } from '../../interfaces/cli/run.js';
-import { createCommandContext } from '../context.js';
 
 const scope = 'owner/app';
 const projectId = 'b2564955-4fd6-4158-881c-a0d6e8095b13';
@@ -151,21 +150,6 @@ describe('attach local SSH files to a verified Railway connection', () => {
     const saved = getSecretStore().decryptObject(connections.findById(before.id)!.credentialsEncrypted);
     expect(saved).toEqual({ apiToken, workspaceId: 'discovered', ...(restricted ? { projectSsh: settings } : paths) });
     expect(legacyReader.parse(saved)).toEqual({ apiToken, workspaceId: 'discovered', ...(!restricted ? paths : {}) });
-  });
-
-  it('uses the scoped connection updated by the CLI for the native project SSH preflight', async () => {
-    const context = createCommandContext();
-    const project = context.repos.projects.create({ name: 'app', defaultPlatform: 'railway', gitRemoteUrl: 'https://github.com/owner/app.git' });
-    const otherProjectId = 'e58e9438-03a9-4617-a72e-80b29d75ded7';
-    existing(null, 'verified', { ...primary, ...paths, sshProjectId: otherProjectId });
-    existing(scope);
-    expect((await attach({ ...paths, sshProjectId: projectId })).code).toBe(0);
-    const connected = await context.adapterFactory.getHostingAdapterByName('railway', project);
-    expect(connected.success).toBe(true);
-    const inspection = connected.adapter?.privateMigrationSourceInspection;
-    expect(inspection).toBeDefined();
-    expect(await inspection!.hasTrustedAccess(projectId, 'inspect')).toBe(true);
-    expect(await inspection!.hasTrustedAccess(otherProjectId, 'inspect')).toBe(false);
   });
 
   it.each(['absent', 'failed'])('requires verified access at the exact scope when its connection is %s', async status => {

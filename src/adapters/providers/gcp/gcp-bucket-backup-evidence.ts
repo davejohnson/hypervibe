@@ -4,7 +4,6 @@ import { storageEngineKey } from './tofu/gcp-engine.backend.js';
 import { backupAddresses as address, backupBucketRoles, GCP_BACKUP_CRON, type GcpBucketBackupProgram, type GcpBucketBackupSource } from './tofu/gcp-bucket-backups.js';
 import { GCP_JOB_NODE_IMAGE } from './gcp-node-image.js';
 import { backupStorageRole, unpackBackupCondition, type BackupGrantCondition } from './tofu/backup-archive-access.js';
-import { railwayExportPrefix } from '../../../domain/services/railway-export-prefix.js';
 
 const record = z.record(z.string(), z.unknown());
 const text = z.string().min(1);
@@ -113,7 +112,10 @@ function originalExportCondition(expression: string, projectId: string) {
   try {
     const name: unknown = JSON.parse(literal);
     if (typeof name !== 'string' || literal !== JSON.stringify(name) || !name.startsWith(prefix + 'migrations/') || !name.endsWith('/')) return false;
-    return name === prefix + railwayExportPrefix(name.slice((prefix + 'migrations/').length, -1));
+    const segment = name.slice((prefix + 'migrations/').length, -1);
+    const unsafe = /[\/\\\p{Cc}]|%[0-9a-f]{2}|[$%]\{/iu;
+    return Boolean(segment.trim()) && segment !== '.' && segment !== '..' && !unsafe.test(segment)
+      && name === `${prefix}migrations/${segment}/`;
   } catch { return false; }
 }
 

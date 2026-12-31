@@ -17,7 +17,6 @@ import { migrateEnvironment } from '../migrate.js';
 
 type Options = Partial<Parameters<typeof migrateEnvironment>[1]>;
 const providers = [
-  { label: 'Railway', hosting: 'railway', database: 'railway' },
   { label: 'Google Cloud', hosting: 'cloudrun', database: 'cloudsql' },
   { label: 'AWS ECS/RDS', hosting: 'ecs', database: 'rds' },
   { label: 'Azure', hosting: 'azure-container-apps', database: 'azure-postgres' },
@@ -147,7 +146,7 @@ describe('the migration source’s recorded placement', () => {
     expect(f.store.get(f.project)!.spec.environments.replacement?.database).not.toHaveProperty('version');
   });
 
-  it('puts a new target on the app\'s existing shared database server, found through the sibling\'s saved Google project', async () => {
+  it('keeps a new migration target on a dedicated database while inheriting the sibling project state store', async () => {
     const f = fixture(providers[0]);
     // The sibling was set up through the repository's connection: its setup names no Google project, its saved record does.
     f.store.merge(f.project, { environments: { 'staging-gcp': { production: false, hosting: { provider: 'cloudrun', region: 'us-central1', managementState: 'project' }, services: { web: {} }, database: { provider: 'cloudsql', placement: 'app' } } } });
@@ -156,20 +155,15 @@ describe('the migration source’s recorded placement', () => {
     const request = { to: 'replacement', gcpProjectId: 'demo-project' };
     const review = await f.migrate(request);
     if (review.status !== 'needs_setup_approval') throw new Error('Expected a target setup review');
-    expect(review.message).toMatch(/with its database on the app's shared database server alongside staging-gcp/);
+    expect(review.message).not.toMatch(/shared database server/);
     expect(await f.migrate({ ...request, confirmSetup: review.confirmSetup })).toMatchObject({ status: 'setup_saved' });
-    expect(f.store.get(f.project)!.spec.environments.replacement?.database).toMatchObject({ provider: 'cloudsql', placement: 'app' });
-    expect(f.store.get(f.project)!.spec.environments.replacement?.database).not.toHaveProperty('size');
+    expect(f.store.get(f.project)!.spec.environments.replacement?.database).toMatchObject({ provider: 'cloudsql', placement: 'dedicated' });
     // The sibling keeps its records in the project's shared store, so the new environment does too.
     expect(f.store.get(f.project)!.spec.environments.replacement?.hosting).toMatchObject({ managementState: 'project', gcpProjectId: 'demo-project' });
-    // Another Google project has its own server, so a target there still gets a database of its own.
-    const elsewhere = await f.migrate({ to: 'elsewhere', gcpProjectId: 'other-project' });
-    if (elsewhere.status !== 'needs_setup_approval') throw new Error('Expected a target setup review');
-    expect(elsewhere.message).not.toMatch(/shared database server/);
   });
 
   it.each(['declaration', 'binding'])('refuses a shared Google source recorded only in its %s before creating a target', async evidence => {
-    const f = fixture(providers[1]);
+    const f = fixture(providers[0]);
     if (evidence === 'declaration') {
       f.store.merge(f.project, { environments: { production: { database: { placement: 'app' } } } });
     } else {
@@ -181,7 +175,7 @@ describe('the migration source’s recorded placement', () => {
   });
 });
 
-describe('resuming a saved Railway migration', () => {
+describe('resuming a saved migration', () => {
   it.each(['importedSecrets', 'pendingImportedSecrets'])('requires a target mapping before reusing an old %s database name', async field => {
     const f = fixture(providers[0]!);
     const databaseEnvAliases = { APP_DB: 'DATABASE_URL' };
@@ -203,14 +197,14 @@ describe('resuming a saved Railway migration', () => {
 
 describe('Cloud SQL native identity aliases', () => {
   it.each(modes)('rejects $label between different names bound to the same database', async ({ options }) => {
-    const f = fixture(providers[1], { sourceProjectId: 'fixture-project', targetProjectId: 'fixture-project' });
+    const f = fixture(providers[0], { sourceProjectId: 'fixture-project', targetProjectId: 'fixture-project' });
     expect(f.ctx.repos.environments.findByProjectAndName(f.project.id, 'replacement')!.id).not.toBe(f.environment.id);
     expectSelfMigrationBlocked(await f.migrate({ ...options, to: 'replacement' }));
     f.expectNoEffects();
   });
 
   it('does not mistake matching instance names in different projects for the same database', async () => {
-    const f = fixture(providers[1], { sourceProjectId: 'source-project', targetProjectId: 'target-project' });
+    const f = fixture(providers[0], { sourceProjectId: 'source-project', targetProjectId: 'target-project' });
     await expect(f.migrate({ to: 'replacement', copyData: true, refreshData: true })).resolves.toEqual(preparationStop);
     expect(launch.launchEnvironment).toHaveBeenCalledExactlyOnceWith(f.ctx, expect.objectContaining({ environmentName: 'replacement', stopAfter: 'prepare' }));
     expect(f.effects.mergeSpec).not.toHaveBeenCalled();
@@ -221,7 +215,7 @@ describe('Cloud SQL native identity aliases', () => {
 
 describe('self-migration with a ready Cloud SQL copy', () => {
   function readyFixture() {
-    const f = fixture(providers[1]);
+    const f = fixture(providers[0]);
     vi.mocked(launch.launchEnvironment).mockImplementation(async (_ctx, params) => params.stopAfter
       ? { status: 'ready', stage: params.stopAfter } as any
       : { status: 'live', urls: { web: 'https://production.example.com' } } as any);
