@@ -125,17 +125,30 @@ func TestServiceScaling(t *testing.T) {
 				in := serviceplan.Inspection{Changes: []serviceplan.Change{c}, Unsupported: []string{}}
 				return in.Preview(tc.provider, map[string]serviceplan.Resource{c.Address: m})
 			}
-			for _, action := range []string{"update", "replace"} {
+			for _, action := range []string{"update", "replace", "import"} {
 				resize := c
 				resize.Action = action
+				resize.UpdateOnImport = action == "import"
 				p, err := preview(resize, m)
-				want := serviceplan.Operation{Address: c.Address, Operation: action}
-				if err != nil || len(p.Actions) != 1 || p.Actions[0].Type != action ||
+				want := serviceplan.Operation{Address: c.Address, Operation: action, UpdateOnImport: action == "import"}
+				wantType := "update"
+				if action == "replace" {
+					wantType = "replace"
+				}
+				if err != nil || len(p.Actions) != 1 || p.Actions[0].Type != wantType ||
 					!slices.Equal(p.Actions[0].Operations, []serviceplan.Operation{want}) ||
 					!p.Actions[0].Billable || !p.Actions[0].RequiresConfirm ||
 					!slices.Equal(p.Confirmations(), []string{"service:web"}) {
 					t.Fatalf("expected confirmed %s for resize, got %+v, %v", action, p, err)
 				}
+			}
+			adopt := c
+			adopt.Action, adopt.Attributes, adopt.Paths = "import", []string{}, [][]serviceplan.Step{}
+			p, err := preview(adopt, m)
+			if err != nil || len(p.Actions) != 1 || p.Actions[0].Type != "update" || p.Actions[0].Billable ||
+				!p.Actions[0].RequiresConfirm || !slices.Equal(p.Confirmations(), []string{"service:web"}) ||
+				!slices.Equal(p.Actions[0].Operations, []serviceplan.Operation{{Address: c.Address, Operation: "import"}}) {
+				t.Fatalf("expected confirmed adoption without a live update, got %+v, %v", p, err)
 			}
 			reject := func(reason string, change serviceplan.Change, mapping serviceplan.Resource) {
 				t.Helper()
@@ -155,6 +168,8 @@ func TestServiceScaling(t *testing.T) {
 				bad := c
 				bad.Paths = paths
 				reject(reason, bad, m)
+				bad.Action, bad.UpdateOnImport = "import", true
+				reject("adoption with "+reason, bad, m)
 			}
 			bad := c
 			bad.Action = "delete"

@@ -131,12 +131,49 @@ for (const [provider, config, address, scale] of [
   const same = sample(provider, config, 'unchanged', row(address, ['no-op'], { before, after: before }));
   assert.deepEqual(same.expected.Actions.map(a => [a.Type, a.Billable]), [['noop', false]]);
   assert.deepEqual(same.confirmations, []);
+  const importing = { id: 'private-import-id' };
+  for (const [operation, after] of [['no-op', before], ['update', scale(2, 3)]]) {
+    const resize = operation === 'update';
+    const adopted = sample(provider, config, 'import with ' + operation, row(address, [operation], { importing, before, after }));
+    const [action] = adopted.expected.Actions;
+    assert.deepEqual([action.Type, action.RequiresConfirm, action.Billable], ['update', true, resize]);
+    assert.deepEqual(action.Operations, [{ address, operation: 'import', ...(resize && { updateOnImport: true }) }]);
+    assert.deepEqual(adopted.confirmations, [id]);
+    assert.ok(!JSON.stringify(adopted).includes(importing.id));
+    const wrong = structuredClone(adopted.observation);
+    Object.assign(wrong.resources[address], { name: 'other', actionId: 'service:other' });
+    adopted.invalid['adoption under another service'] = wrong;
+    const inconsistent = structuredClone(adopted.observation);
+    inconsistent.parsed.changes[0].updateOnImport = !resize;
+    adopted.invalid['import flag disagrees with changed fields'] = inconsistent;
+    const retired = structuredClone(adopted.observation);
+    retired.resources[address].requiresConfirm = true;
+    adopted.invalid['adopting a retired service'] = retired;
+    const unpriced = structuredClone(adopted.observation);
+    unpriced.resources[address].costAttributes = ['unknown'];
+    adopted.invalid['adopting without the service cost policy'] = unpriced;
+    if (resize) {
+      const opaque = row(address, ['update'], { importing, before, after_unknown: true });
+      adopted.invalid['adopting with entirely unknown settings'] = {
+        resources: adopted.observation.resources, parsed: parseEnginePlan(JSON.stringify({ resource_changes: [opaque] })),
+      };
+    }
+  }
+  for (const actions of [['create'], ['delete'], ['delete', 'create'], ['create', 'delete']]) {
+    const blocked = sample(provider, config, 'import conflict ' + actions.join(' '), row(address, actions, { importing, before, after: before }));
+    assert.deepEqual(blocked.expected.Actions, []);
+    assert.equal(blocked.expected.Blockers.length, 1);
+    assert.deepEqual(blocked.confirmations, []);
+  }
   for (const [name, after] of [['raise minimum', scale(2, 3)], ['raise maximum', scale(1, 4)]]) {
     const larger = sample(provider, config, name, row(address, ['update'], { before, after }));
     assert.deepEqual(larger.expected.Actions.map(a => [a.Type, a.Billable]), [['update', true]]);
     assert.deepEqual(larger.confirmations, [id]);
   }
   const orphan = address.split('.')[0] + '.orphan';
+  const unmapped = sample(provider, config, 'unmanaged import', row(orphan, ['no-op'], { importing, before, after: before }));
+  assert.deepEqual(unmapped.expected.Actions, []);
+  assert.equal(unmapped.expected.Blockers.length, 1);
   const managed = row(address, ['delete'], { before, after: null });
   const teardown = sample(provider, config, 'managed delete', managed);
   checkDestroy(teardown, id, address);

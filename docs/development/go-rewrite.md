@@ -269,12 +269,23 @@ that changes AWS networking or Azure public access also needs the matching
 access review. Creating a public Azure service needs that review too.
 An internal Azure service still needs cost confirmation.
 
+Adopting an existing service always requires confirmation, even when the
+live settings stay the same. The action is an update with an explicit
+import operation. A simultaneous resize also records the live update and
+its cost. An unmapped import blocks the plan. The shared TypeScript parser
+rejects imports without a usable ID and imports combined with creation,
+deletion or replacement at the same address, including on saved-plan replay.
+The native import ID stays in the engine. If the entire proposed service
+is unknown, Go refuses to preview the adoption because it cannot check
+access settings. The TypeScript planner can still report a billable update
+for that input.
+
 These examples use synthetic changes, the shipping TypeScript parser and
 the service mappings from the AWS and Azure builders or the Cloud Run
 recording. Each example supplies only the observed addresses. Go rejects
 missing mapped addresses and mappings for another service provider. For AWS
 and Azure, in-place updates are limited to minimum and maximum capacity.
-Unknown Azure ingress and imports stop those previews. Go receives mappings
+Unknown Azure ingress stops the preview. Go receives mappings
 after the TypeScript ownership checks. It cannot independently establish
 native ownership or approve saved AWS or Azure plans.
 
