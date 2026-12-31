@@ -204,14 +204,14 @@ func (m Resource) supports(provider string, c Change) bool {
 	if m.Kind != "service" || m.Name == "" || m.ID != "service:"+m.Name {
 		return false
 	}
-	if c.Action == "delete" {
+	if c.Action == "delete" || c.Action == "import" {
 		// The three builders use the same service key. A different service
 		// must not supply the confirmation just because its ID matches its name.
 		key := nonKeyChar.ReplaceAllString(strings.ToLower(m.Name), "_")
 		if c.Type == invoker {
 			key += "_public"
 		}
-		if c.Address != c.Type+"."+key || c.ConfirmAccess || slices.Contains(c.Attributes, "*") {
+		if c.Address != c.Type+"."+key || c.ConfirmAccess && !c.UpdateOnImport || slices.Contains(c.Attributes, "*") {
 			return false
 		}
 	}
@@ -229,11 +229,12 @@ func (m Resource) supports(provider string, c Change) bool {
 		if !c.reviewedCloudRun() {
 			return false
 		}
-		if c.Action != "delete" {
+		if c.Action != "delete" && c.Action != "import" {
 			return m.Billable && len(m.CostAttributes) != 0
 		}
 		// Retired services and worker migrations omit the cost paths.
-		return m.CostAttributes == nil || m.priced("template.*.scaling.*.min_instance_count", "template.*.scaling.*.max_instance_count")
+		return c.Action == "delete" && m.CostAttributes == nil ||
+			m.priced("template.*.scaling.*.min_instance_count", "template.*.scaling.*.max_instance_count")
 	}
 	return false
 }
@@ -301,9 +302,9 @@ func (m Resource) serviceChange(c Change, minCost, maxCost string) bool {
 	if !m.priced(minCost, maxCost) {
 		return false
 	}
-	// The engine decides replacement, even if only a scaling field changed.
-	// In-place updates still require explicit capacity leaves.
-	if c.Action != "update" {
+	// Imports have no changed paths unless the engine also plans an
+	// in-place update. Apply the same capacity checks to both.
+	if c.Action != "update" && c.Action != "import" {
 		return (c.Action == "noop" || c.Action == "create" || c.Action == "replace" || c.Action == "delete") && !slices.Contains(c.Attributes, "*")
 	}
 	for _, path := range c.Paths {
