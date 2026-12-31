@@ -61,6 +61,10 @@ const RETIRED_LOCAL_ONLY_BINDING_KEYS = new Set([
   'hostMoveWake',
 ]);
 
+export function localOnlyBindingKeys(): string[] {
+  return [...LOCAL_ONLY_BINDING_KEYS, ...RETIRED_LOCAL_ONLY_BINDING_KEYS];
+}
+
 function bindingsPath(root: string): string {
   return path.join(root, HYPERVIBE_DIR, BINDINGS_FILE);
 }

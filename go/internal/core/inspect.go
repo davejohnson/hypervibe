@@ -142,19 +142,19 @@ func (providers registry) inspect(ctx context.Context, input inspectInput) Resul
 	if ctx.Err() != nil {
 		return stop("INTERNAL", "Inspection was cancelled.", details{})
 	}
-	var names []string
-	for _, name := range providers.names() {
-		names = append(names, string(name))
-	}
-	saved, err := providers.state.Connections(ctx, names)
-	if err != nil {
-		return stop("UNSUPPORTED", "Cannot safely read this local state. Preserve the files and inspect them with the installed Hypervibe.", details{})
-	}
 	if input.Provider == "" {
+		var names []string
+		for _, name := range providers.names() {
+			names = append(names, string(name))
+		}
+		saved, err := providers.state.Connections(ctx, names)
+		if err != nil {
+			return stop("UNSUPPORTED", "Cannot safely read this local state. Preserve the files and inspect them with the installed Hypervibe.", details{})
+		}
 		return discovery(providers, saved)
 	}
-	if saved != nil {
-		return stop("UNSUPPORTED", "A saved status cannot verify current access. Use the installed Hypervibe for provider checks.", details{})
+	if err := state.RequireEmptyProfile(ctx); err != nil {
+		return stop("UNSUPPORTED", "Local state cannot verify current access. Preserve the files and use the installed Hypervibe for provider checks.", details{})
 	}
 	p, ok := providers.byName[input.Provider]
 	if !ok {

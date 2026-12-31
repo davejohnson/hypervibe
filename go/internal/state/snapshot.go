@@ -23,6 +23,7 @@ const (
 	stateOnly snapshotFiles = iota
 	stateAndReviews
 	reviewsOnly
+	emptyOnly
 )
 
 // Bound memory per inspection. Never treat a truncated copy as a database.
@@ -86,6 +87,9 @@ func inventory(root *os.Root, files snapshotFiles) (snapshot, error) {
 		if err != nil {
 			return nil, err
 		}
+		if files == emptyOnly {
+			return nil, errors.New("local profile is not empty")
+		}
 		// Never infer consent from the review file when a separate
 		// transaction log could change its contents.
 		if !info.Mode().IsRegular() || !private(info) || name == "plugins.json" || name == database+"-journal" || strings.HasPrefix(name, reviews+"-") {
@@ -128,6 +132,13 @@ func copyPart(root *os.Root, name string, info fs.FileInfo, size int64) (data []
 	data = make([]byte, size)
 	_, err = io.ReadFull(f, data)
 	return data, err
+}
+
+// A scoped check can suggest setup only for a missing or empty profile.
+// Reuse the directory checks without opening any saved files.
+func RequireEmptyProfile(ctx context.Context) error {
+	_, err := capture(ctx, emptyOnly)
+	return errors.Join(err, ctx.Err())
 }
 
 // Keep capture in a process without an open SQLite connection to this
