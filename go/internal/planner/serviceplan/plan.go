@@ -24,11 +24,12 @@ type Inspection struct {
 }
 
 type Resource struct {
-	ID             string   `json:"actionId"`
-	Kind           string   `json:"kind"`
-	Name           string   `json:"name"`
-	Billable       bool     `json:"billable"`
-	CostAttributes []string `json:"costAttributes"`
+	ID              string   `json:"actionId"`
+	Kind            string   `json:"kind"`
+	Name            string   `json:"name"`
+	Billable        bool     `json:"billable"`
+	RequiresConfirm bool     `json:"requiresConfirm"`
+	CostAttributes  []string `json:"costAttributes"`
 }
 
 type Change struct {
@@ -161,6 +162,7 @@ func (p Plan) Confirmations() []string {
 }
 
 var addressPattern = regexp.MustCompile(`^[a-z][a-z0-9_]*\.[a-z_][a-z0-9_]*$`)
+var nonKeyChar = regexp.MustCompile(`[^a-z0-9_]`)
 
 func (c Change) valid() bool {
 	if !addressPattern.MatchString(c.Address) || !strings.HasPrefix(c.Address, c.Type+".") ||
@@ -199,8 +201,21 @@ func (c Change) valid() bool {
 }
 
 func (m Resource) supports(provider string, c Change) bool {
-	if m.Kind != "service" || m.Name == "" || m.ID != "service:"+m.Name ||
-		!m.Billable || len(m.CostAttributes) == 0 {
+	if m.Kind != "service" || m.Name == "" || m.ID != "service:"+m.Name {
+		return false
+	}
+	if c.Action == "delete" {
+		// The three builders use the same service key. A different service
+		// must not supply the confirmation just because its ID matches its name.
+		key := nonKeyChar.ReplaceAllString(strings.ToLower(m.Name), "_")
+		if c.Type == invoker {
+			key += "_public"
+		}
+		if c.Address != c.Type+"."+key || c.ConfirmAccess || slices.Contains(c.Attributes, "*") {
+			return false
+		}
+	}
+	if m.RequiresConfirm && (c.Action != "delete" || provider == "gcp") {
 		return false
 	}
 	switch provider {
@@ -211,14 +226,22 @@ func (m Resource) supports(provider string, c Change) bool {
 		return c.Type == "azurerm_container_app" && c.reviewedAzureIngress() &&
 			m.serviceChange(c, "template.*.min_replicas", "template.*.max_replicas")
 	case "gcp":
-		return c.reviewedCloudRun()
+		if !c.reviewedCloudRun() {
+			return false
+		}
+		if c.Action != "delete" {
+			return m.Billable && len(m.CostAttributes) != 0
+		}
+		// Retired services and worker migrations omit the cost paths.
+		return m.CostAttributes == nil || m.priced("template.*.scaling.*.min_instance_count", "template.*.scaling.*.max_instance_count")
 	}
 	return false
 }
 
 // The parser reports network changes on existing gateways only.
 func (c Change) reviewedAWSNetwork() bool {
-	if c.Action == "create" && (!slices.Contains(c.Attributes, "service_name") || !slices.Contains(c.Attributes, "network_configuration")) {
+	if (c.Action == "create" || c.Action == "delete") &&
+		(!slices.Contains(c.Attributes, "service_name") || !slices.Contains(c.Attributes, "network_configuration")) {
 		return false
 	}
 	if c.Action == "replace" && slices.Contains(c.Attributes, "network_configuration") {
@@ -237,9 +260,6 @@ func (c Change) reviewedAzureIngress() bool {
 		return false
 	}
 	f := c.Access[0]
-	if f.To != public && f.To != internal {
-		return false
-	}
 	changed := false
 	for _, path := range c.Paths {
 		if len(path) == 0 || path[0].Name != "ingress" {
@@ -256,20 +276,35 @@ func (c Change) reviewedAzureIngress() bool {
 			changed = true
 		}
 	}
+	if c.Action == "delete" {
+		return slices.Contains(c.Attributes, "name") && changed && (f.From == public || f.From == internal) && f.To == "resource absent"
+	}
+	if f.To != public && f.To != internal {
+		return false
+	}
 	if c.Action == "create" {
 		return slices.Contains(c.Attributes, "name") && changed && f.From == "resource absent" && c.ConfirmAccess == (f.To == public)
 	}
 	return (f.From == public || f.From == internal) && changed == (f.From != f.To) && c.ConfirmAccess == changed
 }
 
+func (m Resource) priced(minCost, maxCost string) bool {
+	return m.Billable && slices.Contains(m.CostAttributes, minCost) && slices.Contains(m.CostAttributes, maxCost)
+}
+
 func (m Resource) serviceChange(c Change, minCost, maxCost string) bool {
-	if !slices.Contains(m.CostAttributes, minCost) || !slices.Contains(m.CostAttributes, maxCost) {
+	// A recovered declaration can omit pricing entirely. If pricing is
+	// present, it still has to belong to this provider.
+	if c.Action == "delete" && !m.Billable && m.CostAttributes == nil {
+		return m.RequiresConfirm
+	}
+	if !m.priced(minCost, maxCost) {
 		return false
 	}
 	// The engine decides replacement, even if only a scaling field changed.
 	// In-place updates still require explicit capacity leaves.
 	if c.Action != "update" {
-		return (c.Action == "noop" || c.Action == "create" || c.Action == "replace") && !slices.Contains(c.Attributes, "*")
+		return (c.Action == "noop" || c.Action == "create" || c.Action == "replace" || c.Action == "delete") && !slices.Contains(c.Attributes, "*")
 	}
 	for _, path := range c.Paths {
 		if len(path) != 3 || path[1].Name != "0" || !overlaps(path, minCost) && !overlaps(path, maxCost) {
@@ -283,6 +318,9 @@ func (m Resource) serviceChange(c Change, minCost, maxCost string) bool {
 func (c Change) reviewedCloudRun() bool {
 	fields := make(map[string]bool)
 	for _, fact := range c.Access {
+		if c.Action == "delete" && (fact.From == "resource absent" || fact.To != "resource absent") {
+			return false
+		}
 		if !fact.recognized(c.Type) || fields[fact.Field] ||
 			fact.From != fact.To && fact.To != "resource absent" && !c.ConfirmAccess {
 			return false
@@ -291,6 +329,9 @@ func (c Change) reviewedCloudRun() bool {
 	}
 	switch c.Type {
 	case cloudRun:
+		if c.Action == "delete" {
+			return slices.Contains(c.Attributes, "name")
+		}
 		if c.Action == "update" || c.Action == "replace" || c.UpdateOnImport {
 			for _, key := range []string{"ingress", "iap_enabled"} {
 				if slices.Contains(c.Attributes, key) && !fields[key] {

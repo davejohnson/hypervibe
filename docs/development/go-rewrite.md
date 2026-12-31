@@ -252,8 +252,15 @@ test live credentials, select an account, renew sessions or migrate a store.
 
 The same offline examples cover AWS ECS Express Mode, Azure Container Apps
 and GCP Cloud Run. An unchanged service has no operations. Raising either
-capacity limit requires cost confirmation. Deleting an unmanaged service
-produces a blocker and no operation.
+capacity limit requires cost confirmation.
+
+Deleting a managed service requires explicit confirmation for that service
+ID. Go checks the service key against the mapped address and keeps the
+engine's deletion order, including removal of a public Cloud Run grant.
+An unmanaged delete adds a blocker and no operation, even alongside a managed
+delete. The AWS and Azure examples also pass synthetic prior declarations
+through the TypeScript project-state reader. A matching stored ID in a
+different account or subscription stays blocked.
 
 Creating a service requires confirmation for its cost. Both replacement
 orders produce one billable replacement that requires explicit confirmation,
@@ -267,8 +274,9 @@ the service mappings from the AWS and Azure builders or the Cloud Run
 recording. Each example supplies only the observed addresses. Go rejects
 missing mapped addresses and mappings for another service provider. For AWS
 and Azure, in-place updates are limited to minimum and maximum capacity.
-Unknown Azure ingress, standalone managed deletions and imports stop those
-previews. Go cannot inspect or approve saved AWS or Azure plans.
+Unknown Azure ingress and imports stop those previews. Go receives mappings
+after the TypeScript ownership checks. It cannot independently establish
+native ownership or approve saved AWS or Azure plans.
 
 The [pinned engine test](../../src/adapters/engine/opentofu/__tests__/cloud-run-scaling-plan.test.ts)
 runs OpenTofu 1.13.9 and the Google provider 8.9.0 against synthetic Cloud Run

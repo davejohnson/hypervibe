@@ -158,7 +158,7 @@ func TestServiceScaling(t *testing.T) {
 			}
 			bad := c
 			bad.Action = "delete"
-			reject("standalone deletion", bad, m)
+			reject("resize relabeled as a deletion", bad, m)
 			bad = c
 			bad.ConfirmAccess = true
 			reject("access approval", bad, m)
