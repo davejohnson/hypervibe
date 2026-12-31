@@ -3,7 +3,7 @@ import { projectSpecSchema } from '../../domain/spec/spec.schema.js';
 import { engineEnvironmentProblems } from '../../domain/services/infrastructure-engine-selection.js';
 import { buildCloudRunConfiguration, planWithCloudRunRevisionMinimums } from '../../adapters/providers/gcp/tofu/gcp-engine.backend.js';
 import { buildEngineInput, gcpStorageSettings } from '../infrastructure-engine.js';
-import { describeStorageAutoTieringChanges } from '../engine-shared.js';
+import { describeCronSchedulePauseChanges, describeStorageAutoTieringChanges } from '../engine-shared.js';
 import { buildAwsEngineInput, awsEngineProblems } from '../infrastructure-engine-aws.js';
 import { azureEngineProblems, buildAzureEngineInput } from '../infrastructure-engine-azure.js';
 import { buildAwsConfiguration } from '../../adapters/providers/aws/tofu/aws-engine.config.js';
@@ -71,6 +71,43 @@ describe('fixed-size Fargate workers', () => {
     expect(review).toMatchObject({ blockers: [], actions: [{ id: 'service:worker', type: 'update', requiresConfirm: true,
       diff: [{ field: 'aws_ecs_service.desired_count' }] }] });
   });
+
+  it.each([
+    [true, 'DISABLED'],
+    [false, 'ENABLED'],
+    [undefined, undefined],
+  ] as const)('plans, describes, and prices AWS scheduled jobs with cronPaused=%s', (cronPaused, expectedState) => {
+    const spec = projectSpecSchema.parse({ version: 1, project: 'studio', environments: { staging: {
+      hosting: { provider: 'aws' },
+      services: {
+        web: {},
+        catchup: { workloadKind: 'cron', cronSchedule: '0 4 * * *', startCommand: 'npm run catchup', ...(cronPaused !== undefined ? { cronPaused } : {}) },
+      },
+    } } });
+    const context = { prefix: 'hv-studio', parameterPath: '/hypervibe/s1/', environment: { id: 's1', platformBindings: {} },
+      connection: { accountId: '111122223333', region: 'us-west-2' } };
+    const configuration = buildAwsConfiguration(buildAwsEngineInput(spec, 'staging', context as never, { secretKeys: [], image: 'registry/app:test' }));
+    const schedule = (configuration.files['tasks.tf.json'] as any).resource.aws_scheduler_schedule.catchup;
+    expect(schedule.state).toBe(expectedState);
+    if (expectedState === undefined) expect(schedule).not.toHaveProperty('state');
+
+    const lines = estimateAwsMonthlyCost(spec.environments.staging!);
+    if (cronPaused) {
+      expect(lines.find(line => line.item.includes('Scheduled job catchup (paused)'))?.estimate).toContain('$0');
+      expect(lines.find(line => line.item.includes('scheduled job(s) on Fargate'))).toBeUndefined();
+    } else {
+      expect(lines.find(line => line.item.includes('1 scheduled job(s) on Fargate'))).toBeDefined();
+    }
+
+    const review = translateEnginePlan({ provider: 'aws', configuration,
+      segment: { id: 'test', engine: 'opentofu', planDigest: 'p', configurationDigest: 'c', engineVersion: '1', providerVersions: {} },
+      parsed: parseEnginePlan(JSON.stringify({ resource_changes: [{ address: 'aws_scheduler_schedule.catchup', type: 'aws_scheduler_schedule', mode: 'managed',
+        change: { actions: ['update'], before: { state: cronPaused ? 'ENABLED' : 'DISABLED' }, after: { state: cronPaused ? 'DISABLED' : 'ENABLED' } } }] })) });
+    describeCronSchedulePauseChanges(review.actions, spec.environments.staging!, 'aws_scheduler_schedule.state');
+    expect(review).toMatchObject({ blockers: [], actions: [{ id: 'service:catchup', type: 'update', requiresConfirm: true,
+      reason: expect.stringContaining(cronPaused ? 'pause this scheduled job' : 'resume this scheduled job'),
+      diff: [{ field: 'aws_scheduler_schedule.state' }] }] });
+  });
 });
 
 describe('production settings on Google Cloud', () => {
@@ -94,6 +131,102 @@ describe('production settings on Google Cloud', () => {
     expect(pool.lifecycle[0].ignore_changes).not.toContain('scaling[0].manual_instance_count');
     expect(resources.google_cloud_scheduler_job).toBeUndefined();
     expect(files['cloudrun.tf.json'].resource.google_cloud_run_v2_service.web).toBeDefined();
+  });
+
+  it.each([
+    ['cloudrun', { workloadKind: 'web' }],
+    ['cloudrun', { workloadKind: 'worker' }],
+    ['aws', { workloadKind: 'web' }],
+    ['aws', { workloadKind: 'worker' }],
+    ['azure', { workloadKind: 'cron', cronSchedule: '0 4 * * *', startCommand: 'npm run job' }],
+    ['railway', { workloadKind: 'cron', cronSchedule: '0 4 * * *', startCommand: 'npm run job' }],
+  ])('rejects cronPaused when %s cannot pause that workload', (provider, service) => {
+    const result = projectSpecSchema.safeParse({ version: 1, project: 'studio', environments: { staging: {
+      hosting: { provider }, services: { job: { ...service as object, cronPaused: true } },
+    } } });
+    expect(result.success).toBe(false);
+    if (!result.success) expect(result.error.issues.map(issue => issue.path.at(-1))).toContain('cronPaused');
+  });
+
+  it('plans GCP cronPaused: true without ignore_changes, describes the pause, and prices it at $0', () => {
+    const spec = projectSpecSchema.parse({ version: 1, project: 'studio', environments: { staging: {
+      hosting: { provider: 'cloudrun' },
+      services: {
+        web: {},
+        catchup: { workloadKind: 'cron', cronSchedule: '0 4 * * *', startCommand: 'npm run catchup', cronPaused: true },
+        mediacopy: { workloadKind: 'cron', cronSchedule: '*/15 * * * *', startCommand: 'npm run media' },
+      },
+    } } });
+    const config = buildCloudRunConfiguration({ ...engineInput(spec), runtimeServiceAccountEmail: 'runtime@demo-project.iam.gserviceaccount.com' });
+    const schedules = (config.files['jobs.tf.json'] as any).resource.google_cloud_scheduler_job;
+    expect(schedules.catchup_schedule.paused).toBe(true);
+    expect(schedules.catchup_schedule).not.toHaveProperty('lifecycle');
+    expect(schedules.mediacopy_schedule.paused).toBe(true);
+    expect(schedules.mediacopy_schedule.lifecycle).toEqual([{ ignore_changes: ['paused'] }]);
+
+    const lines = estimateMonthlyCost(spec.environments.staging!);
+    expect(lines.find(line => line.item === 'Scheduled job catchup (paused)')?.estimate).toContain('$0');
+    expect(lines.find(line => line.item === '1 scheduled job(s)')).toBeDefined();
+
+    const review = translateEnginePlan({ provider: 'gcp', configuration: config,
+      segment: { id: 'test', engine: 'opentofu', planDigest: 'p', configurationDigest: 'c', engineVersion: '1', providerVersions: {} },
+      parsed: parseEnginePlan(JSON.stringify({ resource_changes: [{ address: 'google_cloud_scheduler_job.catchup_schedule', type: 'google_cloud_scheduler_job', mode: 'managed',
+        change: { actions: ['update'], before: { paused: false }, after: { paused: true } } }] })) });
+    describeCronSchedulePauseChanges(review.actions, spec.environments.staging!, 'google_cloud_scheduler_job.paused');
+    expect(review).toMatchObject({ blockers: [], actions: [{ id: 'service:catchup', type: 'update', requiresConfirm: true,
+      reason: expect.stringContaining('pause this scheduled job'),
+      diff: [{ field: 'google_cloud_scheduler_job.paused' }] }] });
+  });
+
+  it('resumes a released paused GCP cron job on replan without ever enabling a holding-image job', async () => {
+    const spec = projectSpecSchema.parse({ version: 1, project: 'studio', environments: { staging: {
+      hosting: { provider: 'cloudrun' },
+      services: {
+        released: { workloadKind: 'cron', cronSchedule: '0 4 * * *', startCommand: 'npm run catchup', cronPaused: false },
+        unreleased: { workloadKind: 'cron', cronSchedule: '0 5 * * *', startCommand: 'npm run init', cronPaused: false },
+      },
+    } } });
+    const input = engineInput(spec);
+    const passes: Array<{ releasedPaused: unknown; releasedLifecycle: unknown; unreleasedPaused: unknown; unreleasedLifecycle: unknown }> = [];
+    const accepted = await planWithCloudRunRevisionMinimums(input.services, async verify => {
+      const files = buildCloudRunConfiguration({ ...input, runtimeServiceAccountEmail: 'runtime@demo-project.iam.gserviceaccount.com' }).files as Record<string, any>;
+      const schedules = files['jobs.tf.json'].resource.google_cloud_scheduler_job;
+      passes.push({
+        releasedPaused: schedules.released_schedule.paused,
+        releasedLifecycle: schedules.released_schedule.lifecycle,
+        unreleasedPaused: schedules.unreleased_schedule.paused,
+        unreleasedLifecycle: schedules.unreleased_schedule.lifecycle,
+      });
+      return verify({ resource_changes: [
+        { address: 'google_cloud_run_v2_job.released', change: { actions: ['no-op'], before: { template: [{ template: [{ containers: [{ image: 'us-west1-docker.pkg.dev/demo/app@sha256:' + 'a'.repeat(64) }] }] }] } } },
+        { address: 'google_cloud_scheduler_job.released_schedule', change: { actions: ['no-op'], before: { paused: true } } },
+        { address: 'google_cloud_run_v2_job.unreleased', change: { actions: ['no-op'], before: { template: [{ template: [{ containers: [{ image: 'us-docker.pkg.dev/cloudrun/container/hello@sha256:' + 'b'.repeat(64) }] }] }] } } },
+        { address: 'google_cloud_scheduler_job.unreleased_schedule', change: { actions: ['no-op'], before: { paused: true } } },
+      ] });
+    });
+    expect(accepted).toBe(true);
+    expect(passes).toEqual([
+      { releasedPaused: true, releasedLifecycle: [{ ignore_changes: ['paused'] }], unreleasedPaused: true, unreleasedLifecycle: [{ ignore_changes: ['paused'] }] },
+      { releasedPaused: false, releasedLifecycle: undefined, unreleasedPaused: true, unreleasedLifecycle: [{ ignore_changes: ['paused'] }] },
+    ]);
+
+    // Replacing a previously released job recreates it on the holding image, so the schedule MUST stay paused.
+    const replaceSpec = projectSpecSchema.parse({ version: 1, project: 'studio', environments: { staging: {
+      hosting: { provider: 'cloudrun' },
+      services: { replaced: { workloadKind: 'cron', cronSchedule: '0 4 * * *', startCommand: 'npm run catchup', cronPaused: false } },
+    } } });
+    const replaceInput = engineInput(replaceSpec);
+    let replacePasses = 0;
+    const replaceAccepted = await planWithCloudRunRevisionMinimums(replaceInput.services, async verify => {
+      replacePasses += 1;
+      return verify({ resource_changes: [
+        { address: 'google_cloud_run_v2_job.replaced', change: { actions: ['delete', 'create'], before: { template: [{ template: [{ containers: [{ image: 'us-west1-docker.pkg.dev/demo/app@sha256:' + 'a'.repeat(64) }] }] }] } } },
+        { address: 'google_cloud_scheduler_job.replaced_schedule', change: { actions: ['no-op'], before: { paused: true } } },
+      ] });
+    });
+    expect(replaceAccepted).toBe(true);
+    expect(replacePasses).toBe(1);
+    expect(replaceInput.services[0]?.observedPausedSchedule).toBeUndefined();
   });
 
   it.each([

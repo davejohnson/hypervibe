@@ -145,7 +145,8 @@ export async function releaseAwsEngineServices(ctx: CommandContext, params: Engi
           ? { ...exact, ...(queueWorker ? { queueWorker: true } : {}), expectedCreatedAt: await awsReleaseCreationTime(target, 'ecs-task', resource, queueWorker).catch(() => undefined) }
           : exact;
         result = await releaseTask(target, name, resource, image, !taskOnly, task,
-          kind === 'web' ? { startCommand: environmentSpec.services[name]!.startCommand } : undefined);
+          kind === 'web' ? { startCommand: environmentSpec.services[name]!.startCommand } : undefined,
+          kind === 'cron' && environmentSpec.services[name]!.cronPaused ? { cronPaused: true } : undefined);
       }
       if (boundRelease && taskOnly && result.status === 'released') {
         const confirmed = await inspect(name, target.environmentId).catch(() => undefined);
@@ -283,7 +284,8 @@ export async function prepareAwsRollback(ctx: CommandContext, params: EngineRoll
         return { service: w.name, status: 'unknown', message: 'AWS did not confirm the exact current task family.' };
       const result = await releaseTask(target, w.name, w.resource, w.image, !taskOnly, { clusterArn, taskDefinitionArn: definition, expectedCreatedAt: verified.get(w.name)!,
         ...(queueWorker ? { queueWorker: true } : {}),
-        ...(!taskOnly ? { serviceArn: w.resource } : {}) });
+        ...(!taskOnly ? { serviceArn: w.resource } : {}) }, undefined,
+        w.kind === 'cron' && services[w.name]!.cronPaused ? { cronPaused: true } : undefined);
       if (result.status === 'released' && result.taskDefinitionArn) {
         const latest = ctx.repos.environments.findById(context.environment.id)!;
         const current = latest.platformBindings.services as Record<string, EngineWorkloadBinding>;

@@ -139,6 +139,7 @@ describe('terminal-diagram', () => {
       hosting: { provider: 'cloudrun' }, services: {
         queued: { workloadKind: 'worker', mode: 'on-demand' }, fixed: { workloadKind: 'worker' },
         paused: { workloadKind: 'worker', workerPaused: true },
+        catchup: { workloadKind: 'cron', cronSchedule: '0 4 * * *', startCommand: 'npm run catchup', cronPaused: true },
       },
     } } });
     const diagram = (live?: LiveEnvironmentOverlay) => buildEnvironmentDiagramModel(spec, 'staging', spec.environments.staging!, live);
@@ -146,6 +147,10 @@ describe('terminal-diagram', () => {
     expect(offline.nodes.find(n => n.id === 'service:queued')?.body[0]?.text).toBe('on-demand');
     expect(offline.nodes.find(n => n.id === 'service:fixed')?.body[0]?.text).toBe('always-on');
     expect(offline.nodes.find(n => n.id === 'service:paused')?.body[0]?.text).toBe('pause requested');
+    const pausedCron = offline.nodes.find(n => n.id === 'service:catchup')!;
+    expect(pausedCron.body[0]?.text).toBe('pause requested');
+    expect(pausedCron.dashed).toBe(true);
+    expect(pausedCron.details).toContain('Mode: pause requested');
     const current = diagram({ services: { queued: { activity: 'idle', status: 'Idle' } } });
     const worker = current.nodes.find(n => n.id === 'service:queued')!;
     expect(worker.body[0]?.text).toBe('Idle');

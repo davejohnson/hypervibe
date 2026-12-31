@@ -104,6 +104,8 @@ export interface AwsJobInput extends AwsTaskInput {
   /** Five-field cron schedule and IANA time zone. */
   schedule: string;
   timeZone?: string;
+  /** Hold the EventBridge Scheduler trigger disabled when true; explicitly enable when false. */
+  paused?: boolean;
 }
 
 /** Converts a five-field cron to EventBridge Scheduler's six-field form (day-of-week 1-7, one day field '?'). */

@@ -88,7 +88,8 @@ export async function inspectAwsManualWorkload(input: {
     if (queueOnDemand) {
       const wakeArn = awsWorkerWakeArn(target.accountId, target.region, resource);
       if (schedule.Arn !== expectedArn || schedule.State !== 'ENABLED' || schedule.Target?.Arn !== wakeArn) throw new Error(refused);
-    } else if (schedule.Arn !== expectedArn || schedule.State !== 'ENABLED' || schedule.Target?.Arn !== clusterArn
+    } else if (schedule.Arn !== expectedArn || (schedule.State !== 'ENABLED' && schedule.State !== 'DISABLED')
+      || schedule.Target?.Arn !== clusterArn
       || schedule.Target.EcsParameters?.TaskDefinitionArn !== recorded.familyArn) throw new Error(refused);
   }
   const current = currentId === bound.taskDefinitionArn ? snapshot : await read(currentId);

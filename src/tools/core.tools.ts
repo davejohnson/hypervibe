@@ -1651,7 +1651,7 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
           environment: retainedEnvironment,
         });
         engine.warnings.push(...cloudflareStatusDrift.warnings);
-        return commandSuccess({ environment: envName, specRevision: specResult.revision, engine: 'opentofu', accessReview: access(), coverage: { runtimeWorkers: 'included', infrastructure: 'hv_plan', repositoryFiles: 'outside infrastructure status' }, workers: engine.workers, ...retained, ...observations }, {
+        return commandSuccess({ environment: envName, specRevision: specResult.revision, engine: 'opentofu', accessReview: access(), coverage: { runtimeWorkers: 'included', infrastructure: 'hv_plan', repositoryFiles: 'outside infrastructure status' }, workers: engine.workers, ...(engine.schedules?.length ? { schedules: engine.schedules } : {}), ...retained, ...observations }, {
           warnings: [...engine.warnings, ...residency],
           hint: engine.warnings.length ? 'Fix the warnings above, then check hv_status again.' : 'Run hv_plan scope="infrastructure" to check infrastructure drift.',
           next: engine.warnings.length ? ['hv_plan'] : ['hv_plan', 'hv_health'],

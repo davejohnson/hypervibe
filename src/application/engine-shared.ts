@@ -145,6 +145,21 @@ export function describeFixedWorkerCountChanges(actions: PlanAction[], environme
   }
 }
 
+export function describeCronSchedulePauseChanges(actions: PlanAction[], environment: EnvironmentSpec, scheduleField: string): void {
+  for (const action of actions) {
+    if (action.resource.kind !== 'service') continue;
+    const job = environment.services[action.resource.name];
+    if (action.type === 'update' && job?.workloadKind === 'cron'
+      && action.diff?.some(change => change.field === scheduleField)) {
+      const effect = job.cronPaused
+        ? 'pause this scheduled job so it stops running on its schedule'
+        : 'resume this scheduled job so it runs on its schedule again';
+      action.reason = `Hypervibe will ${effect}. ${action.reason}`;
+      action.requiresConfirm = true;
+    }
+  }
+}
+
 /** Plain-language review text for storage auto-tiering. Costs are described, never quoted: the clouds change their rates. */
 export const storageAutoTieringNotes = {
   gcp: {
