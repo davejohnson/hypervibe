@@ -148,9 +148,8 @@ validation, plugin checks, adoption and changes.
 ### Reading deployment receipts
 
 Use `runs --input - --json` or `hv_runs` with the exact project name,
-stable environment key and lowercase version 4 UUID of one local `apply` or
-`deploy` attempt.
-For example, this input selects one attempt even after a retry.
+stable environment key and one lowercase version 4 UUID. A run ID selects
+one local apply or deploy attempt even after a retry.
 
 ```json
 {"action":"get","project":"demo","env":"prod","runId":"aaaaaaaa-bbbb-4ccc-8ddd-000000000001"}
@@ -163,9 +162,30 @@ one snapshot. It returns `data.status`, `data.receiptCount` and, when present,
 `data.lastStep`. The last step can succeed while the run fails. Both actions
 check the full history before returning an outcome.
 
-The reader checks that the environment belongs to the project and the attempt
-belongs to both. Missing and out-of-scope records return the same error. The
-reader never switches to the latest attempt.
+If you only have a saved plan ID, use it in place of the run ID for progress.
+This example waits up to 25 seconds for a change.
+
+```json
+{"action":"progress","project":"demo","env":"prod","planId":"aaaaaaaa-bbbb-4ccc-8ddd-000000000002","waitSeconds":25}
+```
+
+| Local evidence | What the reader follows |
+| --- | --- |
+| Plan without an apply | Return when an attempt appears. If none appears, `no_apply_recorded` means the outcome is unknown. Check the original command before retrying. |
+| Plan with attempts | Choose the most recently inserted apply for that plan in the same project and environment. |
+| Active attempt | Stay on its run ID. Return when the status or receipt count changes, the attempt ends or the wait expires. A quiet interval gives no reason to restart. |
+| Attempt disappears or moves out of scope | Stop. Never switch to another attempt during a wait. |
+
+Use the active result's `data.suggestedCall` to keep watching that run across
+requests. It includes the project, environment key, run ID, a 25-second wait
+and `afterReceipt`. This count makes the next read return immediately if a
+receipt arrived between calls. A fresh plan lookup can select a newer retry.
+Only progress accepts `waitSeconds` (0 to 45, default 0), and `afterReceipt`
+requires a run ID. Each read releases the snapshot before waiting.
+
+The reader checks that the environment belongs to the project and each
+selected record belongs to both. Missing and out-of-scope records return
+the same error.
 
 Receipts preserve append order, status and time. The same step always has the
 same number within an attempt. Step names, results, plans and raw errors stay
@@ -178,9 +198,9 @@ a receipt array over 1 MiB or 4,096 entries.
 
 Only the saved run can establish local success. A pending run with a completion
 time has ended with an unknown outcome. An apply marked interrupted remains
-failed, with `interrupted` set to true. Every non-success status tells the
-agent to stop and report. The candidate cannot verify cloud outcomes, mark a
-run interrupted, wait for changes or restart an operation.
+failed, with `interrupted` set to true. Only active progress suggests waiting.
+Other non-success results tell the agent to stop and report. The candidate
+cannot verify cloud outcomes, mark a run interrupted or restart an operation.
 
 The [step state machine](../../go/internal/state/runs.go) starts settled.
 A pending receipt needs a success for that same step. Skipping leaves the

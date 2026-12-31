@@ -8,7 +8,10 @@ import { INTERRUPTED_APPLY, RunRepository } from '../../.build/runtime-source/ad
 export async function checkRuns(db, client, call) {
   const tool = (await client.listTools()).tools.find(t => t.name === 'hv_runs');
   assert.equal(tool?.annotations?.readOnlyHint, true, 'hv_runs must be read-only');
-  assert.deepEqual(tool.inputSchema.required.toSorted(), ['action', 'env', 'project', 'runId']);
+  assert.deepEqual(tool.inputSchema.required.toSorted(), ['action', 'env', 'project']);
+  assert.equal(tool.inputSchema.oneOf, undefined);
+  assert.equal(tool.inputSchema.properties.planId.pattern, tool.inputSchema.properties.runId.pattern);
+  assert.equal(tool.inputSchema.properties.waitSeconds.maximum, 45);
   assert.deepEqual(tool.inputSchema.properties.action.enum, ['get', 'progress']);
 
   const projects = new ProjectRepository();
@@ -22,6 +25,9 @@ export async function checkRuns(db, client, call) {
   const scope = { projectId: project.id, environmentId: environment.id };
   const get = runId => ({ action: 'get', project: 'store', env: 'prod', runId });
   const progress = runId => ({ ...get(runId), action: 'progress' });
+  const follow = (runId, afterReceipt) => ({
+    command: 'hv_runs', input: { ...progress(runId), afterReceipt, waitSeconds: 25 },
+  });
   const receipt = (id, step, status) => runs.addReceipt(id, {
     step: 'untrusted-marker-' + step, status, timestamp: new Date().toISOString(), result: { value: 'fixture-secret' },
   });
@@ -55,17 +61,22 @@ export async function checkRuns(db, client, call) {
 
     const snapshot = await call('runs', progress(id));
     const { receipts, id: runId, ...details } = run;
+    const active = status === 'running' || (status === 'pending' && !run.completedAt);
     assert.equal(snapshot.result.ok, true);
     assert.deepEqual(snapshot.result.data, {
       ...details, runId, receiptCount: receipts.length, ...(receipts.length && { lastStep: receipts.at(-1) }),
+      ...(active && { suggestedCall: follow(id, receipts.length) }),
     });
-    assert.deepEqual(snapshot.result.agentInstruction, result.agentInstruction);
+    assert.deepEqual(snapshot.result.agentInstruction, active ? undefined : result.agentInstruction);
     const text = snapshot.mcp.content[0].text;
     assert(text.includes(status) && text.includes(`Receipt count · ${receipts.length}`));
     assert.equal(text.match(/Step \d+ ·/g)?.length ?? 0, receipts.length ? 1 : 0);
     const last = receipts.at(-1);
     if (last) assert(text.includes(`Step ${last.stepNumber} · ${last.status} · ${last.timestamp}`));
-    if (result.agentInstruction) assert(text.includes(result.agentInstruction.message));
+    if (active) {
+      assert.match(text, /wait.*do not restart/i);
+      assert(text.includes(JSON.stringify(snapshot.result.data.suggestedCall)), 'missing exact follow-up call');
+    } else if (result.agentInstruction) assert(text.includes(result.agentInstruction.message));
     if (status === 'pending') assert.match(text, run.completedAt ? /ended with an unknown outcome/ : /no recorded completion/);
   }
 
@@ -86,15 +97,31 @@ export async function checkRuns(db, client, call) {
 
   const plan = runs.create({ ...scope, type: 'plan' });
   runs.updateStatus(plan.id, 'succeeded');
+  const track = { action: 'progress', project: 'store', env: 'prod', planId: plan.id };
+  const missing = await call('runs', track);
+  assert.deepEqual(missing.result.data, { project: 'store', environment: 'prod', status: 'no_apply_recorded' });
+  assert.equal(missing.result.agentInstruction.action, 'stop_and_report');
+  assert.match(missing.mcp.content[0].text, /unknown.*do not retry/i);
   const reserve = () => {
     const result = runs.reserveApply({ ...scope, planRunId: plan.id, environmentName: environment.name, specRevision: 1 });
     assert(result.reserved);
     return result.run.id;
   };
   const first = reserve();
+  const watching = (await call('runs', track)).result.data;
+  assert.equal(watching.runId, first);
+  assert.deepEqual(watching.suggestedCall, follow(first, 0));
   receipt(first, 'release', 'success');
+  const changed = (await call('runs', watching.suggestedCall.input)).result.data;
+  assert.deepEqual(changed.suggestedCall, follow(first, 1));
   runs.updateStatus(first, 'failed');
   const next = reserve();
+  const ended = (await call('runs', changed.suggestedCall.input)).result;
+  assert.equal(ended.data.runId, first);
+  assert.equal(ended.data.status, 'failed');
+  assert.equal(ended.data.suggestedCall, undefined);
+  assert.equal(ended.agentInstruction.action, 'stop_and_report');
+  assert.equal((await call('runs', track)).result.data.runId, next);
   // Recreate historical databases that allowed another attempt after
   // interruption. New reservations reject that replay.
   db.prepare('UPDATE runs SET error = ? WHERE id = ?').run(INTERRUPTED_APPLY, first);
@@ -104,6 +131,13 @@ export async function checkRuns(db, client, call) {
   runs.updateStatus(next, 'succeeded');
   await read(next, 'succeeded', [[1, 'pending'], [1, 'pending'], [1, 'success']]);
   await read(first, 'failed', [[1, 'success']], true);
+  const completed = (await call('runs', { ...progress(next), waitSeconds: 0, afterReceipt: 3 })).result;
+  assert.deepEqual((await call('runs', { ...track, waitSeconds: 45 })).result, completed);
+  const link = db.prepare('SELECT plan FROM runs WHERE id = ?').get(next).plan;
+  const relink = db.prepare('UPDATE runs SET plan = ? WHERE id = ?');
+  relink.run(`{"planRunId":"${deploy.id}","planRunId":"${plan.id}"}`, next);
+  await refused(track, 'UNSUPPORTED');
+  relink.run(link, next);
 
   // A native release saves intent, then the provider's acknowledgment,
   // then the outcome for that same commit and deployment.
@@ -158,13 +192,23 @@ export async function checkRuns(db, client, call) {
     await read(id, status, [[1, step]]);
   }
   const input = get(next);
-  await refused({ ...progress(next), waitSeconds: 25 }, 'VALIDATION');
-  await refused({ ...progress(next), afterReceipt: 3 }, 'VALIDATION');
+  for (const patch of [{ waitSeconds: -1 }, { waitSeconds: 46 }, { waitSeconds: null },
+    { waitSeconds: 1.5 }, { afterReceipt: null }, { afterReceipt: -1 }, { planId: plan.id }, { runId: undefined }]) {
+    await refused({ ...progress(next), ...patch }, 'VALIDATION');
+  }
+  for (const patch of [{ afterReceipt: 0 }, { planId: 'fixture-secret' }, { action: 'get' }]) {
+    await refused({ ...track, ...patch }, 'VALIDATION');
+  }
+  await refused({ ...input, waitSeconds: 0 }, 'VALIDATION');
+  await refused({ ...input, afterReceipt: 0 }, 'VALIDATION');
   for (const patch of [{ project: undefined }, { env: undefined }, { runId: undefined }, { action: undefined },
     { action: 'mark-interrupted' }, { confirmStopped: true }, { planId: plan.id }, { runId: 'fixture-secret' }, { evn: 'prod' }]) {
     await refused({ ...input, ...patch }, 'VALIDATION');
   }
   const absent = await refused(get('aaaaaaaa-bbbb-4ccc-8ddd-000000000001'), 'NOT_FOUND');
+  for (const patch of [{ project: 'other' }, { env: 'stage' }, { planId: next }]) {
+    assert.deepEqual(await refused({ ...track, ...patch }, 'NOT_FOUND'), absent);
+  }
   for (const patch of [{ project: 'other' }, { env: 'stage' }, { runId: plan.id }]) {
     assert.deepEqual(await refused({ ...input, ...patch }, 'NOT_FOUND'), absent);
     assert.deepEqual(await refused({ ...progress(next), ...patch }, 'NOT_FOUND'), absent);
@@ -173,13 +217,18 @@ export async function checkRuns(db, client, call) {
   // belong to different projects, even when their environment names match.
   db.prepare('UPDATE runs SET environment_id = ? WHERE id = ?').run(foreign.id, next);
   assert.deepEqual(await refused(input, 'NOT_FOUND'), absent);
+  assert.equal((await call('runs', track)).result.data.runId, first);
   db.prepare('UPDATE runs SET environment_id = ? WHERE id = ?').run(environment.id, next);
+  db.prepare('UPDATE runs SET project_id = ? WHERE id = ?').run(other.id, plan.id);
+  assert.deepEqual(await refused(track, 'NOT_FOUND'), absent);
+  db.prepare('UPDATE runs SET project_id = ? WHERE id = ?').run(project.id, plan.id);
   db.prepare('UPDATE runs SET status = CAST(status AS BLOB) WHERE id = ?').run(next);
   await refused(input, 'UNSUPPORTED');
   db.prepare("UPDATE runs SET status = 'succeeded' WHERE id = ?").run(next);
   receipt(next, 'other', 'pending');
   await refused(input, 'UNSUPPORTED');
   await refused(progress(next), 'UNSUPPORTED');
+  await refused(track, 'UNSUPPORTED');
   db.prepare("UPDATE runs SET receipts = ? WHERE id = ?").run('[{"status":"untrusted-marker"}]', next);
   await refused(input, 'UNSUPPORTED');
   // Exercise the pre-Git-remote project table on the same saved history.

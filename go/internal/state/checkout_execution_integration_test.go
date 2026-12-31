@@ -415,7 +415,7 @@ func TestCheckoutExecutionOtherEnvironment(t *testing.T) {
 	if err := f.db.Close(); err != nil {
 		t.Fatal(err)
 	}
-	run, err := NewReader().Run(t.Context(), q.Project, "other", other.ID)
+	run, err := NewReader().Run(t.Context(), RunQuery{Project: q.Project, Environment: "other", RunID: other.ID})
 	if err != nil || run == nil || run.Status != "running" || run.Interrupted || len(run.Receipts) != 0 || saved.Status != "running" || len(saved.Receipts) != 0 {
 		t.Fatalf("other environment changed: %+v %+v %v", run, saved, err)
 	}

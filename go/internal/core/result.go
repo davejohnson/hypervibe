@@ -123,14 +123,12 @@ func missing(p setup) Result {
 }
 
 func (r Result) Text() (string, error) {
+	var lines []string
+	var call any
 	if r.Error != nil {
-		lines := []string{r.Error.Message, r.AgentInstruction.Message}
-		if call := r.Error.Details.SuggestedCall; call != nil {
-			raw, err := json.Marshal(call)
-			if err != nil {
-				return "", fmt.Errorf("format suggested call: %w", err)
-			}
-			lines = append(lines, string(raw))
+		lines = []string{r.Error.Message, r.AgentInstruction.Message}
+		if retry := r.Error.Details.SuggestedCall; retry != nil {
+			call = retry
 		}
 		if setup := r.Error.Details.ConnectionSetup; setup != nil {
 			target := setup.DisplayName
@@ -139,13 +137,23 @@ func (r Result) Text() (string, error) {
 			}
 			lines = append(lines, target+" · "+setup.SetupMethod)
 		}
-		return strings.Join(lines, "\n"), nil
+	} else {
+		lines = []string{r.Data.text()}
+		if r.AgentInstruction != nil {
+			lines = append(lines, r.AgentInstruction.Message)
+		}
+		if p, ok := r.Data.(runProgress); ok && p.SuggestedCall != nil {
+			call = p.SuggestedCall
+		}
 	}
-	text := r.Data.text()
-	if r.AgentInstruction != nil {
-		text += "\n" + r.AgentInstruction.Message
+	if call != nil {
+		raw, err := json.Marshal(call)
+		if err != nil {
+			return "", fmt.Errorf("format suggested call: %w", err)
+		}
+		lines = append(lines, string(raw))
 	}
-	return text, nil
+	return strings.Join(lines, "\n"), nil
 }
 
 func (c catalog) text() string {

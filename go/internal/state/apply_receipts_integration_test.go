@@ -175,7 +175,7 @@ func TestApplyWorker(t *testing.T) {
 			t.Fatal("expected disposable worker directory")
 		}
 		if point == "inspect" {
-			run, err := NewReader().Run(t.Context(), "test-app", "staging", os.Getenv("HV_TEST_RUN"))
+			run, err := NewReader().Run(t.Context(), RunQuery{Project: "test-app", Environment: "staging", RunID: os.Getenv("HV_TEST_RUN")})
 			if err != nil || run == nil {
 				t.Fatalf("inspect run: %v", err)
 			}
