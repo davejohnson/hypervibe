@@ -1,6 +1,6 @@
 //go:build integration
 
-package cloudrun_test
+package serviceplan_test
 
 import (
 	"bytes"
@@ -12,13 +12,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/davejohnson/hypervibe/go/internal/planner/cloudrun"
+	"github.com/davejohnson/hypervibe/go/internal/planner/serviceplan"
 )
 
 func TestPlansMatchTypeScript(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "node", "../../../../test/runtime/cloud-run-plan.mjs")
+	cmd := exec.CommandContext(ctx, "node", "../../../../test/runtime/service-plan.mjs")
 	dir := t.TempDir()
 	cmd.Env = []string{"HOME=" + dir, "USERPROFILE=" + dir, "HYPERVIBE_DATA_DIR=" + dir}
 	output, err := cmd.CombinedOutput()
@@ -39,7 +39,7 @@ func TestPlansMatchTypeScript(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.Name, func(t *testing.T) {
-			plan, err := cloudrun.Preview(c.Observation)
+			plan, err := serviceplan.Preview(c.Observation)
 			if err != nil {
 				t.Fatal(err)
 			}

@@ -1,6 +1,6 @@
-// Package cloudrun previews service actions and checks saved OpenTofu reviews.
+// Package serviceplan previews service actions and checks saved Cloud Run reviews.
 // It has no credentials or apply capability.
-package cloudrun
+package serviceplan
 
 import (
 	"encoding/json/jsontext"

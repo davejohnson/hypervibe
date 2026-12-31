@@ -1,4 +1,4 @@
-package cloudrun
+package serviceplan
 
 import (
 	"bytes"
@@ -13,9 +13,9 @@ import (
 	"strings"
 )
 
-// Target comes from the selected local run and independently resolved GCP
+// CloudRunTarget comes from the selected local run and independently resolved GCP
 // environment. Configuration must be rebuilt, never copied from the saved file.
-type Target struct {
+type CloudRunTarget struct {
 	ProjectID, EnvironmentID, PlanID, EnginePlanID string
 	SpecRevision                                   int64
 	GCPProjectID, Region                           string
@@ -27,14 +27,14 @@ type Target struct {
 const EngineVersion = "1.13.9"
 const GoogleVersion = "8.9.0"
 
-// InspectionScope binds each engine address to its native service name.
-type InspectionScope struct {
+// CloudRunScope binds each engine address to its native service name.
+type CloudRunScope struct {
 	Project, Region string
 	Services        map[string]string
 }
 
-// Inspect returns parsed, value-free changes for the exact saved plan bytes.
-type Inspect func(context.Context, InspectionScope, []byte) (*Inspection, error)
+// InspectCloudRun returns parsed, value-free changes for the exact saved plan bytes.
+type InspectCloudRun func(context.Context, CloudRunScope, []byte) (*Inspection, error)
 
 type review struct {
 	Kind            string           `json:"kind"`
@@ -94,7 +94,7 @@ type segment struct {
 	UpdatedOnImport []string          `json:"updatedOnImport"`
 }
 
-func (r review) matches(t Target) bool {
+func (r review) matches(t CloudRunTarget) bool {
 	e := r.Engine
 	for _, a := range r.Actions {
 		if t.ServiceIDs[a.Resource.Name] == "" || t.Generations[a.Resource.Name] == "" {
@@ -119,10 +119,10 @@ func digest(data []byte) string {
 type configuration struct {
 	Files     jsontext.Value      `json:"files"`
 	Resources map[string]Resource `json:"resources"`
-	scope     InspectionScope
+	scope     CloudRunScope
 }
 
-func (c *configuration) bindServices(t Target) bool {
+func (c *configuration) bindServices(t CloudRunTarget) bool {
 	var files struct {
 		CloudRun struct {
 			Resource struct {
@@ -149,7 +149,7 @@ func (c *configuration) bindServices(t Target) bool {
 		}
 		seen[name] = true
 	}
-	c.scope = InspectionScope{Project: t.GCPProjectID, Region: t.Region, Services: make(map[string]string)}
+	c.scope = CloudRunScope{Project: t.GCPProjectID, Region: t.Region, Services: make(map[string]string)}
 	for address, m := range c.Resources {
 		if !seen[m.Name] {
 			return false
@@ -159,7 +159,7 @@ func (c *configuration) bindServices(t Target) bool {
 	return true
 }
 
-func checkedConfiguration(t Target, config jsontext.Value) (configuration, error) {
+func checkedConfiguration(t CloudRunTarget, config jsontext.Value) (configuration, error) {
 	// The native configuration digest covers only files. Changing a mapping
 	// can change which service or cost policy an operation is reviewed under.
 	expected := t.Configuration.Clone()
@@ -173,7 +173,7 @@ func checkedConfiguration(t Target, config jsontext.Value) (configuration, error
 	return saved, nil
 }
 
-func (r review) matchesFiles(t Target, file []byte, saved configuration) bool {
+func (r review) matchesFiles(t CloudRunTarget, file []byte, saved configuration) bool {
 	planHash, configHash := digest(file), digest(saved.Files)
 	mutating := false
 	for _, a := range r.Actions {
@@ -246,9 +246,9 @@ func (a reviewAction) matches(want Action) bool {
 		a.Reason == "OpenTofu will "+strings.Join(operations, ", ")+"."
 }
 
-// CheckReview compares a browser-approved document with every operation,
+// CheckCloudRunReview compares a browser-approved document with every operation,
 // including changes that need no separate confirmation. It grants no authority.
-func CheckReview(ctx context.Context, t Target, raw, file, config []byte, inspect Inspect) error {
+func CheckCloudRunReview(ctx context.Context, t CloudRunTarget, raw, file, config []byte, inspect InspectCloudRun) error {
 	var r review
 	if decode(raw, &r) != nil || !r.matches(t) {
 		return errors.New("unsupported or stale Cloud Run review")

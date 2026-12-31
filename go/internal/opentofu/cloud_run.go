@@ -11,7 +11,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/davejohnson/hypervibe/go/internal/planner/cloudrun"
+	"github.com/davejohnson/hypervibe/go/internal/planner/serviceplan"
 )
 
 const (
@@ -39,18 +39,18 @@ type resourceChange struct {
 	} `json:"change"`
 }
 
-func parseCloudRun(scope cloudrun.InspectionScope, data []byte) (*cloudrun.Inspection, error) {
+func parseCloudRun(scope serviceplan.CloudRunScope, data []byte) (*serviceplan.Inspection, error) {
 	var doc struct {
 		Format  string           `json:"format_version"`
 		Version string           `json:"terraform_version"`
 		Errored *bool            `json:"errored"`
 		Changes []resourceChange `json:"resource_changes"`
 	}
-	if json.Unmarshal(data, &doc) != nil || doc.Format != "1.2" || doc.Version != cloudrun.EngineVersion ||
+	if json.Unmarshal(data, &doc) != nil || doc.Format != "1.2" || doc.Version != serviceplan.EngineVersion ||
 		doc.Errored == nil || *doc.Errored || len(doc.Changes) == 0 || len(doc.Changes) != len(scope.Services) {
 		return nil, errors.New("invalid OpenTofu plan")
 	}
-	result := &cloudrun.Inspection{Unsupported: []string{}}
+	result := &serviceplan.Inspection{Unsupported: []string{}}
 	seen := make(map[string]bool)
 	for _, row := range doc.Changes {
 		c, ok := row.observe(scope)
@@ -63,16 +63,16 @@ func parseCloudRun(scope cloudrun.InspectionScope, data []byte) (*cloudrun.Inspe
 	return result, nil
 }
 
-func (r resourceChange) observe(scope cloudrun.InspectionScope) (cloudrun.Change, bool) {
+func (r resourceChange) observe(scope serviceplan.CloudRunScope) (serviceplan.Change, bool) {
 	raw := r.Change
 	name := scope.Services[r.Address]
 	if name == "" || r.Address != r.Type+"."+r.Name || r.Provider != google || r.Mode != "managed" ||
 		r.Type != service && r.Type != invoker || len(r.Deposed)+len(r.Previous)+len(raw.Import) != 0 {
-		return cloudrun.Change{}, false
+		return serviceplan.Change{}, false
 	}
-	c := cloudrun.Change{
+	c := serviceplan.Change{
 		Address: r.Address, Type: r.Type, Sensitive: new(bool),
-		Attributes: []string{}, Paths: [][]cloudrun.Step{},
+		Attributes: []string{}, Paths: [][]serviceplan.Step{},
 	}
 	switch {
 	case slices.Equal(raw.Actions, []string{"no-op"}):
@@ -82,7 +82,7 @@ func (r resourceChange) observe(scope cloudrun.InspectionScope) (cloudrun.Change
 	case slices.Equal(raw.Actions, []string{"create", "delete"}), slices.Equal(raw.Actions, []string{"delete", "create"}):
 		c.Action = "replace"
 	default:
-		return cloudrun.Change{}, false
+		return serviceplan.Change{}, false
 	}
 	// State moves, imports and partially known identities need independent
 	// ownership evidence. Never infer their target from an address alone.
@@ -99,17 +99,17 @@ func (r resourceChange) observe(scope cloudrun.InspectionScope) (cloudrun.Change
 	}
 	if (raw.Before == nil) != (c.Action == "create") || (raw.After == nil) != (c.Action == "delete") ||
 		raw.Before != nil && !matches(raw.Before) || raw.After != nil && !matches(raw.After) {
-		return cloudrun.Change{}, false
+		return serviceplan.Change{}, false
 	}
 	for i, mask := range []any{raw.BeforeSensitive, raw.AfterSensitive, raw.Unknown} {
 		flag, ok := marked(mask, 0)
 		if !ok || hidden(mask, "project") || hidden(mask, "location") || hidden(mask, "name") {
-			return cloudrun.Change{}, false
+			return serviceplan.Change{}, false
 		}
 		if r.Type == invoker {
 			fields, _ := mask.(map[string]any)
 			if hidden(mask, "member") || hidden(mask, "role") || !unconditional(fields) {
-				return cloudrun.Change{}, false
+				return serviceplan.Change{}, false
 			}
 		}
 		if i < 2 && flag {
@@ -117,7 +117,7 @@ func (r resourceChange) observe(scope cloudrun.InspectionScope) (cloudrun.Change
 		}
 	}
 	if c.Action != "noop" && !diff(&c, raw.Before, raw.After, raw.Unknown, nil) {
-		return cloudrun.Change{}, false
+		return serviceplan.Change{}, false
 	}
 	r.access(&c)
 	return c, true
@@ -169,7 +169,7 @@ func hidden(mask any, key string) bool {
 // Keep list indexes numeric so map keys like "0" cannot match a cost wildcard.
 type missing struct{}
 
-func diff(c *cloudrun.Change, before, after, unknown any, path []cloudrun.Step) bool {
+func diff(c *serviceplan.Change, before, after, unknown any, path []serviceplan.Step) bool {
 	if len(path) > 64 || len(c.Paths) >= 8192 {
 		return false
 	}
@@ -197,7 +197,7 @@ func diff(c *cloudrun.Change, before, after, unknown any, path []cloudrun.Step) 
 				return missing{}
 			}
 			for i := range length {
-				index := cloudrun.Step{Name: strconv.Itoa(i), Index: true}
+				index := serviceplan.Step{Name: strconv.Itoa(i), Index: true}
 				if !diff(c, at(before, i), at(after, i), at(unknown, i), append(path, index)) {
 					return false
 				}
@@ -214,7 +214,7 @@ func diff(c *cloudrun.Change, before, after, unknown any, path []cloudrun.Step) 
 			}
 			for _, key := range slices.Sorted(maps.Keys(keys)) {
 				start := len(c.Paths)
-				if key == "" || !diff(c, at(before, key), at(after, key), at(unknown, key), append(path, cloudrun.Step{Name: key})) {
+				if key == "" || !diff(c, at(before, key), at(after, key), at(unknown, key), append(path, serviceplan.Step{Name: key})) {
 					return false
 				}
 				if len(path) == 0 && len(c.Paths) > start {
@@ -234,7 +234,7 @@ func diff(c *cloudrun.Change, before, after, unknown any, path []cloudrun.Step) 
 	return true
 }
 
-func (r resourceChange) access(c *cloudrun.Change) {
+func (r resourceChange) access(c *serviceplan.Change) {
 	raw := r.Change
 	if r.Type == service {
 		if c.Action != "update" && c.Action != "replace" {
@@ -251,13 +251,13 @@ func (r resourceChange) access(c *cloudrun.Change) {
 					to = "Google sign-in required"
 				}
 			}
-			c.Access = append(c.Access, cloudrun.Access{Field: key, From: "existing access rule", To: to})
+			c.Access = append(c.Access, serviceplan.Access{Field: key, From: "existing access rule", To: to})
 			c.ConfirmAccess = true
 		}
 		return
 	}
 	// Both sides have already been checked against the public binding.
-	for _, fact := range []cloudrun.Access{
+	for _, fact := range []serviceplan.Access{
 		{Field: "member", From: "anyone on the internet"},
 		{Field: "role", From: "permission to invoke this service"},
 	} {

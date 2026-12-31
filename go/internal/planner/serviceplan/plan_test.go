@@ -1,4 +1,4 @@
-package cloudrun_test
+package serviceplan_test
 
 import (
 	"bytes"
@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/davejohnson/hypervibe/go/internal/planner/cloudrun"
+	"github.com/davejohnson/hypervibe/go/internal/planner/serviceplan"
 )
 
 func recordedPlan(t *testing.T) []byte {
@@ -20,7 +20,7 @@ func recordedPlan(t *testing.T) []byte {
 }
 
 func TestRecordedDecisions(t *testing.T) {
-	p, err := cloudrun.Preview(recordedPlan(t))
+	p, err := serviceplan.Preview(recordedPlan(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -43,9 +43,9 @@ func TestRecordedDecisions(t *testing.T) {
 				t.Fatal("port-only change was treated as a resize")
 			}
 		case "invoker":
-			grant := cloudrun.Operation{Address: "google_cloud_run_v2_service_iam_member.invoker_public", Operation: "create"}
-			if !slices.Equal(a.Operations, []cloudrun.Operation{grant}) || !a.RequiresConfirm ||
-				!slices.Contains(a.Access, cloudrun.Access{Field: grant.Address + ".member", From: "resource absent", To: "anyone on the internet"}) {
+			grant := serviceplan.Operation{Address: "google_cloud_run_v2_service_iam_member.invoker_public", Operation: "create"}
+			if !slices.Equal(a.Operations, []serviceplan.Operation{grant}) || !a.RequiresConfirm ||
+				!slices.Contains(a.Access, serviceplan.Access{Field: grant.Address + ".member", From: "resource absent", To: "anyone on the internet"}) {
 				t.Fatal("public grant was hidden or included an unrelated service write")
 			}
 		default:
@@ -79,26 +79,26 @@ func TestRejectIncompleteRecordings(t *testing.T) {
 			if bytes.Equal(raw, recorded) {
 				t.Fatal("recording no longer contains the intended field")
 			}
-			p, err := cloudrun.Preview(raw)
+			p, err := serviceplan.Preview(raw)
 			if err == nil || len(p.Actions) != 0 || strings.Contains(err.Error(), "private-marker") {
 				t.Fatal("invalid observation was accepted or reflected")
 			}
 		})
 	}
-	if _, err := cloudrun.Preview(append(recorded, '{', '}')); err == nil {
+	if _, err := serviceplan.Preview(append(recorded, '{', '}')); err == nil {
 		t.Fatal("accepted a trailing document")
 	}
 }
 
 func TestRejectInvalidInspectionPaths(t *testing.T) {
 	const address = "google_cloud_run_v2_service.web"
-	resources := map[string]cloudrun.Resource{
+	resources := map[string]serviceplan.Resource{
 		address: {Kind: "service", ID: "service:web", Name: "web", Billable: true, CostAttributes: []string{"template.*.scaling"}},
 	}
-	for _, step := range []cloudrun.Step{{}, {Name: "bad", Index: true}, {Name: "4294967296", Index: true}} {
-		inspection := cloudrun.Inspection{Unsupported: []string{}, Changes: []cloudrun.Change{{
+	for _, step := range []serviceplan.Step{{}, {Name: "bad", Index: true}, {Name: "4294967296", Index: true}} {
+		inspection := serviceplan.Inspection{Unsupported: []string{}, Changes: []serviceplan.Change{{
 			Address: address, Type: "google_cloud_run_v2_service", Action: "update", Sensitive: new(false),
-			Attributes: []string{"template"}, Paths: [][]cloudrun.Step{{{Name: "template"}, step}},
+			Attributes: []string{"template"}, Paths: [][]serviceplan.Step{{{Name: "template"}, step}},
 		}}}
 		if p, err := inspection.Preview(resources); err == nil || len(p.Actions) != 0 {
 			t.Errorf("accepted invalid path step %+v", step)

@@ -257,8 +257,8 @@ checked whether a revision minimum needs resetting. The
 contains parsed changes, attribute paths, public access labels and resource
 mappings. Raw plan values, credentials and configuration files stay out.
 
-The [Go preview](../../go/internal/planner/cloudrun/plan.go) and
-[TypeScript comparison](../../test/runtime/cloud-run-plan.mjs) independently
+The [Go preview](../../go/internal/planner/serviceplan/plan.go) and
+[TypeScript comparison](../../test/runtime/service-plan.mjs) independently
 group those changes into service actions. They compare independent actions
 by exact ID and preserve the order of operations within an action. They also
 compare changed fields, access labels, cost flags, required confirmations,
@@ -273,7 +273,7 @@ point.
 | Public invoker added to an unchanged service | Confirm the public grant. Only the IAM address may change |
 
 Separate synthetic cases exercise unknown costs, sensitive fields, adoption,
-replacement and unmanaged changes. The [Go tests](../../go/internal/planner/cloudrun/plan_test.go)
+replacement and unmanaged changes. The [Go tests](../../go/internal/planner/serviceplan/plan_test.go)
 also check the decisions independently and reject incomplete evidence or
 unrecognized access labels.
 This checks translation after the TypeScript engine parser has removed
@@ -288,7 +288,7 @@ from one profile. The run ID identifies the review. A separate engine plan ID
 identifies the private files. The project, environment, current spec revision,
 native service IDs and observed generations must still agree.
 
-The [comparison](../../go/internal/planner/cloudrun/review.go) needs an
+The [comparison](../../go/internal/planner/serviceplan/cloud_run_review.go) needs an
 independently rebuilt configuration. The native digest covers generated files
 but omits the resource mappings that assign costs to services. Go compares
 both, checks the saved plan bytes and version pins, then asks a trusted
