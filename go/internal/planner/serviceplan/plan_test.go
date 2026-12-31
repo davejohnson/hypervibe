@@ -93,7 +93,10 @@ func TestRejectIncompleteRecordings(t *testing.T) {
 func TestRejectInvalidInspectionPaths(t *testing.T) {
 	const address = "google_cloud_run_v2_service.web"
 	resources := map[string]serviceplan.Resource{
-		address: {Kind: "service", ID: "service:web", Name: "web", Billable: true, CostAttributes: []string{"template.*.scaling"}},
+		address: {Kind: "service", ID: "service:web", Name: "web", Billable: true, CostAttributes: []string{
+			"template.*.scaling.*.min_instance_count", "template.*.scaling.*.max_instance_count",
+			"template.*.containers.*.resources.*.limits.cpu", "template.*.containers.*.resources.*.limits.memory",
+		}},
 	}
 	for _, step := range []serviceplan.Step{{}, {Name: "bad", Index: true}, {Name: "4294967296", Index: true}} {
 		inspection := serviceplan.Inspection{Unsupported: []string{}, Changes: []serviceplan.Change{{
@@ -108,16 +111,16 @@ func TestRejectInvalidInspectionPaths(t *testing.T) {
 
 func TestServiceScaling(t *testing.T) {
 	for _, tc := range []struct {
-		provider, kind, block, min, max string
-		access                          []serviceplan.Access
+		provider, kind, block, min, max, container string
+		access                                     []serviceplan.Access
 	}{
-		{"aws", "aws_ecs_express_gateway_service", "scaling_target", "min_task_count", "max_task_count", nil},
-		{"azure", "azurerm_container_app", "template", "min_replicas", "max_replicas",
+		{"aws", "aws_ecs_express_gateway_service", "scaling_target", "min_task_count", "max_task_count", "", nil},
+		{"azure", "azurerm_container_app", "template", "min_replicas", "max_replicas", "template.*.container.*.",
 			[]serviceplan.Access{{Field: "ingress.0.external_enabled", From: "internal ingress only", To: "internal ingress only"}}},
 	} {
 		t.Run(tc.provider, func(t *testing.T) {
 			m := serviceplan.Resource{Kind: "service", Name: "web", ID: "service:web", Billable: true,
-				CostAttributes: []string{tc.block + ".*." + tc.min, tc.block + ".*." + tc.max}}
+				CostAttributes: []string{tc.block + ".*." + tc.min, tc.block + ".*." + tc.max, tc.container + "cpu", tc.container + "memory"}}
 			root, index, leaf := serviceplan.Step{Name: tc.block}, serviceplan.Step{Name: "0", Index: true}, serviceplan.Step{Name: tc.min}
 			c := serviceplan.Change{Address: tc.kind + ".web", Type: tc.kind, Action: "update", Sensitive: new(false),
 				Access: tc.access, Attributes: []string{tc.block}, Paths: [][]serviceplan.Step{{root, index, leaf}}}
@@ -159,6 +162,25 @@ func TestServiceScaling(t *testing.T) {
 			missing := m
 			missing.CostAttributes = m.CostAttributes[1:]
 			reject("missing minimum cost", c, missing)
+			cpu := []serviceplan.Step{{Name: "cpu"}}
+			if tc.provider == "azure" {
+				cpu = []serviceplan.Step{root, index, {Name: "container"}, {Name: "1", Index: true}, {Name: "cpu"}}
+			}
+			compute := c
+			compute.Attributes, compute.Paths = []string{cpu[0].Name}, [][]serviceplan.Step{cpu}
+			p, err = preview(compute, m)
+			if err != nil || len(p.Actions) != 1 || !p.Actions[0].Billable || !p.Actions[0].RequiresConfirm {
+				t.Fatalf("CPU resize lost confirmation: %+v, %v", p, err)
+			}
+			compute.Paths = [][]serviceplan.Step{append(cpu, serviceplan.Step{Name: "other"})}
+			reject("nested CPU setting", compute, m)
+			if tc.provider == "azure" {
+				compute.Paths = [][]serviceplan.Step{cpu[:4]}
+				reject("unknown container", compute, m)
+				cpu[3].Index = false
+				compute.Paths = [][]serviceplan.Step{cpu}
+				reject("numeric container key", compute, m)
+			}
 			for reason, paths := range map[string][][]serviceplan.Step{
 				"numeric map key": {{root, {Name: "0"}, leaf}},
 				"second block":    {{root, {Name: "1", Index: true}, leaf}},

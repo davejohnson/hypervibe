@@ -200,20 +200,25 @@ func (c Change) valid() bool {
 	}
 }
 
-func (m Resource) supports(provider string, c Change) bool {
+func (m Resource) supports(provider string, c Change, resources map[string]Resource) bool {
 	if m.Kind != "service" || m.Name == "" || m.ID != "service:"+m.Name {
 		return false
 	}
-	if c.Action == "delete" || c.Action == "import" {
-		// The three builders use the same service key. A different service
-		// must not supply the confirmation just because its ID matches its name.
-		key := nonKeyChar.ReplaceAllString(strings.ToLower(m.Name), "_")
-		if c.Type == invoker {
-			key += "_public"
-		}
-		if c.Address != c.Type+"."+key || c.ConfirmAccess && !c.UpdateOnImport || slices.Contains(c.Attributes, "*") {
+	// The three builders use the same service key. A different service
+	// must not supply the confirmation just because its ID matches its name.
+	key := nonKeyChar.ReplaceAllString(strings.ToLower(m.Name), "_")
+	if c.Type == invoker {
+		// Engine keys lose case, but approval IDs must agree exactly.
+		if service, ok := resources[cloudRun+"."+key]; ok && service.ID != m.ID {
 			return false
 		}
+		key += "_public"
+	}
+	if c.Address != c.Type+"."+key {
+		return false
+	}
+	if (c.Action == "delete" || c.Action == "import") && (c.ConfirmAccess && !c.UpdateOnImport || slices.Contains(c.Attributes, "*")) {
+		return false
 	}
 	if m.RequiresConfirm && (c.Action != "delete" || provider == "gcp") {
 		return false
@@ -221,20 +226,19 @@ func (m Resource) supports(provider string, c Change) bool {
 	switch provider {
 	case "aws":
 		return c.Type == "aws_ecs_express_gateway_service" && c.reviewedAWSNetwork() &&
-			m.serviceChange(c, "scaling_target.*.min_task_count", "scaling_target.*.max_task_count")
+			m.serviceChange(c, "scaling_target.*.min_task_count", "scaling_target.*.max_task_count", "cpu", "memory")
 	case "azure":
 		return c.Type == "azurerm_container_app" && c.reviewedAzureIngress() &&
-			m.serviceChange(c, "template.*.min_replicas", "template.*.max_replicas")
+			m.serviceChange(c, "template.*.min_replicas", "template.*.max_replicas",
+				"template.*.container.*.cpu", "template.*.container.*.memory")
 	case "gcp":
 		if !c.reviewedCloudRun() {
 			return false
 		}
-		if c.Action != "delete" && c.Action != "import" {
-			return m.Billable && len(m.CostAttributes) != 0
-		}
 		// Retired services and worker migrations omit the cost paths.
 		return c.Action == "delete" && m.CostAttributes == nil ||
-			m.priced("template.*.scaling.*.min_instance_count", "template.*.scaling.*.max_instance_count")
+			m.priced("template.*.scaling.*.min_instance_count", "template.*.scaling.*.max_instance_count",
+				"template.*.containers.*.resources.*.limits.cpu", "template.*.containers.*.resources.*.limits.memory")
 	}
 	return false
 }
@@ -289,26 +293,36 @@ func (c Change) reviewedAzureIngress() bool {
 	return (f.From == public || f.From == internal) && changed == (f.From != f.To) && c.ConfirmAccess == changed
 }
 
-func (m Resource) priced(minCost, maxCost string) bool {
-	return m.Billable && slices.Contains(m.CostAttributes, minCost) && slices.Contains(m.CostAttributes, maxCost)
+func (m Resource) priced(costs ...string) bool {
+	for _, cost := range costs {
+		if !slices.Contains(m.CostAttributes, cost) {
+			return false
+		}
+	}
+	return m.Billable
 }
 
-func (m Resource) serviceChange(c Change, minCost, maxCost string) bool {
+func (m Resource) serviceChange(c Change, costs ...string) bool {
 	// A recovered declaration can omit pricing entirely. If pricing is
 	// present, it still has to belong to this provider.
 	if c.Action == "delete" && !m.Billable && m.CostAttributes == nil {
 		return m.RequiresConfirm
 	}
-	if !m.priced(minCost, maxCost) {
+	if !m.priced(costs...) {
 		return false
 	}
-	// Imports have no changed paths unless the engine also plans an
-	// in-place update. Apply the same capacity checks to both.
-	if c.Action != "update" && c.Action != "import" {
-		return (c.Action == "noop" || c.Action == "create" || c.Action == "replace" || c.Action == "delete") && !slices.Contains(c.Attributes, "*")
+	if c.Action != "update" && !c.UpdateOnImport {
+		return !slices.Contains(c.Attributes, "*")
 	}
+	// Only exact leaves in the single scaling target or template are
+	// supported. An unknown parent could also hide unrelated changes.
 	for _, path := range c.Paths {
-		if len(path) != 3 || path[1].Name != "0" || !overlaps(path, minCost) && !overlaps(path, maxCost) {
+		if len(path) > 1 && path[1].Name != "0" {
+			return false
+		}
+		if !slices.ContainsFunc(costs, func(cost string) bool {
+			return len(path) == strings.Count(cost, ".")+1 && overlaps(path, cost)
+		}) {
 			return false
 		}
 	}
@@ -404,7 +418,7 @@ func (in *Inspection) Preview(provider string, resources map[string]Resource) (P
 			}
 			continue
 		}
-		if !m.supports(provider, c) {
+		if !m.supports(provider, c, resources) {
 			return Plan{}, errors.New("unsupported service mapping")
 		}
 		groups[m.ID] = append(groups[m.ID], c)

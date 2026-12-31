@@ -39,6 +39,7 @@ Check mistakes that span different boundaries.
 | Two agents claim the same disk | Match the provider receipt to the account, native target and apply run | Disable that comparison and a replay gives both checkouts a success receipt |
 | An unknown scaling block hides a potential charge | Treat an unknown parent as a change to its cost settings | Ignore the parent in a disposable build and the Cloud Run comparison catches a missing charge flag and approval |
 | An agent overlooks the minimum or maximum service size on another cloud | Check cost and confirmation against the shipping planner | Skipping the cost check for three-step paths in a disposable build fails both resize cases on AWS and Azure |
+| A CPU or memory change loses its cost approval | Compare each limit separately and resize several limits at once | Ignoring CPU and memory in a disposable Go build fails both individual changes on all three clouds |
 | A saved plan keeps a reviewed address but changes the operation | Compare each operation with the inspected plan, including changes without a separate confirmation | Remove the operation comparison in a disposable build and a browser-approved delete passes for a recorded port update |
 | An agent pairs an approval with a binary plan from another Google project | Check native project, location and service names in the plan against the resolved target | Trust the project from the plan in a disposable build and the real plan passes for a different project with identical resource addresses |
 
@@ -251,8 +252,11 @@ test live credentials, select an account, renew sessions or migrate a store.
 ### Comparing service plans
 
 The same offline examples cover AWS ECS Express Mode, Azure Container Apps
-and GCP Cloud Run. An unchanged service has no operations. Raising either
-capacity limit requires cost confirmation.
+and GCP Cloud Run. An unchanged service has no operations. Changing CPU,
+memory or either replica limit requires one cost confirmation per service,
+even when several limits change together. Go checks the service name against
+the engine address and requires all four cost fields for active services.
+A Cloud Run service and its public access rule must share the same approval ID.
 
 Deleting a managed service requires explicit confirmation for that service
 ID. Go checks the service key against the mapped address and keeps the
@@ -280,12 +284,12 @@ is unknown, Go refuses to preview the adoption because it cannot check
 access settings. The TypeScript planner can still report a billable update
 for that input.
 
-These examples use synthetic changes, the shipping TypeScript parser and
-the service mappings from the AWS and Azure builders or the Cloud Run
-recording. Each example supplies only the observed addresses. Go rejects
-missing mapped addresses and mappings for another service provider. For AWS
-and Azure, in-place updates are limited to minimum and maximum capacity.
-Unknown Azure ingress stops the preview. Go receives mappings
+The synthetic resize examples use the shipping TypeScript parser and all
+three configuration builders. Each example supplies only the observed
+addresses. Go rejects missing mapped addresses and mappings for another
+provider. AWS and Azure in-place updates must identify the exact CPU,
+memory or replica fields. Unknown parent blocks, unrelated changes and
+unknown Azure ingress stop the preview. Go receives mappings
 after the TypeScript ownership checks. It cannot independently establish
 native ownership or approve saved AWS or Azure plans.
 
