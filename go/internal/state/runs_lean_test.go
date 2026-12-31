@@ -8,11 +8,12 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"strings"
 	"testing"
 	"time"
 )
 
-// Check the proof and every Go transition in the same Lean invocation.
+// Check the proofs and the Go decisions in the same Lean invocation.
 func TestReceiptTransitionsMatchLean(t *testing.T) {
 	model, err := os.ReadFile("receipts.lean")
 	if err != nil {
@@ -27,6 +28,25 @@ func TestReceiptTransitionsMatchLean(t *testing.T) {
 				t.Fatal(err)
 			}
 			fmt.Fprintf(source, "\nexample : advance .%s .%s = .%s := rfl\n", name, event, names[to])
+		}
+	}
+	// Two planned addresses and one possible substitution, each absent,
+	// successful or unresolved. Report them in reverse order.
+	for _, addresses := range [][]string{{}, {"0"}, {"0", "1"}, {"0", "0"}} {
+		for mask := range 27 {
+			outcomes := make(map[string]string)
+			var results []string
+			for _, address := range []string{"2", "1", "0"} {
+				status := [...]string{"", "succeeded", "unknown"}[mask%3]
+				mask /= 3
+				if status != "" {
+					outcomes[address] = status
+					results = append(results, fmt.Sprintf("(%s, %t)", address, status == "succeeded"))
+				}
+			}
+			accepted := engineSegment{Addresses: addresses}.complete(outcomes)
+			fmt.Fprintf(source, "example : complete [%s] [%s] = %t := rfl\n",
+				strings.Join(addresses, ","), strings.Join(results, ","), accepted)
 		}
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)

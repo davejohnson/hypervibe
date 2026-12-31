@@ -194,7 +194,14 @@ func (q *RunQuery) read(ctx context.Context, db *sql.DB) (*Run, error) {
 		return nil, err
 	}
 	run.Interrupted = marker && run.Type == "apply" && run.Status == "failed"
-	if err := run.readEvidence(raw, hasError); err != nil {
+	var expected map[string]*engineSegment
+	if run.Type == "apply" && run.Status == "succeeded" {
+		expected, err = run.expectedSegments(ctx, db, projectID, environmentID)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if err := run.readEvidence(raw, hasError, expected); err != nil {
 		return nil, err
 	}
 	return &run, nil
@@ -207,7 +214,7 @@ func recordedTime(value string) (time.Time, error) {
 	return time.Parse(time.RFC3339Nano, value)
 }
 
-func (run *Run) readEvidence(raw []byte, hasError bool) error {
+func (run *Run) readEvidence(raw []byte, hasError bool, expected map[string]*engineSegment) error {
 	var started, completed time.Time
 	if run.StartedAt != nil {
 		var err error
@@ -275,7 +282,7 @@ func (run *Run) readEvidence(raw []byte, hasError bool) error {
 		}
 		steps[record.Step] = step
 		if run.Status == "succeeded" {
-			if err := checkEngineOutcomes(record.Result); err != nil {
+			if err := checkEngineOutcomes(expected, record.Step, record.Status, record.Result); err != nil {
 				return err
 			}
 			if strings.HasPrefix(record.Step, "native-release:") {
@@ -287,6 +294,11 @@ func (run *Run) readEvidence(raw []byte, hasError bool) error {
 		run.Receipts = append(run.Receipts, Receipt{step.number, record.Status, record.Timestamp})
 	}
 	if run.Status == "succeeded" {
+		for _, remaining := range expected {
+			if remaining != nil {
+				return errors.New("missing engine receipt")
+			}
+		}
 		for _, step := range steps {
 			if step.state != settled {
 				return errors.New("unresolved or unsuccessful receipt in completed run")
@@ -296,30 +308,99 @@ func (run *Run) readEvidence(raw []byte, hasError bool) error {
 	return nil
 }
 
-// A segment succeeds only if every recorded resource change succeeded.
-// Neither diagnostics nor resource addresses belong in the summary.
-func checkEngineOutcomes(raw jsontext.Value) error {
-	if len(raw) == 0 {
-		return nil
+type engineSegment struct {
+	ID        string   `json:"id"`
+	Addresses []string `json:"addresses"`
+}
+
+// Several actions can share a segment. Each owns only its own addresses.
+func (run *Run) expectedSegments(ctx context.Context, db *sql.DB, projectID, environmentID string) (map[string]*engineSegment, error) {
+	var raw string
+	err := db.QueryRowContext(ctx, `
+		SELECT CASE WHEN typeof(a.plan) <> 'text' OR json_type(a.plan) <> 'object' THEN NULL
+		            WHEN json_type(a.plan, '$.planRunId') IS NULL THEN '{}'
+		            WHEN json_type(a.plan, '$.planRunId') = 'text'
+		             AND typeof(p.plan) = 'text' AND json_type(p.plan) = 'object'
+		             AND coalesce(json_type(p.plan, '$.actions'), 'array') = 'array'
+		             AND (SELECT count(*) FROM json_each(a.plan) WHERE key = 'planRunId') = 1
+		            THEN p.plan END
+		FROM runs a LEFT JOIN runs p ON p.id = json_extract(a.plan, '$.planRunId')
+		  AND p.project_id = a.project_id AND p.environment_id = a.environment_id
+		  -- Migration 17 cancelled imported plans but kept their completed applies.
+		  AND p.type = 'plan' AND p.status IN ('succeeded','cancelled')
+		WHERE a.id = ? AND a.project_id = ? AND a.environment_id = ?`,
+		run.ID, projectID, environmentID).Scan(&raw)
+	if err != nil {
+		return nil, err
 	}
+	var plan struct {
+		Actions []struct {
+			ID       string         `json:"id"`
+			Metadata jsontext.Value `json:"metadata"`
+		} `json:"actions"`
+	}
+	if err := json.Unmarshal([]byte(raw), &plan); err != nil {
+		return nil, errors.New("invalid saved plan")
+	}
+	expected := make(map[string]*engineSegment)
+	for _, a := range plan.Actions {
+		if strings.TrimSpace(a.ID) == "" {
+			return nil, errors.New("invalid saved action ID")
+		}
+		if len(a.Metadata) == 0 {
+			continue
+		}
+		var metadata struct {
+			Segment jsontext.Value `json:"engineSegment"`
+		}
+		if a.Metadata.Kind() != '{' || json.Unmarshal(a.Metadata, &metadata) != nil {
+			return nil, errors.New("invalid action metadata")
+		}
+		if len(metadata.Segment) == 0 {
+			continue
+		}
+		var s engineSegment
+		if expected[a.ID] != nil || json.Unmarshal(metadata.Segment, &s) != nil || strings.TrimSpace(s.ID) == "" {
+			return nil, errors.New("invalid engine action")
+		}
+		expected[a.ID] = &s
+	}
+	return expected, nil
+}
+
+func (s engineSegment) complete(outcomes map[string]string) bool {
+	if len(s.Addresses) == 0 || len(s.Addresses) != len(outcomes) {
+		return false
+	}
+	for _, address := range s.Addresses {
+		if strings.TrimSpace(address) == "" || outcomes[address] != "succeeded" {
+			return false
+		}
+		delete(outcomes, address)
+	}
+	return true
+}
+
+func checkEngineOutcomes(expected map[string]*engineSegment, step, status string, raw jsontext.Value) error {
 	var result struct {
-		Segment  string            `json:"engineSegment"`
-		Outcomes map[string]string `json:"outcomes"`
+		Segment  jsontext.Value `json:"engineSegment"`
+		Outcomes jsontext.Value `json:"outcomes"`
 	}
-	if err := json.Unmarshal(raw, &result); err != nil {
+	if len(raw) > 0 && json.Unmarshal(raw, &result) != nil {
 		return errors.New("invalid receipt result")
 	}
-	if result.Segment == "" && result.Outcomes == nil {
+	segment, planned := expected[step]
+	if !planned && len(result.Segment) == 0 && len(result.Outcomes) == 0 {
 		return nil
 	}
-	if strings.TrimSpace(result.Segment) == "" || len(result.Outcomes) == 0 {
+	var id string
+	var outcomes map[string]string
+	if segment == nil || status != "success" || json.Unmarshal(result.Segment, &id) != nil || id != segment.ID ||
+		json.Unmarshal(result.Outcomes, &outcomes) != nil || !segment.complete(outcomes) {
 		return errors.New("incomplete engine receipt")
 	}
-	for address, outcome := range result.Outcomes {
-		if strings.TrimSpace(address) == "" || outcome != "succeeded" {
-			return errors.New("unconfirmed engine outcome")
-		}
-	}
+	// Keep the key so even a bare duplicate cannot pass as a non-engine step.
+	expected[step] = nil
 	return nil
 }
 

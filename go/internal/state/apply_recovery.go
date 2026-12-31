@@ -30,7 +30,7 @@ func (c *ApplyConflict) MarkInterrupted(ctx context.Context) error {
 	}
 	now := applyTime()
 	run := Run{Type: "apply", Status: "failed", StartedAt: &r.started, CompletedAt: &now}
-	if err := run.readEvidence([]byte(r.receipts), true); err != nil {
+	if err := run.readEvidence([]byte(r.receipts), true, nil); err != nil {
 		return err
 	}
 	if !localOwnerGone(doc) {
