@@ -51,7 +51,7 @@ describe('proposed migration target', () => {
   });
 
   it('gives a newly proposed standalone Google database the same explicit defaults as a new declaration', () => {
-    const source = environmentSpecSchema.parse({ hosting: { provider: 'railway' }, database: {} });
+    const source = environmentSpecSchema.parse({ hosting: { provider: 'aws' }, database: {} });
     expect(proposeTargetEnvironment(source, {}).database).toMatchObject({ provider: 'cloudsql', placement: 'dedicated', size: 'micro', deletionProtection: true, appAccess: 'database-only' });
     const retained = proposeTargetEnvironment(source, { existingDatabase: true }).database;
     expect(retained).not.toHaveProperty('placement');

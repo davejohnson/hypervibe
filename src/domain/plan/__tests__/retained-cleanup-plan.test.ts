@@ -1,9 +1,9 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, beforeAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { registerImperativeFixtureProvider, unregisterImperativeFixtureProvider } from '../../../test/imperative-fixture-provider.js';
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import path from 'path';
 import { SqliteAdapter } from '../../../adapters/db/sqlite.adapter.js';
-import '../../../adapters/providers/railway/railway.adapter.js';
 import '../../../adapters/providers/gcp/cloudrun.adapter.js';
 import '../../../adapters/providers/gcp/cloudsql.adapter.js';
 import { ProjectRepository } from '../../../adapters/db/repositories/project.repository.js';
@@ -18,6 +18,9 @@ import { PlanService } from '../plan.service.js';
 import { CACHE_OPERATIONS } from '../../services/cache-plan.service.js';
 import { providerRegistry, standardDatabaseRuntimeProjection } from '../../registry/provider.registry.js';
 import { z } from 'zod';
+
+beforeAll(() => { registerImperativeFixtureProvider('fixture-imperative'); });
+afterAll(() => { unregisterImperativeFixtureProvider('fixture-imperative'); });
 
 // Synthetic lifecycle owners exercise shared safety without restoring cloud CRUD.
 for (const [name, teardownBoundary] of [['fixture-hosting', 'services'], ['fixture-project-hosting', 'project']] as const) {
@@ -83,7 +86,7 @@ beforeEach(() => {
   SqliteAdapter.getInstance(path.join(dir, 'test.db')).migrate();
   project = new ProjectRepository().create({
     name: 'retained-cleanup-plan-test',
-    defaultPlatform: 'railway',
+    defaultPlatform: 'fixture-imperative',
   });
 });
 
@@ -214,7 +217,7 @@ describe('PlanService retained-cleanup scope', () => {
     ['environment-file loading flag', { includeEnvFile: false }],
     ['delegated secret references', { secretRefs: { API_TOKEN: 'env:API_TOKEN' } }],
   ])('rejects incompatible %s instead of silently widening or changing the cleanup plan', async (_label, input) => {
-    arrangeEnvironment('railway', {
+    arrangeEnvironment('fixture-imperative', {
       provider: 'fixture-hosting',
       projectId: 'old-gcp-project',
       services: { web: { serviceId: 'old-fixture-hosting-web' } },
@@ -231,7 +234,7 @@ describe('PlanService retained-cleanup scope', () => {
   });
 
   it('fails clearly when there is no retained previous-hosting target', async () => {
-    arrangeEnvironment('railway');
+    arrangeEnvironment('fixture-imperative');
 
     const result = await new PlanService().plan(project, 'production', cleanupOptions);
 
@@ -241,7 +244,7 @@ describe('PlanService retained-cleanup scope', () => {
   });
 
   it('plans one exact confirmation-gated retained database destroy without unrelated actions', async () => {
-    arrangeEnvironment('railway');
+    arrangeEnvironment('fixture-imperative');
     const environment = new EnvironmentRepository().findByProjectAndName(project.id, 'production')!;
     new EnvironmentRepository().updatePlatformBindings(environment.id, {
       previousDatabase: {
@@ -303,11 +306,11 @@ describe('PlanService retained-cleanup scope', () => {
   });
 
   it('plans a retained Railway database destroy with its complete environment scope', async () => {
-    arrangeEnvironment('railway');
+    arrangeEnvironment('fixture-imperative');
     const environment = new EnvironmentRepository().findByProjectAndName(project.id, 'production')!;
     new EnvironmentRepository().updatePlatformBindings(environment.id, {
       previousDatabase: {
-        provider: 'railway',
+        provider: 'fixture-imperative',
         externalId: 'retained-railway-db',
         engine: 'postgres',
         name: 'postgres-db',
@@ -320,7 +323,7 @@ describe('PlanService retained-cleanup scope', () => {
     });
     const disconnect = vi.fn(async () => {});
     const observeDatabase = vi.fn(async () => ({
-      provider: 'railway',
+      provider: 'fixture-imperative',
       engine: 'postgres',
       externalId: 'retained-railway-db',
       providerScope: {
@@ -343,7 +346,7 @@ describe('PlanService retained-cleanup scope', () => {
     expect(result).not.toHaveProperty('error');
     const plan = result as Exclude<typeof result, { error: string }>;
     expect(plan.actions).toEqual([expect.objectContaining({
-      id: 'database:railway:retained-destroy',
+      id: 'database:fixture-imperative:retained-destroy',
       verified: true,
       metadata: {
         operation: 'retainedDatabaseDestroy',
@@ -365,11 +368,11 @@ describe('PlanService retained-cleanup scope', () => {
   });
 
   it('blocks a legacy project-only retained Railway database before provider observation', async () => {
-    arrangeEnvironment('railway');
+    arrangeEnvironment('fixture-imperative');
     const environment = new EnvironmentRepository().findByProjectAndName(project.id, 'production')!;
     new EnvironmentRepository().updatePlatformBindings(environment.id, {
       previousDatabase: {
-        provider: 'railway',
+        provider: 'fixture-imperative',
         externalId: 'retained-railway-db',
         engine: 'postgres',
         name: 'postgres-db',
@@ -387,7 +390,7 @@ describe('PlanService retained-cleanup scope', () => {
   });
 
   it('plans one exact confirmation-gated retained cache destroy without unrelated actions', async () => {
-    arrangeEnvironment('railway');
+    arrangeEnvironment('fixture-imperative');
     const environment = new EnvironmentRepository().findByProjectAndName(project.id, 'production')!;
     new EnvironmentRepository().updatePlatformBindings(environment.id, {
       previousCache: {
@@ -454,7 +457,7 @@ describe('PlanService retained-cleanup scope', () => {
   });
 
   it('plans one exact confirmation-gated provider resource destroy without unrelated actions', async () => {
-    arrangeEnvironment('railway');
+    arrangeEnvironment('fixture-imperative');
     const environment = new EnvironmentRepository().findByProjectAndName(project.id, 'production')!;
     new EnvironmentRepository().updatePlatformBindings(environment.id, {
       previousResource: {
@@ -465,7 +468,7 @@ describe('PlanService retained-cleanup scope', () => {
         providerScope: { projectId: 'gcp-project' },
       },
     });
-    const currentObserved = await adapterFactory.getProviderAdapter('railway', project);
+    const currentObserved = await adapterFactory.getProviderAdapter('fixture-imperative', project);
     const disconnect = vi.fn(async () => {});
     vi.mocked(adapterFactory.getProviderAdapter).mockImplementation(async (provider) => provider === 'fixture-database'
       ? {
@@ -510,7 +513,7 @@ describe('PlanService retained-cleanup scope', () => {
   });
 
   it('blocks retained provider-resource deletion when exact observation is partial', async () => {
-    arrangeEnvironment('railway');
+    arrangeEnvironment('fixture-imperative');
     const environment = new EnvironmentRepository().findByProjectAndName(project.id, 'production')!;
     new EnvironmentRepository().updatePlatformBindings(environment.id, {
       previousResource: {
@@ -521,7 +524,7 @@ describe('PlanService retained-cleanup scope', () => {
         providerScope: { projectId: 'gcp-project' },
       },
     });
-    const currentObserved = await adapterFactory.getProviderAdapter('railway', project);
+    const currentObserved = await adapterFactory.getProviderAdapter('fixture-imperative', project);
     vi.mocked(adapterFactory.getProviderAdapter).mockImplementation(async (provider) => provider === 'fixture-database'
       ? {
           success: true,
@@ -551,7 +554,7 @@ describe('PlanService retained-cleanup scope', () => {
   });
 
   it('blocks retained database deletion when live observation omits durable provider scope', async () => {
-    arrangeEnvironment('railway');
+    arrangeEnvironment('fixture-imperative');
     const environment = new EnvironmentRepository().findByProjectAndName(project.id, 'production')!;
     new EnvironmentRepository().updatePlatformBindings(environment.id, {
       previousDatabase: {
@@ -604,10 +607,10 @@ describe('PlanService retained-cleanup scope', () => {
   });
 
   it.each([
-    ['service', 'railway', { provider: 'fixture-hosting', projectId: 'old-gcp-project', services: { web: {} } }],
-    ['services', 'railway', { provider: 'fixture-hosting', services: { web: { serviceId: 'old-fixture-hosting-web' } } }],
-    ['environment', 'fixture-hosting', { provider: 'railway', projectId: 'old-railway-project', services: {} }],
-    ['project', 'railway', { provider: 'fixture-project-hosting', services: { web: { serviceId: 'old-fixture-project-hosting-web' } } }],
+    ['service', 'fixture-imperative', { provider: 'fixture-hosting', projectId: 'old-gcp-project', services: { web: {} } }],
+    ['services', 'fixture-imperative', { provider: 'fixture-hosting', services: { web: { serviceId: 'old-fixture-hosting-web' } } }],
+    ['environment', 'fixture-hosting', { provider: 'fixture-imperative', projectId: 'old-railway-project', services: {} }],
+    ['project', 'fixture-imperative', { provider: 'fixture-project-hosting', services: { web: { serviceId: 'old-fixture-project-hosting-web' } } }],
   ])('rejects an incomplete retained %s-boundary identity before persisting', async (_boundary, currentProvider, previousHosting) => {
     arrangeEnvironment(currentProvider, previousHosting);
 
@@ -624,7 +627,7 @@ describe('PlanService retained-cleanup scope', () => {
     mkdirSync(path.join(root, 'app'));
     writeFileSync(path.join(root, '.env'), 'SESSION_SECRET=must-not-enter-cleanup-plan\n');
     const productionEnvPath = path.join(root, '.env.production');
-    arrangeEnvironment('railway', {
+    arrangeEnvironment('fixture-imperative', {
       provider: 'fixture-hosting',
       projectId: 'old-gcp-project',
       services: { web: { serviceId: 'old-fixture-hosting-web' } },
@@ -646,7 +649,7 @@ describe('PlanService retained-cleanup scope', () => {
   it.each([
     {
       boundary: 'services',
-      currentProvider: 'railway',
+      currentProvider: 'fixture-imperative',
       previousHosting: {
         provider: 'fixture-hosting',
         projectId: 'old-gcp-project',
@@ -676,16 +679,16 @@ describe('PlanService retained-cleanup scope', () => {
       boundary: 'environment',
       currentProvider: 'fixture-hosting',
       previousHosting: {
-        provider: 'railway',
+        provider: 'fixture-imperative',
         projectId: 'old-railway-project',
         environmentId: 'old-railway-environment',
         services: { web: { serviceId: 'old-railway-web' } },
       },
       expected: [{
-        id: 'environment:production:railway:previous-destroy',
+        id: 'environment:production:fixture-imperative:previous-destroy',
         kind: 'environment',
         name: 'production',
-        provider: 'railway',
+        provider: 'fixture-imperative',
         metadata: {
           cleanupBoundary: 'environment',
           projectId: 'old-railway-project',
@@ -695,7 +698,7 @@ describe('PlanService retained-cleanup scope', () => {
     },
     {
       boundary: 'project',
-      currentProvider: 'railway',
+      currentProvider: 'fixture-imperative',
       previousHosting: {
         provider: 'fixture-project-hosting',
         projectId: 'old-fixture-project-hosting-project',
@@ -783,7 +786,7 @@ describe('PlanService retained-cleanup scope', () => {
   });
 
   it('leaves the default full plan behavior unchanged', async () => {
-    arrangeEnvironment('railway', {
+    arrangeEnvironment('fixture-imperative', {
       provider: 'fixture-hosting',
       projectId: 'old-gcp-project',
       services: { web: { serviceId: 'old-fixture-hosting-web' } },
@@ -797,7 +800,7 @@ describe('PlanService retained-cleanup scope', () => {
     expect(plan.actions).toContainEqual(expect.objectContaining({
       id: 'service:web',
       type: 'update',
-      resource: { kind: 'service', name: 'web', provider: 'railway' },
+      resource: { kind: 'service', name: 'web', provider: 'fixture-imperative' },
     }));
     expect(plan.actions).toContainEqual(expect.objectContaining({
       id: 'service:web:previous-destroy',

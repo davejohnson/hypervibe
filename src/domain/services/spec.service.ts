@@ -262,7 +262,7 @@ export function resolveDesiredState(
     serviceName: workloads.services[0] ?? Object.keys(workloads.crons ?? {})[0] ?? fallbackPrimaryService,
     crons: workloads.crons,
     domain: overrides.domain ?? policyState?.domain,
-    databaseProvider: overrides.databaseProvider ?? policyState?.databaseProvider ?? 'railway',
+    databaseProvider: overrides.databaseProvider ?? policyState?.databaseProvider ?? 'cloudsql',
     setupEmail: overrides.setupEmail ?? policyState?.setupEmail ?? true,
     serviceConfig: workloads.serviceConfig,
     envVars: normalizeEnvVars(overrides.envVars) ?? normalizeEnvVars(policyState?.envVars),

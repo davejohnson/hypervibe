@@ -44,12 +44,11 @@ limits:
   Data copy and repository Dockerfiles requiring BuildKit remain unsupported.
 
 Local and provider-contract checks do not establish a live deployment. The linked
-provider notes distinguish implementation from recorded live evidence. Railway
-keeps its existing workflow. Use the [documentation map](docs/README.md) to find
-the current requirements and implementation evidence.
+provider notes distinguish implementation from recorded live evidence. Use the
+[documentation map](docs/README.md) to find the current requirements and
+implementation evidence.
 
-New cloud development focuses on **Google Cloud, AWS and Azure**. **Railway stays
-available for existing apps**; the new cloud journey does not require moving them.
+Hypervibe targets **Google Cloud, AWS and Azure** through its managed OpenTofu engine.
 
 The npm installation below currently requires Node.js and npm. A packaged
 installation that removes those prerequisites is a target, not a verified promise.
@@ -137,8 +136,8 @@ current interface and confirmation requirements.
 
 Start with the [common cloud journey](docs/development/user-journey.md),
 [development instructions](AGENTS.md) and [architecture](ARCHITECTURE.md).
-Build and verify its steps incrementally across the three clouds while preserving
-existing Railway applications. The [GCP integration boundary](docs/development/opentofu-integration.md)
+Build and verify its steps incrementally across the three clouds. The
+[GCP integration boundary](docs/development/opentofu-integration.md)
 describes current ownership and routing; provider notes record implementation
 and verification limits.
 

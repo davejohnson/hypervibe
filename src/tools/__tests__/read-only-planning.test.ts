@@ -11,10 +11,15 @@ import * as launch from '../../application/launch.js';
 import { preflightRepoSpecWrite } from '../../domain/spec/repo-spec-file.js';
 import { projectSpecSchema } from '../../domain/spec/spec.schema.js';
 import { runWithWorkspaceDirectories } from '../../lib/workspace-context.js';
+import {
+  registerImperativeFixtureProvider,
+  unregisterImperativeFixtureProvider,
+} from '../../test/imperative-fixture-provider.js';
 
 let temp: string;
 let root: string;
 beforeEach(() => {
+  registerImperativeFixtureProvider();
   temp = mkdtempSync(path.join(os.tmpdir(), 'hv-read-only-plan-'));
   root = path.join(temp, 'checkout');
   mkdirSync(root);
@@ -26,13 +31,14 @@ beforeEach(() => {
   vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('No provider in this fixture'));
 });
 afterEach(() => {
+  unregisterImperativeFixtureProvider();
   vi.restoreAllMocks();
   vi.unstubAllEnvs();
   SqliteAdapter.resetInstance();
   rmSync(temp, { recursive: true, force: true });
 });
 
-function fixture(provider: 'railway' | 'cloudrun' = 'railway') {
+function fixture(provider: 'fixture-hosting' | 'cloudrun' = 'fixture-hosting') {
   const ctx = createCommandContext();
   const project = ctx.repos.projects.create({ name: 'checkout' });
   const spec = projectSpecSchema.parse({ version: 1, project: project.name, environments: {
@@ -68,7 +74,7 @@ it.each(previews.flatMap(([label, command, input]) => ['settings', 'bindings'].m
     f.spec.environments.staging!.services.web!.startCommand = 'npm run reviewed';
     writeFileSync(f.specPath, JSON.stringify(f.spec));
   } else writeFileSync(path.join(root, '.hypervibe/bindings.json'), JSON.stringify({
-    version: 1, project: f.spec.project, environments: { candidate: { platformBindings: { provider: 'railway', projectId: 'checkout-only' } } },
+    version: 1, project: f.spec.project, environments: { candidate: { platformBindings: { provider: 'cloudrun', projectId: 'checkout-only' } } },
   }));
   const before = f.state();
   const result = await f.run(command, input);
@@ -116,10 +122,10 @@ it('preflights a spec write without editing .gitignore', () => {
 
 it('records a reviewed teammate checkout and continues with its setup and provider identities', async () => {
   const spec = { version: 1, project: 'checkout', environments: {
-    staging: { production: false, hosting: { provider: 'railway' }, services: { web: { public: true } } },
+    staging: { production: false, hosting: { provider: 'fixture-hosting' }, services: { web: { public: true } } },
     source: { production: false, hosting: { provider: 'cloudrun' }, services: { web: { public: true } } },
   } };
-  const bindings = { provider: 'railway', projectId: 'shared-project', environmentId: 'shared-stage' };
+  const bindings = { provider: 'fixture-hosting', projectId: 'shared-project', environmentId: 'shared-stage' };
   const sourceBindings = { provider: 'cloudrun', projectId: 'shared-gcp-project', environmentId: 'us-central1' };
   writeFileSync(path.join(root, '.hypervibe/spec.json'), JSON.stringify(spec));
   writeFileSync(path.join(root, '.hypervibe/bindings.json'), JSON.stringify({ version: 1, project: spec.project,

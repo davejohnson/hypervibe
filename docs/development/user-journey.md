@@ -61,10 +61,9 @@ same resource settings as the live site. Use arbitrary names for all three. Keep
 | 10. Back up and recover | Review the recovery policy and costs; use Hypervibe to back up and restore the app's persistent data. | The agreed schedule/retention works and a restore into an isolated destination passes content and app checks. PostgreSQL and required files are covered. A successful backup request alone is insufficient. |
 | 11. Remove the environment | Review what will be deleted, what backups or shared resources remain, and their ongoing costs. Confirm exact destructive actions. | Teardown follows dependencies. Check the remaining project settings at plan and apply time before removing DNS or infrastructure. Independent read-only checks confirm absence of every targeted native resource, including resources created during partial failure. Failed/unknown cleanup preserves recovery state. Other environments and retained shared resources remain usable. |
 
-The data-copy baseline uses a declared PostgreSQL/files source, including an
-existing Railway app where that source workflow is supported. This is not a
-commitment to import arbitrary infrastructure or every database/storage product.
-Never move or retire an existing Railway app as a side effect of cloud parity.
+The data-copy baseline uses a declared PostgreSQL/files source where that
+source workflow is supported. This is not a commitment to import arbitrary
+infrastructure or every database/storage product.
 
 ## Consistency and failure behavior
 

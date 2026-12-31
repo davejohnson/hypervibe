@@ -89,12 +89,9 @@ function managedCloudflareProxyTargets(
     const explicitlyOn = envSpec.dns?.policy?.proxy === 'on' || envSpec.domainProxy === true;
     const recordedProxied = recordedProxiedForDomain(environment, envSpec.domain);
     const usesCloudflare = envSpec.dns?.provider === 'cloudflare' || hasCloudflareDnsBinding(environment);
-    // Only warn when proxying is explicitly enabled, recorded as proxied in bindings,
-    // or a new Railway domain using Cloudflare's default proxy posture. Never warn on
-    // healthy DNS-only AWS/Azure/Cloud Run routes or existing gray-cloud domains.
-    const expectsProxied = explicitlyOn
-      || recordedProxied === true
-      || (envSpec.hosting.provider === 'railway' && recordedProxied !== false);
+    // Only warn when proxying is explicitly enabled or recorded as proxied in bindings.
+    // Never warn on healthy DNS-only AWS/Azure/Cloud Run routes or existing gray-cloud domains.
+    const expectsProxied = explicitlyOn || recordedProxied === true;
 
     if (usesCloudflare && !explicitlyOff && expectsProxied) {
       add(envSpec.domain, envSpec.dns);

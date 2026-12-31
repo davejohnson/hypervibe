@@ -4,7 +4,6 @@
  * must interpret the same committed document without loading cloud clients.
  */
 export const nativeDatabaseConnectivity = {
-  railway: { compatibleHostingProviders: ['railway'] },
   cloudsql: { compatibleHostingProviders: ['cloudrun'] },
   rds: { compatibleHostingProviders: ['aws'] },
   'azure-postgres': { compatibleHostingProviders: ['azure'] },

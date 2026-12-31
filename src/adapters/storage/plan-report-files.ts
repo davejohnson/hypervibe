@@ -44,7 +44,7 @@ function reviewedEnvironment(db: Database.Database, projectId: string, revision:
     WHERE s.project_id=? AND s.revision=? AND env.key=? AND env.type='object'`).get(projectId, revision, environment);
   if (!row) return {};
   const { provider } = row;
-  const hostingProvider = provider === 'cloudrun' || provider === 'aws' || provider === 'azure' || provider === 'railway'
+  const hostingProvider = provider === 'cloudrun' || provider === 'aws' || provider === 'azure'
     ? provider : undefined;
   let siteHostname = reportSiteHostname(row.primaryDomain);
   if (row.primaryDomain == null && (row.aliases ?? 0) <= 1) {

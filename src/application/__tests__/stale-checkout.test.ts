@@ -16,7 +16,7 @@ let base: string;
 const cwd = process.cwd();
 const git = (dir: string, ...args: string[]) => execFileSync('git', args, { cwd: dir, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
   env: { ...process.env, GIT_AUTHOR_NAME: 'T', GIT_AUTHOR_EMAIL: 't@example.com', GIT_COMMITTER_NAME: 'T', GIT_COMMITTER_EMAIL: 't@example.com' } }).trim();
-const specOf = (project: string, services: string[]) => ({ version: 1, project, environments: { staging: { hosting: { provider: 'railway' },
+const specOf = (project: string, services: string[]) => ({ version: 1, project, environments: { staging: { hosting: { provider: 'cloudrun' },
   services: Object.fromEntries(services.map((name) => [name, { startCommand: 'npm start' }])) } } });
 
 /** A bare remote, a checkout that is up to date (`app`), and one that is `behind` commits behind (`old/app`). */

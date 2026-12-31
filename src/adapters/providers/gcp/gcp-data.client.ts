@@ -214,6 +214,8 @@ export interface TransferResources {
   secretIds: string[];
   ownershipToken?: string;
   jobUid?: string;
+  /** Legacy temporary dump object left by an interrupted pre-removal transfer. */
+  dump?: { bucket: string; object: string; generation?: string };
   /** When this record was last written (ms since 1970): at the start of a copy job, and again just before its run is requested. */
   recordedAt?: number;
 }

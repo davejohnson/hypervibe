@@ -1,7 +1,8 @@
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, beforeAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { registerImperativeFixtureProvider, unregisterImperativeFixtureProvider } from '../../test/imperative-fixture-provider.js';
 import { SqliteAdapter } from '../../adapters/db/sqlite.adapter.js';
 import type { IDatabaseAdapter } from '../../domain/ports/database.port.js';
 import type { IHostingAdapter } from '../../domain/ports/hosting.port.js';
@@ -12,6 +13,9 @@ import { projectSpecSchema } from '../../domain/spec/spec.schema.js';
 import { executePlanApply } from '../apply-plan.js';
 import { createCommandContext, type CommandContext } from '../context.js';
 import '../providers.js';
+
+beforeAll(() => { registerImperativeFixtureProvider('fixture-imperative'); });
+afterAll(() => { unregisterImperativeFixtureProvider('fixture-imperative'); });
 
 describe('apply bootstrap database authority', () => {
   let directory: string;
@@ -43,13 +47,13 @@ describe('apply bootstrap database authority', () => {
   ])('does not access or mutate the database during $label', async ({ actionType, alwaysRunBootstrap }) => {
     const project = ctx.repos.projects.create({
       name: `bootstrap-database-authority-${actionType}`,
-      defaultPlatform: 'railway',
+      defaultPlatform: 'fixture-imperative',
     });
     const environment = ctx.repos.environments.create({
       projectId: project.id,
       name: 'staging',
       platformBindings: {
-        provider: 'railway',
+        provider: 'fixture-imperative',
         projectId: 'rail-project',
         environmentId: 'rail-environment',
         services: {},
@@ -60,7 +64,7 @@ describe('apply bootstrap database authority', () => {
       type: 'postgres',
       externalId: 'rail-database',
       bindings: {
-        provider: 'railway',
+        provider: 'fixture-imperative',
         pluginName: 'postgres-db',
       },
     });
@@ -69,23 +73,23 @@ describe('apply bootstrap database authority', () => {
       project: project.name,
       environments: {
         staging: {
-          hosting: { provider: 'railway' },
+          hosting: { provider: 'fixture-imperative' },
           services: { web: { workloadKind: 'web' } },
-          database: { provider: 'railway', engine: 'postgres' },
+          database: { provider: 'fixture-imperative', engine: 'postgres' },
         },
       },
     });
     const action: PlanAction = {
       id: `service:web:${actionType}`,
       type: actionType,
-      resource: { kind: 'service', name: 'web', provider: 'railway' },
+      resource: { kind: 'service', name: 'web', provider: 'fixture-imperative' },
       verified: true,
       reason: actionType === 'noop' ? 'Service is already converged' : 'Create the reviewed service',
     };
     const databaseAction: PlanAction = {
       id: 'database:postgres:noop',
       type: 'noop',
-      resource: { kind: 'database', name: 'postgres', provider: 'railway' },
+      resource: { kind: 'database', name: 'postgres', provider: 'fixture-imperative' },
       verified: true,
       reason: 'The bound database is already converged',
     };
@@ -121,7 +125,7 @@ describe('apply bootstrap database authority', () => {
     vi.spyOn(adapterFactory, 'getHostingAdapter').mockResolvedValue({
       success: true,
       adapter: {
-        name: 'railway',
+        name: 'fixture-imperative',
         capabilities: {
           supportedBuilders: ['nixpacks'],
           supportsAutoWiring: true,
@@ -152,7 +156,7 @@ describe('apply bootstrap database authority', () => {
     // A reviewed service action cannot acquire database mutation authority or
     // require optional recovery observations as a deployment prerequisite.
     const databaseMutation = vi.fn(async () => { throw new Error('No database mutation is authorized.'); });
-    const source = { provider: 'railway', primaryExternalId: 'rail-database',
+    const source = { provider: 'fixture-imperative', primaryExternalId: 'rail-database',
       providerScope: { projectId: 'rail-project', environmentId: 'rail-environment' },
       resourceIdentity: { volumeId: 'database-volume', volumeInstanceId: 'database-volume-instance' } };
     const observedAt = new Date(Date.now() - 1000).toISOString();
@@ -161,7 +165,7 @@ describe('apply bootstrap database authority', () => {
       restore: { state: 'verified', source, recoveryPointId: 'verified-point', verifiedAt: observedAt,
         isolationVerified: true, cleanupVerified: true } }));
     const databaseAdapterSpy = vi.spyOn(adapterFactory, 'getDatabaseAdapter').mockResolvedValue({
-      success: true, adapter: { name: 'railway', provision: databaseMutation, destroy: databaseMutation,
+      success: true, adapter: { name: 'fixture-imperative', provision: databaseMutation, destroy: databaseMutation,
         dailyBackups: {
           observe: async () => ({ state: 'known', source, daily: true, mechanism: 'snapshot',
             policyFingerprint: 'a'.repeat(64), preservationFingerprint: 'b'.repeat(64) }),

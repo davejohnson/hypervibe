@@ -6,7 +6,6 @@ import { z } from 'zod';
 import { localRepositoryFor } from '../application/local-repository.js';
 import type { CommandRegistrar } from '../application/commands.js';
 import type { CommandContext } from '../application/context.js';
-import { retirementStatus } from '../application/retirement-status.js';
 import { migrateEnvironment } from '../application/migrate.js';
 import { infrastructurePlanCall } from '../application/command-environment.js';
 import { commandError, commandSuccess, continueWith, wrapCommandHandler, noSpec } from '../application/results.js';
@@ -16,10 +15,9 @@ import { projectField } from './schemas.js';
 export function registerHvMigrateTools(commands: CommandRegistrar, ctx: CommandContext): void {
   commands.register(
     'hv_migrate',
-    'Guide a migration between named environments. New destinations default to Google Cloud (existing AWS supports settings only; Azure unavailable). The source keeps serving during preparation; temporary transfer secrets in the target project are deleted after copying. Use copyOnly="preview" for a data-only rehearsal/refresh, verifyOnly to compare data, or cutover to review moving traffic. Resume pending work with the same planId.',
+    'Guide a migration between named environments (existing AWS supports runtime settings only; Azure unavailable; interrupted transfers from retired providers can still finish pending GCP transfer-job cleanup). Guided cutover, OpenTofu-managed bucket transfer, and local-socket Cloud SQL transfer fail closed before target provisioning; resume pending work with the same planId.',
     {
       project: projectField,
-      retirementStatus: z.boolean().optional().describe('Read the dependencies that still need the source. Use only with project, from and to.'),
       from: z.string().min(1).describe('Source environment name, for example "staging".'),
       to: z.string().min(1).describe('Destination environment name.'),
       gcpProjectId: z.string().regex(GCP_PROJECT_ID_PATTERN).optional().describe('Google Cloud project ID for a new target environment. Saved on the target for subsequent calls. Omit to use the repository connection.'),
@@ -43,11 +41,7 @@ export function registerHvMigrateTools(commands: CommandRegistrar, ctx: CommandC
       refreshData: z.boolean().optional().describe('For full migrations only. Replace a verified copy after approval. For a data-only refresh, use copyOnly="preview" again.'),
     },
     wrapCommandHandler(async (input) => {
-      const { project: projectRef, from, to, retirementStatus: inspectRetirement, ...options } = input;
-      if (inspectRetirement) {
-        if (Object.values(options).some(value => value !== undefined)) return commandError('VALIDATION', 'Read retirement status separately from migration options and approvals.');
-        return commandSuccess(await retirementStatus(ctx, ctx.resolveProjectOrThrow({ project: projectRef, readOnly: true }), from, to));
-      }
+      const { project: projectRef, from, to, ...options } = input;
       const { backupReviewId, cutover, confirmCutover, refreshData, verifyOnly, browserAccess, gcpSetupPlanId, approveAccess, billingAccountName } = options;
       if (cutover && backupReviewId && (confirmCutover || options.planId || options.confirmActions)) {
         return commandError('VALIDATION', 'The earlier approval required backup coverage. Review the current cutover with cutover=true alone, then confirm the displayed steps.');

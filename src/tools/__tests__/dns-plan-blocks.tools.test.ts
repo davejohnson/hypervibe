@@ -1,4 +1,5 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, beforeAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { registerImperativeFixtureProvider, unregisterImperativeFixtureProvider } from '../../test/imperative-fixture-provider.js';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -12,6 +13,9 @@ import * as dnsHosting from '../../application/dns-hosting.js';
 import * as dnsIntegrations from '../../application/dns-integrations.js';
 import { registerCoreTools } from '../core.tools.js';
 import type { PlanAction } from '../../domain/plan/plan.types.js';
+
+beforeAll(() => { registerImperativeFixtureProvider('fixture-imperative'); });
+afterAll(() => { unregisterImperativeFixtureProvider('fixture-imperative'); });
 
 let directory: string;
 
@@ -31,7 +35,7 @@ function setup(actions: PlanAction[], initialBlocked: EnvironmentPlan['blocked']
   const ctx = createCommandContext();
   const project = ctx.repos.projects.create({
     name: `dns-block-app-${Math.random().toString(36).slice(2, 8)}`,
-    defaultPlatform: 'railway',
+    defaultPlatform: 'fixture-imperative',
   });
   const environment = ctx.repos.environments.create({ projectId: project.id, name: 'staging' });
   const store = new SpecStore();
@@ -40,7 +44,7 @@ function setup(actions: PlanAction[], initialBlocked: EnvironmentPlan['blocked']
     project: project.name,
     environments: {
       staging: {
-        hosting: { provider: 'railway' },
+        hosting: { provider: 'fixture-imperative' },
         domain: 'staging.example.com',
         services: { web: {} },
       },
@@ -89,14 +93,14 @@ describe('DNS planning blockers in hv_plan and hv_apply', () => {
       {
         id: 'service:web',
         type: 'update',
-        resource: { kind: 'service', name: 'web', provider: 'railway' },
+        resource: { kind: 'service', name: 'web', provider: 'fixture-imperative' },
         verified: true,
         reason: 'Update web service environment variables',
       },
       {
         id: 'domain:railway:staging.example.com',
         type: 'update',
-        resource: { kind: 'domain', name: 'staging.example.com', provider: 'railway' },
+        resource: { kind: 'domain', name: 'staging.example.com', provider: 'fixture-imperative' },
         verified: true,
         reason: 'Attach custom domain staging.example.com',
       },
@@ -186,14 +190,14 @@ describe('DNS planning blockers in hv_plan and hv_apply', () => {
       {
         id: 'service:web',
         type: 'update',
-        resource: { kind: 'service', name: 'web', provider: 'railway' },
+        resource: { kind: 'service', name: 'web', provider: 'fixture-imperative' },
         verified: true,
         reason: 'Update web service',
       },
       {
         id: 'domain:railway:staging.example.com',
         type: 'update',
-        resource: { kind: 'domain', name: 'staging.example.com', provider: 'railway' },
+        resource: { kind: 'domain', name: 'staging.example.com', provider: 'fixture-imperative' },
         verified: true,
         reason: 'Attach custom domain',
       },
@@ -208,7 +212,7 @@ describe('DNS planning blockers in hv_plan and hv_apply', () => {
     // Mixed hard hosting connection block + DNS prerequisite: do not advertise services/secrets bypass.
     const hardConnBlock = {
       category: 'connection' as const,
-      provider: 'railway',
+      provider: 'fixture-imperative',
       policy: 'hard' as const,
       reason: 'A verified Railway connection is required.',
     };
@@ -258,7 +262,7 @@ describe('DNS planning blockers in hv_plan and hv_apply', () => {
       {
         id: 'data-migration:initial:database',
         type: 'update',
-        resource: { kind: 'database', name: 'postgres-migration', provider: 'railway' },
+        resource: { kind: 'database', name: 'postgres-migration', provider: 'fixture-imperative' },
         verified: true,
         reason: 'Copy database contents',
         metadata: { operation: 'dataMigrationDatabaseCopy' },
@@ -266,7 +270,7 @@ describe('DNS planning blockers in hv_plan and hv_apply', () => {
       {
         id: 'domain:railway:staging.example.com',
         type: 'update',
-        resource: { kind: 'domain', name: 'staging.example.com', provider: 'railway' },
+        resource: { kind: 'domain', name: 'staging.example.com', provider: 'fixture-imperative' },
         verified: true,
         reason: 'Attach custom domain',
       },
@@ -333,7 +337,7 @@ describe('DNS planning blockers in hv_plan and hv_apply', () => {
       {
         id: 'service:web',
         type: 'update',
-        resource: { kind: 'service', name: 'web', provider: 'railway' },
+        resource: { kind: 'service', name: 'web', provider: 'fixture-imperative' },
         verified: true,
         reason: 'Update web service',
       },
@@ -367,7 +371,7 @@ describe('DNS planning blockers in hv_plan and hv_apply', () => {
       {
         id: 'maintenance:staging:workload:web',
         type: 'update',
-        resource: { kind: 'maintenance', name: 'web', provider: 'railway' },
+        resource: { kind: 'maintenance', name: 'web', provider: 'fixture-imperative' },
         verified: true,
         reason: 'Suspend web workload web',
         metadata: { operation: 'maintenanceWorkloadSuspend', environmentName: 'staging', serviceName: 'web' },

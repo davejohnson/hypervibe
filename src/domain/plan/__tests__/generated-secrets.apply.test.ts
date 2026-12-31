@@ -1,9 +1,9 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, beforeAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { registerImperativeFixtureProvider, unregisterImperativeFixtureProvider } from '../../../test/imperative-fixture-provider.js';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import { initializeDatabase, SqliteAdapter } from '../../../adapters/db/sqlite.adapter.js';
-import '../../../adapters/providers/railway/railway.adapter.js';
 import { ProjectRepository } from '../../../adapters/db/repositories/project.repository.js';
 import { EnvironmentRepository } from '../../../adapters/db/repositories/environment.repository.js';
 import { ServiceRepository } from '../../../adapters/db/repositories/service.repository.js';
@@ -24,6 +24,9 @@ import { runWithWorkspaceDirectories } from '../../../lib/workspace-context.js';
 import { PlanService } from '../plan.service.js';
 import type { PlanAction } from '../plan.types.js';
 
+beforeAll(() => { registerImperativeFixtureProvider('fixture-imperative'); });
+afterAll(() => { unregisterImperativeFixtureProvider('fixture-imperative'); });
+
 const SECRET_KEY = 'SESSION_SECRET';
 const CONFLICT_KEY = 'LEGACY_SESSION_SECRET';
 const SERVICE_NAMES = ['web', 'worker'];
@@ -33,7 +36,7 @@ function observed(
   liveConflictHashes: Map<string, string | null> = new Map()
 ): ObservedState {
   return {
-    provider: 'railway',
+    provider: 'fixture-imperative',
     observedAt: new Date().toISOString(),
     projectExists: true,
     projectId: 'rail-project',
@@ -82,7 +85,7 @@ describe('generated secret plan/apply integration', () => {
 
     project = new ProjectRepository().create({
       name: 'generated-secret-app',
-      defaultPlatform: 'railway',
+      defaultPlatform: 'fixture-imperative',
     });
     new SpecStore().replace(project, {
       version: 1,
@@ -97,7 +100,7 @@ describe('generated secret plan/apply integration', () => {
       },
       environments: {
         production: {
-          hosting: { provider: 'railway' },
+          hosting: { provider: 'fixture-imperative' },
           services: {
             web: {},
             worker: { workloadKind: 'worker' },
@@ -109,7 +112,7 @@ describe('generated secret plan/apply integration', () => {
       projectId: project.id,
       name: 'production',
       platformBindings: {
-        provider: 'railway',
+        provider: 'fixture-imperative',
         projectId: 'rail-project',
         environmentId: 'rail-environment',
         services: {
@@ -131,7 +134,7 @@ describe('generated secret plan/apply integration', () => {
       envVarSpec: {},
     });
     const connection = new ConnectionRepository().create({
-      provider: 'railway',
+      provider: 'fixture-imperative',
       credentialsEncrypted: getSecretStore().encryptObject({ apiToken: 'railway-account-token' }),
     });
     new ConnectionRepository().updateStatus(connection.id, 'verified');
@@ -183,7 +186,7 @@ describe('generated secret plan/apply integration', () => {
       receipt: { success: true, message: `Deployed ${service.name}` },
     }));
     const adapter = {
-      name: 'railway',
+      name: 'fixture-imperative',
       capabilities: {
         supportedBuilders: ['nixpacks'],
         supportedComponents: [],
@@ -383,7 +386,7 @@ describe('generated secret plan/apply integration', () => {
       environments: {
         ...currentSpec.environments,
         staging: {
-          hosting: { provider: 'railway' },
+          hosting: { provider: 'fixture-imperative' },
           services: {
             web: {},
             worker: { workloadKind: 'worker' },
@@ -400,7 +403,7 @@ describe('generated secret plan/apply integration', () => {
       events.push(`observe:${environmentId ?? 'missing'}`);
       if (!environmentId) {
         return {
-          provider: 'railway',
+          provider: 'fixture-imperative',
           observedAt: new Date().toISOString(),
           projectExists: true,
           projectId: 'rail-project',
@@ -465,7 +468,7 @@ describe('generated secret plan/apply integration', () => {
       };
     });
     const adapter = {
-      name: 'railway',
+      name: 'fixture-imperative',
       capabilities: {
         supportedBuilders: ['nixpacks'],
         supportedComponents: [],

@@ -1,4 +1,5 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, beforeAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { registerImperativeFixtureProvider, unregisterImperativeFixtureProvider } from '../../test/imperative-fixture-provider.js';
 import { mkdtempSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
@@ -17,7 +18,6 @@ import type { PlanAction } from '../../domain/plan/plan.types.js';
 import { projectSpecSchema } from '../../domain/spec/spec.schema.js';
 import * as environmentMaintenanceService from '../../domain/services/environment-maintenance.service.js';
 import '../../adapters/providers/aws/rds.adapter.js';
-import '../../adapters/providers/railway/railway.adapter.js';
 
 vi.mock('../../domain/services/database-access.service.js', async (original) => {
   const actual = await original<typeof import('../../domain/services/database-access.service.js')>();
@@ -39,6 +39,9 @@ import {
 } from '../../domain/services/database-access.service.js';
 import { transferPostgresDatabase } from '../../domain/services/postgres-transfer.service.js';
 import { applyDataMigrationAction } from '../apply-data-migration.js';
+
+beforeAll(() => { registerImperativeFixtureProvider('fixture-imperative'); });
+afterAll(() => { unregisterImperativeFixtureProvider('fixture-imperative'); });
 
 function lease(url: string): DatabaseAccessLease {
   return {
@@ -77,7 +80,7 @@ describe('applyDataMigrationAction', () => {
     SqliteAdapter.getInstance(path.join(mkdtempSync(path.join(tmpdir(), 'hypervibe-data-migration-')), 'test.db')).migrate();
     vi.spyOn(adapterFactory, 'getProviderAdapter').mockResolvedValue({
       success: true,
-      adapter: { name: 'railway', configureTarget: vi.fn() },
+      adapter: { name: 'fixture-imperative', configureTarget: vi.fn() },
     } as any);
     vi.spyOn(environmentMaintenanceService, 'observeEnvironmentMaintenance')
       .mockImplementation(async ({ environment }) => activeMaintenance(environment.name));
@@ -91,13 +94,13 @@ describe('applyDataMigrationAction', () => {
   });
 
   function setup() {
-    const project = new ProjectRepository().create({ name: 'migration-apply', defaultPlatform: 'railway' });
+    const project = new ProjectRepository().create({ name: 'migration-apply', defaultPlatform: 'fixture-imperative' });
     const sourceEnvironment = new EnvironmentRepository().create({ projectId: project.id, name: 'staging' });
     const targetEnvironment = new EnvironmentRepository().create({ projectId: project.id, name: 'production' });
     const source = new ComponentRepository().create({
       environmentId: sourceEnvironment.id,
       type: 'postgres',
-      bindings: { provider: 'railway', instanceId: 'source-db', providerScope: { projectId: 'railway-project', environmentId: 'railway-staging' } },
+      bindings: { provider: 'fixture-imperative', instanceId: 'source-db', providerScope: { projectId: 'railway-project', environmentId: 'railway-staging' } },
       externalId: 'source-db',
     });
     const target = new ComponentRepository().create({
@@ -111,12 +114,12 @@ describe('applyDataMigrationAction', () => {
       project: project.name,
       environments: {
         staging: {
-          hosting: { provider: 'railway' }, services: { web: {} },
-          database: { provider: 'railway', engine: 'postgres' },
+          hosting: { provider: 'fixture-imperative' }, services: { web: {} },
+          database: { provider: 'fixture-imperative', engine: 'postgres' },
           maintenance: { enabled: true },
         },
         production: {
-          hosting: { provider: 'railway' }, services: { web: {} },
+          hosting: { provider: 'fixture-imperative' }, services: { web: {} },
           database: { provider: 'rds', engine: 'postgres' },
           maintenance: { enabled: true },
           dataMigration: {
@@ -140,7 +143,7 @@ describe('applyDataMigrationAction', () => {
         migrationId: 'initial-launch',
         sourceEnvironment: 'staging',
         targetEnvironment: 'production',
-        sourceProvider: 'railway',
+        sourceProvider: 'fixture-imperative',
         targetProvider: 'rds',
         sourceComponentId: source.id,
         sourceExternalId: source.externalId,
@@ -350,7 +353,7 @@ describe('applyDataMigrationAction', () => {
   });
 
   it('passes opaque provider scopes through a cross-provider storage migration', async () => {
-    const project = new ProjectRepository().create({ name: 'storage-migration-apply', defaultPlatform: 'railway' });
+    const project = new ProjectRepository().create({ name: 'storage-migration-apply', defaultPlatform: 'fixture-imperative' });
     const sourceContext = { projectId: 'gcp-project', location: 'northamerica-northeast1' };
     const targetContext = { accountId: 'aws-account', region: 'us-west-2' };
     new EnvironmentRepository().create({
@@ -385,12 +388,12 @@ describe('applyDataMigrationAction', () => {
       project: project.name,
       environments: {
         staging: {
-          hosting: { provider: 'railway' }, services: { web: {} },
+          hosting: { provider: 'fixture-imperative' }, services: { web: {} },
           maintenance: { enabled: true },
           storage: { documents: { provider: 'gcs', type: 'bucket', region: sourceContext.location, injectInto: ['web'] } },
         },
         production: {
-          hosting: { provider: 'railway' }, services: { web: {} },
+          hosting: { provider: 'fixture-imperative' }, services: { web: {} },
           maintenance: { enabled: true },
           storage: { documents: { provider: 's3', type: 'bucket', region: targetContext.region, injectInto: ['web'] } },
           dataMigration: {

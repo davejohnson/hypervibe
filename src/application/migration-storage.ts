@@ -2,6 +2,7 @@ import type { Environment } from '../domain/entities/environment.entity.js';
 import type { Project } from '../domain/entities/project.entity.js';
 import type { EnvironmentSpec } from '../domain/spec/spec.schema.js';
 import { adapterFactory } from '../domain/services/adapter.factory.js';
+import { providerRegistry } from '../domain/registry/provider.registry.js';
 import { parseStorageBindings, type StorageBinding } from '../domain/services/storage-plan.service.js';
 import { canonicalJsonSha256 } from '../lib/canonical-json.js';
 import type { StorageContext } from '../domain/ports/storage.port.js';
@@ -19,6 +20,23 @@ function hasScope(scope: unknown): scope is StorageContext {
   if (!scope || typeof scope !== 'object' || Array.isArray(scope)) return false;
   const fields = Object.entries(scope);
   return fields.length > 0 && fields.every(([key, value]) => key.trim() && typeof value === 'string' && value.trim());
+}
+
+const ENGINE_MANAGED_STORAGE_PROVIDERS = new Set(['s3', 'gcs', 'azureblob']);
+
+/** Fail closed before target provisioning when a source bucket provider cannot supply transfer credentials. */
+export function unsupportedMigrationBucketSource(source: EnvironmentSpec): string | undefined {
+  for (const [name, requested] of Object.entries(source.storage ?? {})) {
+    if (requested.purpose === 'backup') continue;
+    const registered = providerRegistry.get(requested.provider);
+    if (
+      ENGINE_MANAGED_STORAGE_PROVIDERS.has(requested.provider)
+      || (!registered?.derivedAdapters?.storage && registered?.metadata.category !== 'storage')
+    ) {
+      return `Guided bucket migration from ${requested.provider} storage (${name}) is not supported yet. Nothing was changed.`;
+    }
+  }
+  return undefined;
 }
 
 export function selectMigrationBuckets(source: EnvironmentSpec, target: EnvironmentSpec, environment: Environment, projectId: string, targetName: string) {

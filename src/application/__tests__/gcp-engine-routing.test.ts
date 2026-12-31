@@ -21,24 +21,30 @@ import { executePlanApply } from '../apply-plan.js';
 import { ConvergeExecutor } from '../../domain/plan/converge.executor.js';
 import { firstProviderSpecValidationFailure } from '../../domain/services/provider-spec-validation.js';
 import { providerRegistry } from '../../domain/registry/provider.registry.js';
+import {
+  registerImperativeFixtureProvider,
+  unregisterImperativeFixtureProvider,
+} from '../../test/imperative-fixture-provider.js';
 
 // The product contract selects OpenTofu for every Cloud Run environment.
 // Public command routing is real; terminal operations prohibit cloud mutations.
 let directory: string;
 beforeEach(() => {
+  registerImperativeFixtureProvider();
   directory = mkdtempSync(path.join(tmpdir(), 'hv-gcp-routing-'));
   SqliteAdapter.resetInstance();
   SqliteAdapter.getInstance(path.join(directory, 'test.db')).migrate();
   vi.stubGlobal('fetch', vi.fn(() => { throw new Error('Network forbidden in routing probe'); }));
 });
 afterEach(() => {
+  unregisterImperativeFixtureProvider();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
   SqliteAdapter.resetInstance();
   rmSync(directory, { recursive: true, force: true });
 });
 
-function fixture(provider: 'railway' | 'cloudrun' | 'aws' | 'azure', engineChoice?: 'opentofu') {
+function fixture(provider: 'fixture-hosting' | 'cloudrun' | 'aws' | 'azure', engineChoice?: 'opentofu') {
   const ctx = createCommandContext();
   const project = ctx.repos.projects.create({ name: 'routing-investigation', defaultPlatform: provider });
   const spec = projectSpecSchema.parse({ version: 1, project: project.name, environments: {
@@ -65,7 +71,7 @@ describe('GCP engine public routing', () => {
     expect(f.plan).not.toHaveBeenCalled();
   });
 
-  it.each(['railway', 'aws', 'azure'] as const)('refuses a Google release to %s before planning or deploying', async provider => {
+  it.each(['fixture-hosting', 'aws', 'azure'] as const)('refuses a Google release to %s before planning or deploying', async provider => {
     const f = fixture(provider);
     new ProjectSpecRepository().insert(f.project.id, 1, f.spec);
     const result = await f.commands.execute('hv_deploy', { project: f.project.name, env: 'staging', cloud: 'gcp', confirm: true });
@@ -225,8 +231,8 @@ describe('GCP engine public routing', () => {
     expect(f.plan).not.toHaveBeenCalled();
   });
 
-  it('retains Railway public spec writes and legacy deploy routing', async () => {
-    const f = fixture('railway');
+  it('retains non-engine public spec writes and legacy deploy routing', async () => {
+    const f = fixture('fixture-hosting');
     const saved = await f.commands.execute('hv_spec', { project: f.project.name, spec: f.spec });
     expect(saved.ok).toBe(true);
     const deployed = await f.commands.execute('hv_deploy', { project: f.project.name, env: 'staging' });
@@ -285,8 +291,8 @@ describe('GCP engine public routing', () => {
     expect(fetch).not.toHaveBeenCalled();
   });
 
-  it('ignores an older engine flag on Railway: the spec is accepted and the engine is never reached', async () => {
-    const f = fixture('railway', 'opentofu');
+  it('ignores an older engine flag on non-engine hosts: the spec is accepted and the engine is never reached', async () => {
+    const f = fixture('fixture-hosting', 'opentofu');
     const result = await f.commands.execute('hv_spec', { project: f.project.name, spec: f.spec });
     expect(result.ok).toBe(true);
     expect(f.release).not.toHaveBeenCalled();
@@ -304,8 +310,8 @@ describe('GCP engine public routing', () => {
     expect(providerRegistry.lifecycleMaturity('cloudsql', 'database')?.status).toBe('planned');
   });
 
-  it('keeps validation scoped in a mixed Railway/GCP project', async () => {
-    const f = fixture('railway');
+  it('keeps validation scoped in a mixed non-engine/GCP project', async () => {
+    const f = fixture('fixture-hosting');
     const mixed = projectSpecSchema.parse({ ...f.spec, environments: { ...f.spec.environments,
       gcp: { hosting: { provider: 'cloudrun' }, services: {}, email: { enabled: true } },
     } });

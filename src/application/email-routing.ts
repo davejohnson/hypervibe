@@ -928,7 +928,7 @@ const FORWARDING_OPERATIONS = new Set<string>([
 ]);
 
 /**
- * Intercepts legacy Railway email-forwarding actions in a full plan and routes them
+ * Intercepts legacy email-forwarding actions in a full plan and routes them
  * through the OpenTofu Email Routing stage, matching planEmailDns.
  */
 export async function planEmailRoutingStage(

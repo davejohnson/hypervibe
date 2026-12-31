@@ -151,8 +151,7 @@ compatible; malformed metadata never becomes permission to proceed. Execute
 producer output through these consumers in ordinary acceptance tests.
 A versioned credential operation needs a provider observation of the version
 adopted by each exact deployment. Current managed workflows cannot establish
-that fact and reject versioned requests before deploying. Railway continues to
-emit native deployment IDs for unversioned operations.
+that fact and reject versioned requests before deploying.
 
 A TestFlight environment can retain its app identity and signing environment
 while declaring `ios.release.serverEnvironment` for a different Cloud Run
@@ -269,13 +268,12 @@ stage; unknown source state cannot authorize other infrastructure changes.
 Default production promotion is explicit and uses the exact verified artifact.
 A required candidate test gate runs before migrations and provider effects.
 
-An existing Railway service may keep its native repository connection for
+An imperative service may keep its native repository connection for
 manual releases. Observe the automatic deployment switch on the exact service
 instance. A repository link alone cannot establish whether a push will release
 code. Pause the switch from the published configuration before merging a change
-to the production release policy. Railway can omit its trigger branch after a
-pause. An explicit disabled result for the same service instance and repository
-can verify that pause. An absent trigger alone proves nothing. Enabling pushes
+to the production release policy. An explicit disabled result for the same
+service instance and repository verifies that pause. Enabling pushes
 or releasing code still requires a live branch match. When an older native
 configuration omits the switch and the paused branch is absent, record
 `deploy.autoDeploy=false` before a full plan or apply can reconnect the source.

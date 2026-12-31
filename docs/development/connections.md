@@ -151,8 +151,7 @@ another task, passing a role, a project-wide grant). A shape whose boundary
 cannot be enforced is refused, and a boundary that is declared but not yet in
 force blocks further plans and is reported as not enforced. Google Cloud, AWS
 and Azure implement it
-([engine notes](../opentofu-engine.md#limiting-a-secret-to-named-services));
-Railway refuses it. Deployment and CI identities and account administrators
+([engine notes](../opentofu-engine.md#limiting-a-secret-to-named-services)). Deployment and CI identities and account administrators
 remain able to read every secret.
 
 One exception to DG-083 is deliberate: the owner may copy a secret Hypervibe
@@ -330,10 +329,10 @@ secret.
 - A repository the person has not included answers as absent. `connect` reports that as "choose repositories" with
   the app's install link, and keeps "could not check" separate.
 - The sign-in cannot read GitHub Packages; GitHub accepts only classic keys there. One pasted `read:packages` key
-  (`packageReadToken`) therefore remains, and only for a host that pulls the app's private image from GitHub
-  (`requiresGitHubPackagePull`, today Railway). It is saved on the verified GitHub connection Hypervibe uses for the
+  (`packageReadToken`) remains available only for hosts that pull the app's private image from GitHub
+  (`requiresGitHubPackagePull`). It is saved on the verified GitHub connection Hypervibe uses for the
   repository: the sign-in (no scope), or a key saved earlier for that repository or its owner. The key on the sign-in
-  is shared by every Railway app on this computer; replacing it changes what all of them use on their next apply.
+  is shared by every app on this computer that uses it; replacing it changes what all of them use on their next apply.
   Renewals keep it. A new sign-in keeps it only for the same account, judged by GitHub's number for the account
   (a name can be renamed and claimed by someone else); a sign-in saved before that number was recorded does not
   carry it over.
@@ -360,7 +359,7 @@ Tracking: [#991](https://github.com/davejohnson/hypervibe/issues/991).
 
 GitHub repository access comes from the [browser sign-in](#github-browser-sign-in). The package key above is the only GitHub value a person supplies. They paste it on the local page that `hv_connections provider="github" action="connect" role="packageReadToken"` opens; `HYPERVIBE_GITHUB_PACKAGES_TOKEN` is the name Hypervibe suggests for the key on GitHub and for an existing file reference. GitHub itself issues the per-job `GITHUB_TOKEN`.
 
-For SendGrid, paste the management key on the local page that `hv_connections provider="sendgrid" action="connect"` opens (Railway's token works the same way with `provider="railway"`), and use a separate `SENDGRID_API_KEY` runtime secret with `mail.send`. `HYPERVIBE_SENDGRID_API_KEY` remains the name for a management key already kept in a private file. Environments and repository secrets with the same destination name are separate consumers. Record the scope when reviewing their inventory. [GitHub package authentication](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry) and [SendGrid key permissions](https://www.twilio.com/docs/sendgrid/ui/account-and-settings/api-keys).
+For SendGrid, paste the management key on the local page that `hv_connections provider="sendgrid" action="connect"` opens, and use a separate `SENDGRID_API_KEY` runtime secret with `mail.send`. `HYPERVIBE_SENDGRID_API_KEY` remains the name for a management key already kept in a private file. Environments and repository secrets with the same destination name are separate consumers. Record the scope when reviewing their inventory. [GitHub package authentication](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry) and [SendGrid key permissions](https://www.twilio.com/docs/sendgrid/ui/account-and-settings/api-keys).
 
 ## Package tokens in managed builds
 

@@ -8,7 +8,6 @@ import { SqliteAdapter } from '../../adapters/db/sqlite.adapter.js';
 import { SecretStore, getSecretStore } from '../../adapters/secrets/secret-store.js';
 import { ConnectionRepository } from '../../adapters/db/repositories/connection.repository.js';
 import { AuditRepository } from '../../adapters/db/repositories/audit.repository.js';
-import { RailwayAdapter } from '../../adapters/providers/railway/railway.adapter.js';
 import { GitHubAdapter } from '../../adapters/providers/github/github.adapter.js';
 import { createCommandContext } from '../context.js';
 import { createPluginConnectContext, getPluginConnectHandler } from '../../plugin/index.js';
@@ -87,19 +86,6 @@ describe('paste page for a provider key', () => {
     const audit = new AuditRepository().findByAction('connection.verified')[0]?.details;
     expect(audit).toMatchObject({ credentialsSource: 'local-connect-page' });
     expect(JSON.stringify(audit)).not.toContain('SG.private-management-key');
-  });
-
-  it('saves and verifies a Railway token', async () => {
-    vi.spyOn(RailwayAdapter.prototype, 'connect').mockResolvedValue();
-    vi.spyOn(RailwayAdapter.prototype, 'verify').mockResolvedValue({ success: true });
-    const { page, result } = await paste({ provider: 'railway', credentialKey: 'apiToken' }, ['railway-private-token']);
-
-    expect(page.body).toContain('https://railway.com/account/tokens');
-    expect(page.body).toContain('across workspaces');
-    expect(page.body).not.toContain('selected workspace access');
-    expect(result).toMatchObject({ status: 'connected', provider: 'railway', scope: 'global' });
-    expect(JSON.stringify(result)).not.toContain('railway-private-token');
-    expect(stored('railway')).toMatchObject({ status: 'verified', credentials: { apiToken: 'railway-private-token' } });
   });
 
   it('adds the GitHub package key to the signed-in connection and keeps its GitHub access', async () => {

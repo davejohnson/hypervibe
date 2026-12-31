@@ -1,6 +1,5 @@
 import { describe, expect, it } from 'vitest';
 import { prepareHostingBindingTransition } from '../hosting-binding-transition.js';
-import '../../../adapters/providers/railway/railway.adapter.js';
 import { mergeRepoPlatformBindings } from '../../spec/repo-bindings-file.js';
 
 describe('retain-only service volumes', () => {

@@ -317,9 +317,7 @@ export async function verifyConnection(provider: string, scope?: string): Promis
 
     if (result.success) {
       let enriched: Record<string, unknown> | undefined;
-      if (provider === 'railway' && result.workspaceId && !decryptedCreds.workspaceId) {
-        enriched = { ...decryptedCreds, workspaceId: result.workspaceId };
-      } else if (provider === 'github' && result.login && result.login !== decryptedCreds.login) {
+      if (provider === 'github' && result.login && result.login !== decryptedCreds.login) {
         enriched = { ...decryptedCreds, login: result.login };
       } else if (provider === 'cloudflare' && result.tokenKind && result.tokenKind !== decryptedCreds.apiTokenKind) {
         enriched = { ...decryptedCreds, apiTokenKind: result.tokenKind };

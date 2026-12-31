@@ -1,4 +1,5 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, beforeAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { registerImperativeFixtureProvider, unregisterImperativeFixtureProvider } from '../../test/imperative-fixture-provider.js';
 import { mkdtempSync } from 'fs';
 import { tmpdir } from 'os';
 import path from 'path';
@@ -13,6 +14,9 @@ import type { Project } from '../../domain/entities/project.entity.js';
 import type { Environment } from '../../domain/entities/environment.entity.js';
 import type { PlanAction } from '../../domain/plan/plan.types.js';
 import { CACHE_OPERATIONS } from '../../domain/services/cache-plan.service.js';
+
+beforeAll(() => { registerImperativeFixtureProvider('fixture-imperative'); });
+afterAll(() => { unregisterImperativeFixtureProvider('fixture-imperative'); });
 
 const databaseTarget = {
   provider: 'cloudsql',
@@ -77,18 +81,18 @@ describe('retained datastore cleanup active-binding safety', () => {
     ctx = createCommandContext();
     project = ctx.repos.projects.create({
       name: 'retained-datastore-cleanup-safety',
-      defaultPlatform: 'railway',
+      defaultPlatform: 'fixture-imperative',
     });
     environment = ctx.repos.environments.create({
       projectId: project.id,
       name: 'staging',
-      platformBindings: { provider: 'railway' },
+      platformBindings: { provider: 'fixture-imperative' },
     });
     spec = projectSpecSchema.parse({
       version: 1,
       project: project.name,
       environments: {
-        staging: { hosting: { provider: 'railway' }, services: {} },
+        staging: { hosting: { provider: 'fixture-imperative' }, services: {} },
       },
     });
 
@@ -171,7 +175,7 @@ describe('retained datastore cleanup active-binding safety', () => {
       const sibling = ctx.repos.environments.create({
         projectId: activeProject.id,
         name: 'production',
-        platformBindings: { provider: 'railway' },
+        platformBindings: { provider: 'fixture-imperative' },
       });
       const target = kind === 'database' ? databaseTarget : cacheTarget;
       const active = ctx.repos.components.create({
@@ -276,7 +280,7 @@ describe('retained datastore cleanup active-binding safety', () => {
       const sibling = ctx.repos.environments.create({
         projectId: project.id,
         name: 'production',
-        platformBindings: { provider: 'railway' },
+        platformBindings: { provider: 'fixture-imperative' },
       });
       const active = ctx.repos.components.create({
         environmentId: sibling.id,

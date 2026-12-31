@@ -2,7 +2,7 @@ import crypto from 'crypto';
 import { POSTGRES_DATABASE_IDENTITY_PATTERN, POSTGRES_DATABASE_IDENTITY_SQL } from '../domain/services/postgres-database-identity.js';
 import { addSecretVersion, createTemporarySecret, deleteSecret, readSecretContainer } from '../adapters/providers/gcp/gcp-secret-manager.client.js';
 import { cloudRunJobRequest, readCloudRunOperation } from '../adapters/providers/gcp/gcp-cloud-run.client.js';
-import { listLogEntries, readGcpProject } from '../adapters/providers/gcp/gcp-data.client.js';
+import { deleteBucketObject, listBucketObjects, listLogEntries, readGcpProject } from '../adapters/providers/gcp/gcp-data.client.js';
 import type { TransferResources } from '../adapters/providers/gcp/gcp-data.client.js';
 export type { TransferResources } from '../adapters/providers/gcp/gcp-data.client.js';
 
@@ -472,8 +472,44 @@ export async function verifyTransferResourcesAbsent(context: TransferScope, reso
     for (const id of resources.secretIds) {
       if ((await readSecretContainer(await context.token(), context.gcpProjectId, id)).state !== 'absent') return false;
     }
+    if (resources.dump && !(await verifyLegacyDumpAbsent(context, resources.dump))) return false;
     return true;
   } catch { return false; }
+}
+
+async function verifyLegacyDumpAbsent(
+  context: TransferScope,
+  dump: NonNullable<TransferResources['dump']>
+): Promise<boolean> {
+  if (!dump.bucket || !dump.object) return true;
+  const response = await listBucketObjects(await context.token(), dump.bucket, undefined, dump.object);
+  if (response.status === 404) return true;
+  if (!response.ok) return false;
+  const body = await response.json() as { items?: Array<{ name?: string; generation?: string }> };
+  const matches = (body.items ?? []).filter(item =>
+    item.name === dump.object && (!dump.generation || item.generation === dump.generation)
+  );
+  return matches.length === 0;
+}
+
+async function removeLegacyDumpObject(
+  context: TransferScope,
+  dump: NonNullable<TransferResources['dump']>
+): Promise<void> {
+  if (!dump.bucket || !dump.object) return;
+  const token = await context.token();
+  if (dump.generation) {
+    await deleteBucketObject(token, dump.bucket, dump.object, dump.generation).catch(() => undefined);
+    return;
+  }
+  const response = await listBucketObjects(token, dump.bucket, undefined, dump.object).catch(() => undefined);
+  if (!response?.ok) return;
+  const body = await response.json().catch(() => ({})) as { items?: Array<{ name?: string; generation?: string }> };
+  for (const item of body.items ?? []) {
+    if (item.name === dump.object && item.generation) {
+      await deleteBucketObject(token, dump.bucket, item.name, item.generation).catch(() => undefined);
+    }
+  }
 }
 
 /** Resource names can use either the project ID or its Google-assigned project number. */
@@ -516,6 +552,7 @@ async function ownedJob(context: TransferScope, resources: TransferResources): P
 async function removeTransferLeftovers(context: TransferScope, resources: TransferResources, terminalJob?: NativeJob, requireRevisionDelete = false): Promise<boolean> {
   // Nothing is running that could still read them. Whether they are gone is part of every verdict below.
   await removeHandoffSecrets(context, resources);
+  if (resources.dump) await removeLegacyDumpObject(context, resources.dump);
   try {
     for (let attempt = 0; attempt < 3; attempt++) {
       if (attempt) await new Promise(resolve => setTimeout(resolve, 2000));

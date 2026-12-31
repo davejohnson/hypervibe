@@ -347,12 +347,10 @@ export function buildEnvironmentDiagramModel(
     const routeDns = route.dns ?? (isPrimary ? env.dns : undefined);
     const crossEnvTarget = isPrimary ? forwardingTarget : undefined;
     const targetService = crossEnvTarget ? undefined : route.service ? label(route.service) : undefined;
-    const legacyRailwayCf = isPrimary && env.hosting.provider === 'railway' && !routeDns;
     const cfProxyOn = routeDns?.policy?.proxy === 'on'
-      || (routeDns?.policy?.proxy !== 'off' && isPrimary && (env.domainProxy === true || (legacyRailwayCf && env.domainProxy !== false)));
+      || (routeDns?.policy?.proxy !== 'off' && isPrimary && env.domainProxy === true);
     const isCloudflare = routeDns?.provider === 'cloudflare'
       || (isPrimary && env.domainProxy !== undefined)
-      || legacyRailwayCf
       || isEdge
       || Boolean(crossEnvTarget)
       || (isPrimary && env.domainRegistration?.provider === 'cloudflare');

@@ -1,5 +1,4 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import '../../../adapters/providers/railway/railway.adapter.js';
 import '../../../adapters/providers/gcp/cloudrun.adapter.js';
 import type { Environment } from '../../entities/environment.entity.js';
 import type { Project } from '../../entities/project.entity.js';
@@ -92,13 +91,11 @@ describe('provider-logs.service helpers', () => {
 
   describe('provider support matrix', () => {
     it('matches deployments provider support contract', () => {
-      expect(supportsLogsDeploymentsProvider('railway')).toBe(true);
       expect(supportsLogsDeploymentsProvider('cloudrun')).toBe(true);
       expect(supportsLogsDeploymentsProvider('fixture-unsupported-hosting')).toBe(false);
     });
 
     it('matches build provider support contract', () => {
-      expect(supportsLogsBuildProvider('railway')).toBe(true);
       expect(supportsLogsBuildProvider('cloudrun')).toBe(false);
       expect(supportsLogsBuildProvider('fixture-unsupported-hosting')).toBe(false);
     });

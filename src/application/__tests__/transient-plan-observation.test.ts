@@ -1,7 +1,8 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, beforeAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { registerImperativeFixtureProvider, unregisterImperativeFixtureProvider } from '../../test/imperative-fixture-provider.js';
 import { SqliteAdapter } from '../../adapters/db/sqlite.adapter.js';
 import { ConnectionRepository } from '../../adapters/db/repositories/connection.repository.js';
 import { EnvironmentRepository } from '../../adapters/db/repositories/environment.repository.js';
@@ -16,7 +17,9 @@ import { createCommandContext } from '../context.js';
 import { CommandRegistry } from '../commands.js';
 import { registerCoreTools } from '../../tools/core.tools.js';
 import { registerHvDeployTools } from '../../tools/hv-deploy.tools.js';
-import { readRailwayAutoDeploy } from '../../adapters/providers/railway/railway-native-release.js';
+
+beforeAll(() => { registerImperativeFixtureProvider('fixture-imperative'); });
+afterAll(() => { unregisterImperativeFixtureProvider('fixture-imperative'); });
 
 let dbDir: string;
 
@@ -40,7 +43,7 @@ function setupProject(options: { nativeAutoDeploy?: boolean; verifiedConnection?
 
   const project = new ProjectRepository().create({
     name: 'shop-app',
-    defaultPlatform: 'railway',
+    defaultPlatform: 'fixture-imperative',
     gitRemoteUrl: 'https://github.com/acme/shop-app.git',
   });
   new ServiceRepository().create({
@@ -53,7 +56,7 @@ function setupProject(options: { nativeAutoDeploy?: boolean; verifiedConnection?
     projectId: project.id,
     name: 'production',
     platformBindings: {
-      provider: 'railway',
+      provider: 'fixture-imperative',
       projectId: 'rp-1',
       environmentId: 're-prod',
       services: {
@@ -67,7 +70,7 @@ function setupProject(options: { nativeAutoDeploy?: boolean; verifiedConnection?
     gitRemoteUrl: project.gitRemoteUrl,
     environments: {
       production: {
-        hosting: { provider: 'railway' },
+        hosting: { provider: 'fixture-imperative' },
         services: { web: { startCommand: 'npm start' } },
         ...(options.nativeAutoDeploy
           ? { deploy: { strategy: 'branch', trigger: 'native', branch: 'main', autoDeploy: true } }
@@ -79,7 +82,7 @@ function setupProject(options: { nativeAutoDeploy?: boolean; verifiedConnection?
   if (options.verifiedConnection !== false) {
     const connRepo = new ConnectionRepository();
     const conn = connRepo.create({
-      provider: 'railway',
+      provider: 'fixture-imperative',
       credentialsEncrypted: getSecretStore().encryptObject({ apiToken: 'rw-verified-token' }),
     });
     connRepo.updateStatus(conn.id, 'verified');
@@ -90,7 +93,7 @@ function setupProject(options: { nativeAutoDeploy?: boolean; verifiedConnection?
 
 function healthyObserved(overrides: Partial<ObservedState> = {}): ObservedState {
   return {
-    provider: 'railway',
+    provider: 'fixture-imperative',
     projectId: 'rp-1',
     environmentId: 're-prod',
     projectExists: true,
@@ -134,7 +137,7 @@ describe('issue #1283: transient provider observation failures during hv_plan', 
     vi.spyOn(adapterFactory, 'getProviderAdapter').mockResolvedValue({
       success: true,
       adapter: {
-        name: 'railway',
+        name: 'fixture-imperative',
         capabilities: { supportsObserve: true },
         observe,
       } as never,
@@ -156,7 +159,7 @@ describe('issue #1283: transient provider observation failures during hv_plan', 
     expect(res.error?.details?.connectionSetup).toBeUndefined();
     expect(res.error?.details?.diagnostic).toMatchObject({
       category: 'network',
-      provider: 'railway',
+      provider: 'fixture-imperative',
       operation: 'observe_hosting',
     });
     expect(res.hint).not.toMatch(/not connected on this Mac/i);
@@ -175,7 +178,7 @@ describe('issue #1283: transient provider observation failures during hv_plan', 
     vi.spyOn(adapterFactory, 'getProviderAdapter').mockResolvedValue({
       success: true,
       adapter: {
-        name: 'railway',
+        name: 'fixture-imperative',
         capabilities: { supportsObserve: true },
         observe,
       } as never,
@@ -195,14 +198,14 @@ describe('issue #1283: transient provider observation failures during hv_plan', 
   it('reports transient 429/5xx failures on non-native plans without retrying 429 and without emitting connectionSetup', async () => {
     const { registry, project } = setupProject({ nativeAutoDeploy: false, verifiedConnection: true });
     const throttle = new FailureDiagnosticError(
-      failureDiagnostic({ category: 'rate_limit', provider: 'railway', operation: 'observe_hosting', httpStatus: 429, retryAfterSeconds: 30 }),
+      failureDiagnostic({ category: 'rate_limit', provider: 'fixture-imperative', operation: 'observe_hosting', httpStatus: 429, retryAfterSeconds: 30 }),
       'HTTP 429 Too Many Requests'
     );
     const observe = vi.fn().mockRejectedValue(throttle);
     vi.spyOn(adapterFactory, 'getProviderAdapter').mockResolvedValue({
       success: true,
       adapter: {
-        name: 'railway',
+        name: 'fixture-imperative',
         capabilities: { supportsObserve: true },
         observe,
       } as never,
@@ -243,7 +246,7 @@ describe('issue #1283: transient provider observation failures during hv_plan', 
     vi.spyOn(adapterFactory, 'getProviderAdapter').mockResolvedValue({
       success: true,
       adapter: {
-        name: 'railway',
+        name: 'fixture-imperative',
         capabilities: { supportsObserve: true },
         observe,
       } as never,
@@ -264,7 +267,7 @@ describe('issue #1283: transient provider observation failures during hv_plan', 
 
   it('counterexample: preserves missing-connection guidance when no verified connection exists and avoids classifying programming TypeErrors as network', async () => {
     expect(classifyErrorToDiagnostic(new TypeError('Cannot read properties of undefined (reading "foo")'), {
-      provider: 'railway',
+      provider: 'fixture-imperative',
       operation: 'observe_hosting',
     }).category).toBe('unknown');
 
@@ -291,7 +294,7 @@ describe('issue #1283: transient provider observation failures during hv_plan', 
     vi.spyOn(adapterFactory, 'getProviderAdapter').mockResolvedValue({
       success: true,
       adapter: {
-        name: 'railway',
+        name: 'fixture-imperative',
         capabilities: { supportsObserve: true },
         observe,
       } as never,
@@ -319,7 +322,7 @@ describe('issue #1283: transient provider observation failures during hv_plan', 
     vi.spyOn(adapterFactory, 'getProviderAdapter').mockResolvedValue({
       success: true,
       adapter: {
-        name: 'railway',
+        name: 'fixture-imperative',
         capabilities: { supportsObserve: true },
         observe,
       } as never,
@@ -343,25 +346,6 @@ describe('issue #1283: transient provider observation failures during hv_plan', 
   });
 
   it('reports PROVIDER_ERROR without phantom auto-deploy actions when only the secondary auto-deploy read times out', async () => {
-    const canary = 'canary-autodeploy-secret-12345';
-    const capturedDiagnostics: unknown[] = [];
-    const client = {
-      request: vi.fn().mockRejectedValue(
-        Object.assign(new DOMException(`The operation was aborted (${canary})`, 'TimeoutError'))
-      ),
-    };
-    const autoDeploy = await readRailwayAutoDeploy(
-      client as never,
-      { projectId: 'rp-1', environmentId: 're-prod', serviceId: 'svc-web' },
-      { maxAttempts: 2, onDiagnostic: (diagnostic) => capturedDiagnostics.push(diagnostic) }
-    );
-    expect(autoDeploy).toBeUndefined();
-    expect(client.request).toHaveBeenCalledTimes(2);
-    expect(capturedDiagnostics).toEqual([
-      expect.objectContaining({ category: 'timeout', provider: 'railway', operation: 'observe_auto_deploy' }),
-    ]);
-    expect(JSON.stringify(capturedDiagnostics)).not.toContain(canary);
-
     const { registry, project } = setupProject({ nativeAutoDeploy: true, verifiedConnection: true });
     const partialObserved = healthyObserved({
       services: [{
@@ -378,14 +362,14 @@ describe('issue #1283: transient provider observation failures during hv_plan', 
       }],
       diagnostics: [failureDiagnostic({
         category: 'timeout',
-        provider: 'railway',
+        provider: 'fixture-imperative',
         operation: 'observe_auto_deploy',
       })],
     });
     vi.spyOn(adapterFactory, 'getProviderAdapter').mockResolvedValue({
       success: true,
       adapter: {
-        name: 'railway',
+        name: 'fixture-imperative',
         capabilities: { supportsObserve: true },
         observe: vi.fn().mockResolvedValue(partialObserved),
       } as never,
@@ -402,7 +386,7 @@ describe('issue #1283: transient provider observation failures during hv_plan', 
     expect(res.error?.details?.connectionSetup).toBeUndefined();
     expect(res.error?.details?.diagnostic).toMatchObject({
       category: 'timeout',
-      provider: 'railway',
+      provider: 'fixture-imperative',
       operation: 'observe_auto_deploy',
     });
     expect(res.data).toBeUndefined();
@@ -414,7 +398,7 @@ describe('issue #1283: transient provider observation failures during hv_plan', 
     vi.spyOn(adapterFactory, 'getProviderAdapter').mockResolvedValue({
       success: true,
       adapter: {
-        name: 'railway',
+        name: 'fixture-imperative',
         capabilities: { supportsObserve: true },
         observe,
       } as never,
@@ -432,7 +416,7 @@ describe('issue #1283: transient provider observation failures during hv_plan', 
     expect(res.error?.code).toBe('PROVIDER_ERROR');
     expect(res.error?.details?.diagnostic).toMatchObject({
       category: 'network',
-      provider: 'railway',
+      provider: 'fixture-imperative',
       operation: 'observe_hosting',
     });
     expect(res.hint).toMatch(/hv_deploy/i);

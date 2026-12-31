@@ -34,14 +34,11 @@ describe('connection guidance', () => {
     const guidance = getConnectionGuidance('sendgrid')!;
     // The management key is pasted on Hypervibe's local page, not kept in the app's .env.
     expect(guidance.credentialExample).toBe('hv_connections provider="sendgrid" action="connect"');
-    expect(getConnectionGuidance('railway')!.credentialExample).toBe('hv_connections provider="railway" action="connect"');
     expect(connectionSetupDetails('cloudflare', { scope: 'example.com', requiredCredentialKeys: ['apiToken'] }).credentialExample)
       .toBe('hv_connections provider="cloudflare" scope="example.com" action="connect"');
-    for (const provider of ['sendgrid', 'railway']) {
-      expect(getConnectionGuidance(provider)!.credentialExample).not.toContain('dotenv:');
-      // A key already kept in a private file still has a documented reference.
-      expect(getConnectionGuidance(provider)!.notes!.join(' ')).toContain('credentialsRef=');
-    }
+    expect(guidance.credentialExample).not.toContain('dotenv:');
+    // A key already kept in a private file still has a documented reference.
+    expect(guidance.notes!.join(' ')).toContain('credentialsRef=');
     expect(guidance.permissions.join(' ')).not.toContain('mail.send');
     expect(guidance.notes?.join(' ')).toContain('SENDGRID_API_KEY');
     expect(guidance.notes?.join(' ')).toContain('mail.send');
@@ -207,7 +204,7 @@ describe('connection guidance', () => {
     }
   });
 
-  it('adds the Railway image key to the sign-in only when the host needs it', () => {
+  it('adds the package-read key to the sign-in only when the workflow needs it', () => {
     const both = connectionSetupDetails('github', {
       project: 'livetrainer',
       scope: 'davejohnson/livetrainer',
@@ -219,13 +216,12 @@ describe('connection guidance', () => {
     expect(both.roles!.map(role => role.credentialKey)).toEqual(['packageReadToken']);
     expect(new URL(keyUrl).searchParams.get('scopes')).toBe('read:packages');
     expect(new URL(keyUrl).searchParams.get('description')).toBe('livetrainer: HYPERVIBE_GITHUB_PACKAGES_TOKEN (read:packages)');
-    expect(both.setupUrls).toEqual([`Create the Railway image key: ${keyUrl}`]);
-    expect(both.notes!.at(-1)).toContain('Railway also needs one pasted key to pull the app\'s private image');
+    expect(both.setupUrls).toEqual([`Create the GitHub Packages key: ${keyUrl}`]);
     expect(both.notes!.at(-1)).toContain('hv_connections project="livetrainer" provider="github" action="connect" role="packageReadToken"');
     expect(JSON.stringify(both)).not.toMatch(/HYPERVIBE_GITHUB_TOKEN|scopes=repo/);
   });
 
-  it('asks only for the Railway image key once GitHub is connected, naming the connection that receives it', () => {
+  it('asks only for the package-read key once GitHub is connected, naming the connection that receives it', () => {
     const signIn = connectionSetupDetails('github', { project: 'livetrainer', requiredCredentialKeys: ['packageReadToken'] });
     const savedForRepository = connectionSetupDetails('github', {
       project: 'livetrainer', scope: 'davejohnson/livetrainer', requiredCredentialKeys: ['packageReadToken'],
@@ -241,8 +237,7 @@ describe('connection guidance', () => {
     expect(new URL(signIn.recommendedSetupUrl!).searchParams.get('scopes')).toBe('read:packages');
     expect(signIn.setupUrls).toEqual([signIn.recommendedSetupUrl]);
     expect(signIn.requiredPermissions).toEqual(['read:packages']);
-    expect(signIn.tokenType).toContain('Railway');
-    expect(signIn.notes).toEqual([expect.stringContaining('Needed only for apps hosted on Railway')]);
+    expect(signIn.tokenType).toContain('GitHub');
   });
 
   it('explains the fast scoped Stripe sandbox workflow and restricted-key permissions', () => {
@@ -260,11 +255,6 @@ describe('connection guidance', () => {
 
   it('keeps provider-specific token guidance actionable', () => {
     const expectations: Record<string, string[]> = {
-      railway: [
-        'https://railway.com/account/tokens',
-        'No workspace',
-        'create projects, services, environments, variables, databases, domains, and deployments',
-      ],
       sendgrid: [
         'https://app.sendgrid.com/settings/api_keys',
         'mail.send',

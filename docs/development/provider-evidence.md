@@ -121,7 +121,7 @@ confirmation, concurrency and confirmed deletion. Cover partial execution and
 uncertain retries across Hypervibe actions and the engine boundary.
 
 Run meaningful generated-configuration and real pinned-binary checks for the
-implemented engine path. Test affected retained Railway/integration clients through
+implemented engine path. Test affected integration clients through
 their actual transport boundary. Explicit adoption needs round-trip coverage only
 where that capability is supported and being changed; the unused GCP prototype
 does not require an import project. Do not impose an obsolete all-provider matrix
@@ -197,7 +197,7 @@ Required CI exercises the pinned provider against a local Cloudflare API
 fixture and the shared command workflow with synthetic credentials. It proves
 create, a refused create, a repeated create, a create with no usable answer,
 adoption, an update that keeps other settings and private delivery to Google
-Cloud, AWS and Azure runtime slots against those contracts. Railway
+Cloud, AWS and Azure runtime slots against those contracts. Non-engine
 environments are refused before any Cloudflare request.
 Not yet observed against Cloudflare itself: token permission errors, whether
 Cloudflare reorders hostnames or resets settings omitted from an update, and
@@ -220,7 +220,7 @@ are never implicitly deleted.
 When DNS is not yet enabled or a required destination address has not been
 verified by Cloudflare's confirmation email, `hv_plan scope="email-routing"`
 plans DNS and destination setup first and waits for verified destinations before
-planning forwarding rules and catch-all. Previously bound Railway forwarding
+planning forwarding rules and catch-all. Previously bound legacy forwarding
 resources are imported into OpenTofu state with zero live mutations before any
 retired alias rule is removed.
 

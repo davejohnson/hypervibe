@@ -11,12 +11,10 @@ import {
 import { providerRegistry } from '../../../domain/registry/provider.registry.js';
 import { CloudRunAdapter } from '../gcp/cloudrun.adapter.js';
 import { GitHubAdapter } from '../github/github.adapter.js';
-import { RailwayAdapter } from '../railway/railway.adapter.js';
 
 const deploymentAdapterPrototypes = new Map<string, unknown>([
   ['aws', AwsEngineAdapter.prototype],
   ['azure', AzureEngineAdapter.prototype],
-  ['railway', RailwayAdapter.prototype],
   ['cloudrun', CloudRunAdapter.prototype],
   ['github', GitHubAdapter.prototype],
 ]);
@@ -59,48 +57,6 @@ describe('provider log ports', () => {
     }
   });
 
-  it('adapts Railway deployment logs without losing the exact service or limit', async () => {
-    const adapter = new RailwayAdapter();
-    const getDeployments = vi.spyOn(adapter, 'getDeployments').mockResolvedValue([{
-      id: 'deployment-1',
-      status: 'SUCCESS',
-      createdAt: '2026-09-04T00:00:00.000Z',
-    }]);
-    const getDeploymentLogs = vi.spyOn(adapter, 'getDeploymentLogs').mockResolvedValue([{
-      timestamp: '2026-09-04T00:00:01.000Z',
-      severity: 'error',
-      message: 'failed',
-    }]);
-    const target = environment({
-      provider: 'railway',
-      projectId: 'railway-project',
-      environmentId: 'railway-environment',
-      services: { web: { serviceId: 'railway-service' } },
-    });
-
-    await expect(adapter.readProviderLogs({
-      environment: target,
-      serviceName: 'web',
-      limit: 37,
-      errorsOnly: true,
-    })).resolves.toEqual({
-      deploymentId: 'deployment-1',
-      deploymentStatus: 'SUCCESS',
-      logs: [{
-        timestamp: '2026-09-04T00:00:01.000Z',
-        severity: 'error',
-        message: 'failed',
-      }],
-    });
-    expect(getDeployments).toHaveBeenCalledWith(
-      'railway-project',
-      'railway-environment',
-      'railway-service',
-      1
-    );
-    expect(getDeploymentLogs).toHaveBeenCalledWith('deployment-1', 37);
-  });
-
   it('adapts Cloud Run runtime logs and status through the same port', async () => {
     const adapter = new CloudRunAdapter();
     const getLogs = vi.spyOn(adapter, 'getLogs').mockResolvedValue([{
@@ -133,23 +89,5 @@ describe('provider log ports', () => {
     });
     expect(getLogs).toHaveBeenCalledWith(target, 'web', { limit: 23, errorsOnly: true });
     expect(getDeployStatus).toHaveBeenCalledWith(target, 'cloudrun-service');
-  });
-
-  it('does not broaden an unknown Railway service to environment-wide deployments', async () => {
-    const adapter = new RailwayAdapter();
-    const getDeployments = vi.spyOn(adapter, 'getDeployments').mockResolvedValue([]);
-    const target = environment({
-      provider: 'railway',
-      projectId: 'railway-project',
-      environmentId: 'railway-environment',
-      services: { web: { serviceId: 'railway-service' } },
-    });
-
-    await expect(adapter.listProviderDeployments({
-      environment: target,
-      serviceName: 'typo',
-      limit: 10,
-    })).rejects.toThrow('Environment/service not fully bound to railway');
-    expect(getDeployments).not.toHaveBeenCalled();
   });
 });

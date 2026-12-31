@@ -17,9 +17,7 @@ import { localSecretRefs } from '../services/local-secret-refs.js';
 import { hasSendGridEmail, isEngineManaged } from '../services/infrastructure-engine-selection.js';
 import { databaseConsumerReadiness, type DatabaseConsumerReadiness } from '../services/database-consumer-readiness.service.js';
 import { planScheduleActivations, SCHEDULE_ACTIVATION_OPERATION } from '../services/schedule-activation.service.js';
-import { isScopedSecretAction, scopedSecretObservation } from './scoped-secrets.js';
-import { recaptchaRuntimeValues, type RecaptchaSlots, type RecaptchaValues } from '../spec/recaptcha.js';
-import { canonicalJsonSha256 } from '../../lib/canonical-json.js';
+import { scopedSecretObservation } from './scoped-secrets.js';
 import { planApiPolicy } from '../services/api-policy.js';
 import path from 'path';
 import { observeServiceVolumes, planServiceVolumes, retainedVolumeHostingBlock, wireServiceVolumeActions } from '../services/service-volume.service.js';
@@ -1792,23 +1790,10 @@ export class PlanService {
     };
   }
 
-  /** Private provider-issued inputs enter the same scoped writer as explicit secretRefs. */
-  async planRecaptchaSecrets(project: Project, environmentName: string, revision: number,
-    slots: RecaptchaSlots, inputs: RecaptchaValues): Promise<EnvironmentPlan | { error: string }> {
-    const current = this.specStore.get(project);
-    const env = current?.spec.environments[environmentName];
-    const values = recaptchaRuntimeValues(slots, inputs);
-    if (!current || current.revision !== revision || env?.hosting.provider !== 'railway' || !env.recaptcha || !values
-      || env.recaptcha.siteKeySlot !== slots.siteKeySlot || env.recaptcha.legacySecretSlot !== slots.legacySecretSlot) {
-      return { error: 'Re-plan the current reCAPTCHA runtime slots.' };
-    }
-    return this.planSecrets(projectWithSpecGitRemoteUrl(project, current.spec), environmentName, current, {}, values);
-  }
-
-  private async planSecrets(project: Project, environmentName: string, specResult: SpecResult, options: PlanOptions, privatePair?: Record<string, string>): Promise<EnvironmentPlan | { error: string; errorCode?: 'VALIDATION' | 'PROVIDER_ERROR'; diagnostic?: FailureDiagnostic; hint?: string }> {
+  private async planSecrets(project: Project, environmentName: string, specResult: SpecResult, options: PlanOptions): Promise<EnvironmentPlan | { error: string; errorCode?: 'VALIDATION' | 'PROVIDER_ERROR'; diagnostic?: FailureDiagnostic; hint?: string }> {
     const spec = specResult.spec;
     const environmentSpec = spec.environments[environmentName];
-    const keys = Object.keys(privatePair ?? options.secretRefs ?? {}).sort();
+    const keys = Object.keys(options.secretRefs ?? {}).sort();
     if (!keys.length || options.serviceFilter !== undefined || options.envVarOverrides !== undefined
       || options.envFile !== undefined || options.includeEnvFile === true) {
       return { error: 'scope="secrets" requires nonempty secretRefs and accepts no services, envVars, envFile or bulk env-file input.' };
@@ -1836,7 +1821,7 @@ export class PlanService {
     const values: Record<string, string> = {};
     try {
       for (const key of keys) {
-        const value = privatePair?.[key] ?? await resolveSecretValueRef(options.secretRefs![key], { projectId: project.id, environmentName });
+        const value = await resolveSecretValueRef(options.secretRefs![key], { projectId: project.id, environmentName });
         if (!value) return { error: `secretRefs["${key}"] resolved to an empty value.` };
         values[key] = value;
       }
@@ -1846,19 +1831,8 @@ export class PlanService {
     const selectedSpec = { ...spec, secrets: Object.fromEntries(keys.map(key => [key, spec.secrets[key]])) };
     const planned = planDelegatedSecrets({ spec: selectedSpec, environmentName, environment,
       hostingProvider: environmentSpec.hosting.provider, observed, suppliedValues: values });
-    const website = environmentSpec.recaptcha;
-    const siteKey = website && !website.legacySecretSlot && privatePair?.[website.siteKeySlot];
-    const websiteReview = website && siteKey &&
-      `Google project ${website.googleProjectId} (key fingerprint ${canonicalJsonSha256(siteKey).slice(0, 12)}) for ${website.siteKeySlot} in ${environmentName} on Railway`;
     const actions = planned.actions.map(action => ({ ...action,
-      ...(websiteReview && { reason: action.type === 'noop' ? `The website key from ${websiteReview} is accepted and matches every service.`
-        : `Accept the website key from ${websiteReview}. Save it only where it differs. This does not deploy the app or change any legacy secret.` }),
-      ...(privatePair && action.type !== 'noop' ? { requiresConfirm: true } : {}),
-      metadata: { ...action.metadata, deferDeployment: true, targetFingerprint: evidence.targetFingerprint,
-        ...(privatePair && { privatePairSource: 'recaptcha' }) } }));
-    if (privatePair && (planned.blockers.length || actions.length !== keys.length || !actions.every(isScopedSecretAction))) {
-      return { error: 'Every declared reCAPTCHA runtime setting must be eligible for private installation.' };
-    }
+      metadata: { ...action.metadata, deferDeployment: true, targetFingerprint: evidence.targetFingerprint } }));
     const secretsNextNotice = nextStepNotice(
       SELECTED_SECRETS_NEXT_WARNING,
       'The running app picks up the new secrets on its next deployment. Redeploying the current version also activates them.',
@@ -1867,9 +1841,7 @@ export class PlanService {
     warnings.push(secretsNextNotice.text);
     const document: PlanRunDocument = { kind: 'hv_plan', scope: 'secrets', environmentName, specRevision: specResult.revision,
       observedFingerprint: evidence.fingerprint, actions, warnings, reviewNotices: [secretsNextNotice],
-      overrides: { delegatedSecretKeys: keys, ...(privatePair
-        ? { recaptchaRuntimePairEncrypted: getSecretStore().encryptObject({ projectId: project.id, environmentId: environment.id, revision: specResult.revision, values }) }
-        : { delegatedSecretVarsEncrypted: getSecretStore().encryptObject(values) }) } };
+      overrides: { delegatedSecretKeys: keys, delegatedSecretVarsEncrypted: getSecretStore().encryptObject(values) } };
     const run = this.runRepo.create({ projectId: project.id, environmentId: environment.id, type: 'plan', plan: document as unknown as Record<string, unknown> });
     this.runRepo.updateStatus(run.id, 'succeeded');
     return { planRunId: run.id, scope: 'secrets', specRevision: specResult.revision,

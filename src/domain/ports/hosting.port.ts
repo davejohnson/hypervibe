@@ -103,7 +103,7 @@ export interface EnvironmentTaskOptions {
  * Each hosting adapter uses these keys to store its identifiers.
  */
 export interface HostingBindings {
-  /** Provider name (e.g., 'railway', 'cloudrun') */
+  /** Provider name (e.g., 'cloudrun', 'aws', 'azure') */
   provider: string;
 
   /** External project/app ID on the hosting platform */
@@ -254,7 +254,7 @@ export function parseHostingServiceCreateRecovery(
 
 /**
  * Runtime schema for platformBindings blobs. Passthrough at every level keeps
- * provider-specific extras (CI sync metadata, Railway rebind data, scheduler
+ * provider-specific extras (CI sync metadata, rebind data, scheduler
  * bindings), while malformed known identity and recovery keys fail closed.
  */
 const hostingServiceBindingSchema = z.object({

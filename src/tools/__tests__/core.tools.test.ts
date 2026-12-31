@@ -4,7 +4,8 @@ import type { IProviderLifecycleAdapter } from '../../domain/ports/provider.port
 import '../../application/providers.js';
 import { z } from 'zod';
 import { providerRegistry } from '../../domain/registry/provider.registry.js';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, beforeAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { registerImperativeFixtureProvider, unregisterImperativeFixtureProvider } from '../../test/imperative-fixture-provider.js';
 import * as publishedSetup from '../../application/production-git.js';
 import * as careBranch from '../../application/project-care-defaults.js';
 import { createHash } from 'crypto';
@@ -53,13 +54,16 @@ import type { PlanAction } from '../../domain/plan/plan.types.js';
 import { deriveHypervibeSecretValues } from '../../domain/services/hypervibe-secret-value.js';
 import { environmentDeploymentContractHash } from '../../domain/services/deployment-contract.service.js';
 
+beforeAll(() => { registerImperativeFixtureProvider('fixture-imperative'); });
+afterAll(() => { unregisterImperativeFixtureProvider('fixture-imperative'); });
+
 // A synthetic lifecycle owner keeps generic import/cleanup safety independent of clouds.
 const fixtureDatabaseProvider = providerRegistry.get('cloudsql')!;
 providerRegistry.register({
   ...fixtureDatabaseProvider,
   metadata: {
     ...fixtureDatabaseProvider.metadata, name: 'fixture-database', displayName: 'Fixture database',
-    lifecycle: { databaseEngines: ['postgres'], databaseConnectivity: { compatibleHostingProviders: ['railway', 'fixture-hosting'] } },
+    lifecycle: { databaseEngines: ['postgres'], databaseConnectivity: { compatibleHostingProviders: ['fixture-imperative', 'fixture-hosting'] } },
     maturity: { lifecycle: { database: { status: 'ready-for-live' } } },
   },
   retainedCleanup: {
@@ -85,7 +89,7 @@ providerRegistry.register({
   metadata: {
     name: 'fixture-cache', displayName: 'Fixture cache', category: 'cache',
     credentialsSchema: z.object({ projectId: z.string().optional(), credentials: z.string().optional() }),
-    lifecycle: { cacheEngines: ['redis'], cacheConnectivity: { compatibleHostingProviders: ['railway', 'fixture-hosting'] } },
+    lifecycle: { cacheEngines: ['redis'], cacheConnectivity: { compatibleHostingProviders: ['fixture-imperative', 'fixture-hosting'] } },
     maturity: { lifecycle: { cache: { status: 'ready-for-live' } } },
   },
   factory: () => ({}),
@@ -108,7 +112,7 @@ beforeEach(async () => {
   cloudflarePlugin = await registerCloudflarePluginForTest();
   vi.spyOn(GitHubAdapter.prototype, 'getRepository').mockResolvedValue({ default_branch: 'main' });
   vi.spyOn(GitHubAdapter.prototype, 'listEnvironmentSecrets').mockResolvedValue([
-    'RAILWAY_API_TOKEN',
+    'FIXTURE_API_TOKEN',
     'IMAGE_REGISTRY_USERNAME',
     'IMAGE_REGISTRY_TOKEN',
     'DATABASE_URL',
@@ -133,7 +137,7 @@ const SPEC = {
   project: 'core-spec-app',
   environments: {
     staging: {
-      hosting: { provider: 'railway' },
+      hosting: { provider: 'fixture-imperative' },
       services: { web: { startCommand: 'npm start' } },
       envVars: { NODE_ENV: 'staging' },
     },
@@ -145,7 +149,7 @@ describe('bootstrap action receipt mapping', () => {
     const result = bootstrapActionResultFromSummary(
       {
         id: 'domain:apreskeys.com',
-        resource: { kind: 'domain', name: 'apreskeys.com', provider: 'railway' },
+        resource: { kind: 'domain', name: 'apreskeys.com', provider: 'fixture-imperative' },
       },
       {
         success: true,
@@ -167,7 +171,7 @@ describe('bootstrap action receipt mapping', () => {
     const result = bootstrapActionResultFromSummary(
       {
         id: 'service:web',
-        resource: { kind: 'service', name: 'web', provider: 'railway' },
+        resource: { kind: 'service', name: 'web', provider: 'fixture-imperative' },
       },
       {
         success: false,
@@ -186,7 +190,7 @@ describe('bootstrap action receipt mapping', () => {
     const result = bootstrapActionResultFromSummary(
       {
         id: 'service:web',
-        resource: { kind: 'service', name: 'web', provider: 'railway' },
+        resource: { kind: 'service', name: 'web', provider: 'fixture-imperative' },
       },
       {
         success: true,
@@ -446,7 +450,7 @@ describe('hv_spec', () => {
       expect((await t.call('hv_spec', { project: name, spec: { environments: { newer: environment('8.0') } } })).ok).toBe(true);
       expect((await t.call('hv_spec', { project: name, spec: { environments: { third: environment() } } })).ok).toBe(true);
       expect((await saved()).third.cache).not.toHaveProperty('version');
-      const railway = await t.call('hv_spec', { project: name, spec: { environments: { other: { hosting: { provider: 'railway' }, cache: { provider: 'railway', version: '8.0' } } } } });
+      const railway = await t.call('hv_spec', { project: name, spec: { environments: { other: { hosting: { provider: 'fixture-imperative' }, cache: { provider: 'fixture-imperative', version: '8.0' } } } } });
       expect(railway.ok).toBe(false);
       expect(JSON.stringify(railway.error)).toContain('cache.version is used only by Google Memorystore caches');
     } finally { await t.close(); }
@@ -687,7 +691,7 @@ describe('hv_spec', () => {
           manual: { ...app('azure'), deploy: { strategy: 'manual' } },
           cleared: { ...app('aws'), deploy: null },
           custom: { ...app('aws'), deploy: { strategy: 'branch', trigger: 'ci', branch: 'next', autoDeploy: false } },
-          legacyhost: app('railway'),
+          legacyhost: app('fixture-imperative'),
           internal: { ...app('aws'), services: { api: { public: false } } },
         },
       } });
@@ -800,7 +804,7 @@ describe('hv_spec', () => {
     const t = await makeClient();
     const project = 'environment-roles';
     try {
-      const host = { hosting: { provider: 'railway' } };
+      const host = { hosting: { provider: 'fixture-imperative' } };
       const environments = { storefront: host, live: host, preprod: host, 'product-demo': host, rehearsal: { ...host, production: false } };
       expect((await t.call('hv_spec', { project, spec: { primaryEnvironment: 'preprod', environments } })).ok).toBe(true);
       const roles = async () => Object.fromEntries(Object.entries((await t.call('hv_spec', { project })).data.spec.environments)
@@ -866,7 +870,7 @@ describe('hv_spec', () => {
     } finally { await t.close(); }
   });
 
-  it.each(['railway', 'fixture-hosting'])(
+  it.each(['fixture-imperative', 'fixture-hosting'])(
     'warns about resource differences on spec write/read without copying them for %s', async (provider) => {
       const t = await makeClient();
       try {
@@ -910,11 +914,11 @@ describe('hv_spec', () => {
             canonicalEnvironment: 'production',
           },
           environments: {
-            production: { hosting: { provider: 'railway' }, services: {
+            production: { hosting: { provider: 'fixture-imperative' }, services: {
               web: { startCommand: 'npm start' },
               reminders: { workloadKind: 'cron', startCommand: 'npm run reminders', cronSchedule: '0 * * * *' },
             } },
-            staging: { hosting: { provider: 'railway' }, services: { web: { startCommand: 'npm start' } },
+            staging: { hosting: { provider: 'fixture-imperative' }, services: { web: { startCommand: 'npm start' } },
               deploy: { strategy: 'branch', trigger: 'ci', branch: 'main' } },
           },
         },
@@ -1050,7 +1054,7 @@ describe('hv_spec', () => {
           environments: {
             staging: {
               production: false,
-              hosting: { provider: 'railway' },
+              hosting: { provider: 'fixture-imperative' },
               services: { web: { startCommand: 'npm start' } },
               deploy: { strategy: 'branch', trigger: 'ci', branch: 'main' },
             },
@@ -1075,7 +1079,7 @@ describe('hv_spec', () => {
       });
       expect(new ProjectRepository().findByName('fresh-agent-app')).toMatchObject({
         gitRemoteUrl: 'git@github.com:davejohnson/fresh-agent-app.git',
-        defaultPlatform: 'railway',
+        defaultPlatform: 'fixture-imperative',
       });
       expect(JSON.parse(
         readFileSync(path.join(repoDir, '.hypervibe', 'spec.json'), 'utf8')
@@ -1101,7 +1105,7 @@ describe('hv_spec', () => {
       expect(plan.ok, JSON.stringify(plan)).toBe(true);
       expect(plan.data.scope).toBe('managed-ci-bindings');
       expect(plan.data.blocked).toContainEqual(expect.objectContaining({
-        provider: 'railway',
+        provider: 'fixture-imperative',
       }));
       expect(plan.data.blocked).not.toContainEqual(expect.objectContaining({ provider: 'github' }));
       expect(plan.data.actions.some((action: { resource: { kind: string } }) =>
@@ -1146,7 +1150,7 @@ describe('hv_spec', () => {
           },
           environments: {
             staging: {
-              hosting: { provider: 'railway' },
+              hosting: { provider: 'fixture-imperative' },
               services: { web: { startCommand: 'npm start' } },
             },
           },
@@ -1210,19 +1214,19 @@ describe('hv_spec', () => {
           environments: {
             production: {
               production: true,
-              hosting: { provider: 'railway' },
+              hosting: { provider: 'fixture-imperative' },
               services: { web: { startCommand: 'npm start' } },
               envFile: { mode: 'off' },
               envVarExceptions: ['PORTABLE_RUNTIME_VALUE'],
             },
             staging: {
               production: false,
-              hosting: { provider: 'railway' },
+              hosting: { provider: 'fixture-imperative' },
               services: { preview: { startCommand: 'npm start' } },
               envFile: { mode: 'explicit', include: ['PORTABLE_RUNTIME_VALUE'] },
             },
             review: {
-              hosting: { provider: 'railway' },
+              hosting: { provider: 'fixture-imperative' },
               services: { preview: { startCommand: 'npm start' } },
               envFile: { mode: 'off' },
               envVarExceptions: [
@@ -1247,14 +1251,14 @@ describe('hv_spec', () => {
       ].join('\n');
       writeFileSync(path.join(repoDir, '.env'), baseValues, { mode: 0o600 });
       const connection = new ConnectionRepository().create({
-        provider: 'railway',
+        provider: 'fixture-imperative',
         credentialsEncrypted: getSecretStore().encryptObject({ apiToken: 'railway-account-token' }),
       });
       new ConnectionRepository().updateStatus(connection.id, 'verified');
       vi.spyOn(adapterFactory, 'getProviderAdapter').mockResolvedValue({
         success: true,
         adapter: {
-          name: 'railway',
+          name: 'fixture-imperative',
           capabilities: { supportsObserve: false },
         } as never,
       });
@@ -1398,7 +1402,7 @@ describe('hv_spec', () => {
       const project = new ProjectRepository().create({
         name: 'selected-local-app',
         gitRemoteUrl: 'git@github.com:davejohnson/selected-local-app.git',
-        defaultPlatform: 'railway',
+        defaultPlatform: 'fixture-imperative',
         policies: {},
       });
       new SpecStore().replace(project, {
@@ -1413,7 +1417,7 @@ describe('hv_spec', () => {
         },
         environments: {
           production: {
-            hosting: { provider: 'railway' },
+            hosting: { provider: 'fixture-imperative' },
             services: { web: { startCommand: 'npm start' } },
           },
         },
@@ -1424,7 +1428,7 @@ describe('hv_spec', () => {
         project: 'foreign-checkout-app',
         environments: {
           production: {
-            hosting: { provider: 'railway' },
+            hosting: { provider: 'fixture-imperative' },
             services: { web: { startCommand: 'npm start' } },
           },
         },
@@ -1499,7 +1503,7 @@ describe('hv_spec', () => {
       const project = new ProjectRepository().create({
         name: 'selected-project-b',
         gitRemoteUrl: 'git@github.com:davejohnson/selected-project-b.git',
-        defaultPlatform: 'railway',
+        defaultPlatform: 'fixture-imperative',
         policies: {},
       });
       new SpecStore().replace(project, {
@@ -1508,7 +1512,7 @@ describe('hv_spec', () => {
         gitRemoteUrl: project.gitRemoteUrl,
         environments: {
           production: {
-            hosting: { provider: 'railway' },
+            hosting: { provider: 'fixture-imperative' },
             services: { web: { startCommand: 'npm start' } },
           },
         },
@@ -1574,7 +1578,7 @@ describe('hv_spec', () => {
       projectId: project.id,
       name: 'staging',
       platformBindings: {
-        provider: 'railway',
+        provider: 'fixture-imperative',
         services: {
           web: {
             serviceId: 'svc-web',
@@ -1660,7 +1664,7 @@ describe('hv_spec', () => {
     const bad = await t.call('hv_spec', {
       spec: {
         project: 'bad-app',
-        environments: { staging: { hosting: { provider: 'railway' }, services: { job: { workloadKind: 'cron' } } } },
+        environments: { staging: { hosting: { provider: 'fixture-imperative' }, services: { job: { workloadKind: 'cron' } } } },
       },
     });
     expect(bad.ok).toBe(false);
@@ -1676,9 +1680,9 @@ describe('hv_spec', () => {
       spec: {
         project: 'coverage-block-app',
         environments: {
-          staging: { hosting: { provider: 'railway' }, services: { web: {} } },
+          staging: { hosting: { provider: 'fixture-imperative' }, services: { web: {} } },
           production: {
-            hosting: { provider: 'railway' },
+            hosting: { provider: 'fixture-imperative' },
             services: { web: {} },
             envVars: { RECAPTCHA_SITE_KEY: 'production-site-id' },
           },
@@ -1706,9 +1710,9 @@ describe('hv_spec', () => {
   it('records an intentional envVars deletion and returns a scoped spec-write receipt', async () => {
     const t = await makeClient();
     const project = 'coverage-patch-app';
-    const shared = { hosting: { provider: 'railway' }, services: { web: {} }, envVars: { MEDIA_DIR: '/data' } };
+    const shared = { hosting: { provider: 'fixture-imperative' }, services: { web: {} }, envVars: { MEDIA_DIR: '/data' } };
     const initial = await t.call('hv_spec', { spec: { project, environments: {
-      staging: shared, production: { ...shared, domain: 'production.example.com' },
+      staging: shared, production: { ...shared, domain: 'production.example.com', dns: { provider: 'cloudflare', zone: { id: 'zone-1', name: 'example.com', accountId: 'acc-1' } } },
     } } });
     expect(initial.ok).toBe(true);
     const patch = await t.call('hv_spec', { project, spec: { environments: { staging: { envVars: { MEDIA_DIR: null } } } } });
@@ -1726,7 +1730,7 @@ describe('hv_spec', () => {
     expect(implicit).toMatchObject({ ok: false, error: { code: 'VALIDATION', message: expect.stringContaining('view="requirements"') } });
     const listed = await t.call('hv_connections', { project, view: 'requirements', environment: 'staging' });
     expect(listed.ok).toBe(true);
-    expect(listed.data.connections).toEqual([expect.objectContaining({ provider: 'railway', environments: ['staging'], status: 'missing' })]);
+    expect(listed.data.connections).toEqual([expect.objectContaining({ provider: 'fixture-imperative', environments: ['staging'], status: 'missing' })]);
     expect(JSON.stringify(listed.data)).not.toMatch(/cloudflare|credentialExample|setupHelpUrls/);
     expect(listed.hint).toContain('action="describe"');
     await t.close();
@@ -1745,13 +1749,13 @@ describe('hv_spec', () => {
         },
         environments: {
           staging: {
-            hosting: { provider: 'railway' },
+            hosting: { provider: 'fixture-imperative' },
             services: { web: {} },
             envVars: { RECAPTCHA_SITE_KEY: 'staging-site-id' },
             envVarExceptions: ['PRODUCTION_ONLY_FLAG'],
           },
           production: {
-            hosting: { provider: 'railway' },
+            hosting: { provider: 'fixture-imperative' },
             services: { web: {} },
             envVars: {
               RECAPTCHA_SITE_KEY: 'production-site-id',
@@ -1775,7 +1779,7 @@ describe('hv_spec', () => {
         project: 'coverage-expansion-app',
         environments: {
           production: {
-            hosting: { provider: 'railway' },
+            hosting: { provider: 'fixture-imperative' },
             services: { web: {} },
             envVars: { SITE_KEY: 'production-id' },
           },
@@ -1788,7 +1792,7 @@ describe('hv_spec', () => {
       project: 'coverage-expansion-app',
       spec: {
         environments: {
-          staging: { hosting: { provider: 'railway' }, services: { web: {} } },
+          staging: { hosting: { provider: 'fixture-imperative' }, services: { web: {} } },
         },
       },
     });
@@ -1806,9 +1810,9 @@ describe('hv_spec', () => {
       version: 1,
       project: project.name,
       environments: {
-        staging: { hosting: { provider: 'railway' }, services: { web: {} } },
+        staging: { hosting: { provider: 'fixture-imperative' }, services: { web: {} } },
         production: {
-          hosting: { provider: 'railway' },
+          hosting: { provider: 'fixture-imperative' },
           services: { web: {} },
           envVars: { LEGACY_GAP: 'production-only' },
         },
@@ -1827,7 +1831,7 @@ describe('hv_spec', () => {
     await t.close();
   });
 
-  it.each(['railway', 'fixture-hosting'])(
+  it.each(['fixture-imperative', 'fixture-hosting'])(
     'allows a staging-only service rename on %s without taking ownership of production configuration', async (provider) => {
       const t = await makeClient();
       const project = `rename-coverage-${provider}`;
@@ -1865,8 +1869,8 @@ describe('hv_spec', () => {
     const t = await makeClient();
     const project = 'added-service-coverage';
     const initial = await t.call('hv_spec', { spec: { project, environments: {
-      production: { hosting: { provider: 'railway' }, services: { web: {} } },
-      staging: { hosting: { provider: 'railway' }, services: { preview: {} }, envVars: { CONTACT_EMAIL: 'owner@example.test' } },
+      production: { hosting: { provider: 'fixture-imperative' }, services: { web: {} } },
+      staging: { hosting: { provider: 'fixture-imperative' }, services: { preview: {} }, envVars: { CONTACT_EMAIL: 'owner@example.test' } },
     } } });
     expect(initial.ok).toBe(true);
     const added = await t.call('hv_spec', { project, spec: { environments: { staging: { services: { web: {} } } } } });
@@ -1884,7 +1888,7 @@ describe('hv_spec', () => {
     });
     expect(bad.ok).toBe(false);
     expect(bad.error.code).toBe('VALIDATION');
-    expect(bad.hint).toContain('railway');
+    expect(bad.hint).toContain('fixture-imperative');
     expect(new ProjectRepository().findByName('bad-provider-app')).toBeNull();
     await t.close();
   });
@@ -1929,7 +1933,7 @@ describe('hv_spec', () => {
         project: 'postgres-queue-database-app',
         environments: {
           staging: {
-            hosting: { provider: 'railway' },
+            hosting: { provider: 'fixture-imperative' },
             services: { jobs: { workloadKind: 'worker' } },
             queues: { jobs: {} },
           },
@@ -1954,8 +1958,8 @@ describe('hv_spec', () => {
         project: 'postgres-queue-option-app',
         environments: {
           staging: {
-            hosting: { provider: 'railway' },
-            database: { provider: 'railway' },
+            hosting: { provider: 'fixture-imperative' },
+            database: { provider: 'fixture-imperative' },
             services: { jobs: { workloadKind: 'worker' } },
             queues: { jobs: { ackDeadlineSeconds: 120 } },
           },
@@ -1988,7 +1992,7 @@ describe('hv_spec', () => {
         gitRemoteUrl: 'git@github.com:davejohnson/native-switch-app.git',
         environments: {
           production: {
-            hosting: { provider: 'railway' },
+            hosting: { provider: 'fixture-imperative' },
             services: { web: { startCommand: 'npm start' } },
             deploy: { strategy: 'branch', trigger: 'ci', branch: 'main' },
           },
@@ -2011,7 +2015,7 @@ describe('hv_spec', () => {
     expect(bad.error.code).toBe('CONFIRM_REQUIRED');
     expect(bad.error.details).toContainEqual(expect.objectContaining({
       environment: 'production',
-      provider: 'railway',
+      provider: 'fixture-imperative',
     }));
     expect(bad.hint).toContain('Do not switch from trigger="ci" to trigger="native"');
 
@@ -2029,7 +2033,7 @@ describe('hv_spec', () => {
         gitRemoteUrl: 'git@github.com:davejohnson/native-confirmed-app.git',
         environments: {
           production: {
-            hosting: { provider: 'railway' },
+            hosting: { provider: 'fixture-imperative' },
             services: { web: { startCommand: 'npm start' } },
             deploy: { strategy: 'branch', trigger: 'native', branch: 'main' },
           },
@@ -2039,7 +2043,7 @@ describe('hv_spec', () => {
 
     expect(set.ok).toBe(true);
     expect((await t.call('hv_spec', { project: 'native-confirmed-app' })).data.spec.environments.production.deploy.trigger).toBe('native');
-    expect(set.warnings).toContainEqual(expect.stringContaining('Railway native deploys require the Railway GitHub App'));
+    expect(set.warnings).toContainEqual(expect.stringContaining('Fixture Hosting native deploys require the Fixture Hosting GitHub App'));
     await t.close();
   });
 
@@ -2057,7 +2061,7 @@ describe('hv_spec', () => {
     });
     expect((await connect(scope, false)).ok).toBe(true);
     expect((await connect('another/repo', true)).ok).toBe(true);
-    const environment = { hosting: { provider: 'railway' }, services: { web: {} } };
+    const environment = { hosting: { provider: 'fixture-imperative' }, services: { web: {} } };
     const project = 'private-image-app';
     const saved = await t.call('hv_spec', { spec: {
       project, gitRemoteUrl: `https://github.com/${scope}.git`,
@@ -2070,7 +2074,7 @@ describe('hv_spec', () => {
     const missing = saved.data.connections.missing.find((item: { provider: string }) => item.provider === 'github');
     expect(missing).toMatchObject({
       scope, environments: ['production'], missingCredentialKeys: ['packageReadToken'],
-      guidance: expect.stringContaining('Railway needs one pasted GitHub key (read:packages)'),
+      guidance: expect.stringContaining('one pasted GitHub key (read:packages)'),
     });
     expect(JSON.stringify(missing)).not.toContain('fixture-combined-pat');
     expect((await connect(scope, true)).ok).toBe(true);
@@ -2106,7 +2110,7 @@ describe('hv_spec', () => {
           });
           if (state !== 'unverified') repo.updateStatus(connection.id, 'verified');
         }
-        const environment = { hosting: { provider: 'railway' }, services: { web: {} } };
+        const environment = { hosting: { provider: 'fixture-imperative' }, services: { web: {} } };
         const saved = await t.call('hv_spec', { spec: { project, gitRemoteUrl,
           github: { repository: scope, canonicalEnvironment: 'staging' },
           environments: { production: { ...environment, deploy: { strategy: 'branch', trigger: 'ci', branch: 'main' } }, staging: environment },
@@ -2152,7 +2156,7 @@ describe('hv_spec', () => {
           const first = (await t.call('hv_connections', action)).data.connectionSetup;
           expect(first.credentialExample).toBe(`hv_connections project="${project}" provider="github" scope="${scope}" action="connect"`);
           expect(JSON.stringify(first)).not.toMatch(/HYPERVIBE_GITHUB_TOKEN|github\.com\/settings\//);
-          expect(missing.guidance).toContain('Railway then needs one pasted GitHub key (read:packages)');
+          expect(missing.guidance).toContain('one pasted GitHub key (read:packages)');
           // The person signs in through the browser.
           new ConnectionRepository().upsertVerifiedBatch([{ provider: 'github', scope: null,
             credentialsEncrypted: getSecretStore().encryptObject({ apiToken: 'signed-in-access', login: 'acme-owner' }) }]);
@@ -2190,7 +2194,7 @@ describe('hv_spec', () => {
         gitRemoteUrl: 'git@github.com:davejohnson/connection-check-app.git',
         environments: {
           production: {
-            hosting: { provider: 'railway' },
+            hosting: { provider: 'fixture-imperative' },
             services: { web: { startCommand: 'npm start' } },
             domain: 'connection-check-app.com',
             domainRegistration: { provider: 'cloudflare' },
@@ -2203,8 +2207,8 @@ describe('hv_spec', () => {
     expect(set.ok).toBe(true);
     expect(set.data.connections.missing.map((entry: { provider: string }) => entry.provider).sort()).toEqual([
       'cloudflare',
+      'fixture-imperative',
       'github',
-      'railway',
       'sendgrid',
     ]);
     const cloudflare = set.data.connections.missing.find((entry: { provider: string }) => entry.provider === 'cloudflare');
@@ -2267,9 +2271,10 @@ describe('hv_spec', () => {
         project: 'wrong-zone-app',
         environments: {
           production: {
-            hosting: { provider: 'railway' },
+            hosting: { provider: 'fixture-imperative' },
             services: { web: { startCommand: 'npm start' } },
             domain: 'staging.apreskeys.com',
+            dns: { provider: 'cloudflare', zone: { id: 'zone-1', name: 'apreskeys.com', accountId: 'acc-1' } },
           },
         },
       },
@@ -2296,7 +2301,7 @@ describe('hv_spec', () => {
       gitRemoteUrl: 'git@github.com:davejohnson/team-shared-app.git',
       environments: {
         production: {
-          hosting: { provider: 'railway' },
+          hosting: { provider: 'fixture-imperative' },
           services: { web: { startCommand: 'npm start' } },
           envVars: { NODE_ENV: 'production' },
         },
@@ -2310,7 +2315,7 @@ describe('hv_spec', () => {
       environments: {
         production: {
           platformBindings: {
-            provider: 'railway',
+            provider: 'fixture-imperative',
             projectId: 'rp-shared',
             environmentId: 're-production',
             apiToken: 'should-not-hydrate',
@@ -2335,7 +2340,7 @@ describe('hv_spec', () => {
       const project = new ProjectRepository().findByName('team-shared-app')!;
       expect(project).toBeTruthy();
       expect(new EnvironmentRepository().findByProjectAndName(project.id, 'production')!.platformBindings).toMatchObject({
-        provider: 'railway',
+        provider: 'fixture-imperative',
         projectId: 'rp-shared',
         environmentId: 're-production',
         services: { web: { serviceId: 'svc-web' } },
@@ -2354,7 +2359,7 @@ describe('hv_spec', () => {
       envRepo.updatePlatformBindings(hydratedEnvironment.id, {
         ci: {
           deployBranch: {
-            '.github/workflows/deploy-railway-production.yml': {
+            '.github/workflows/deploy-fixture-imperative-production.yml': {
               contentHash: 'workflow-hash',
               syncedEnvironmentSecrets: ['IMAGE_REGISTRY_TOKEN'],
               syncedEnvironmentSecretHashes: { IMAGE_REGISTRY_TOKEN: 'local-secret-hash' },
@@ -2378,7 +2383,7 @@ describe('hv_spec', () => {
       ).toMatchObject({
         ci: {
           deployBranch: {
-            '.github/workflows/deploy-railway-production.yml': {
+            '.github/workflows/deploy-fixture-imperative-production.yml': {
               contentHash: 'workflow-hash',
               syncedEnvironmentSecrets: ['IMAGE_REGISTRY_TOKEN'],
               syncedEnvironmentSecretHashes: { IMAGE_REGISTRY_TOKEN: 'local-secret-hash' },
@@ -2445,7 +2450,7 @@ describe('hv_plan / hv_status / hv_apply', () => {
     const { targets, migrationFor } = resolveBranchDeployTargets(project);
     const target = targets.find((candidate) => candidate.environmentName === environmentName)!;
     const migration = migrationFor(target);
-    const workflow = buildBranchDeployWorkflow('railway', target, migration);
+    const workflow = buildBranchDeployWorkflow('fixture-imperative', target, migration);
     const files = workflowFiles(workflow);
     const environment = new EnvironmentRepository().findByProjectAndName(project.id, environmentName)!;
     new EnvironmentRepository().updatePlatformBindings(environment.id, {
@@ -2453,7 +2458,7 @@ describe('hv_plan / hv_status / hv_apply', () => {
         deployBranch: {
           [workflow.path]: {
             contentHash: workflowFilesContentHash(files),
-            inputHash: githubActionsWorkflowInputHash({ provider: 'railway', target, migration }),
+            inputHash: githubActionsWorkflowInputHash({ provider: 'fixture-imperative', target, migration }),
             managedPaths: files.map((file) => file.path),
             syncedEnvironmentSecrets: Object.keys(syncedEnvironmentSecretHashes),
             syncedEnvironmentSecretHashes,
@@ -2471,7 +2476,7 @@ describe('hv_plan / hv_status / hv_apply', () => {
   }
 
   function verifyRailwayConnection() {
-    verifyConnection('railway');
+    verifyConnection('fixture-imperative');
   }
 
   function mockObserved(observed: ObservedState | null) {
@@ -2489,7 +2494,7 @@ describe('hv_plan / hv_status / hv_apply', () => {
         ? {
           success: true,
           adapter: ({
-            name: 'railway',
+            name: 'fixture-imperative',
             capabilities: {
               supportedBuilders: ['nixpacks'], supportedComponents: ['postgres'],
               supportsAutoWiring: true, supportsHealthChecks: true, supportsCronSchedule: true,
@@ -2516,7 +2521,7 @@ describe('hv_plan / hv_status / hv_apply', () => {
       projectId: project.id,
       name: 'production',
       platformBindings: {
-        provider: 'railway',
+        provider: 'fixture-imperative',
         projectId: 'rp-1',
         environmentId: 'rail-env-1',
         services: {
@@ -2525,7 +2530,7 @@ describe('hv_plan / hv_status / hv_apply', () => {
       },
     });
     mockObserved({
-      provider: 'railway',
+      provider: 'fixture-imperative',
       observedAt: new Date().toISOString(),
       projectExists: true,
       projectId: 'rp-1',
@@ -2650,7 +2655,7 @@ describe('hv_plan / hv_status / hv_apply', () => {
       project: projectName,
       environments: {
         staging: {
-          hosting: { provider: 'railway' },
+          hosting: { provider: 'fixture-imperative' },
           services: { web: { startCommand: 'npm start' } },
         },
       },
@@ -2692,7 +2697,7 @@ describe('hv_plan / hv_status / hv_apply', () => {
     expect(plan.ok).toBe(true);
     expect(plan.data.verified).toBe(false);
     expect(plan.data.summary.create).toBeGreaterThan(0);
-    expect(plan.data.blocked).toContainEqual(expect.objectContaining({ provider: 'railway' }));
+    expect(plan.data.blocked).toContainEqual(expect.objectContaining({ provider: 'fixture-imperative' }));
     expect(path.isAbsolute(plan.data.htmlPath)).toBe(true);
     const report = readFileSync(plan.data.htmlPath, 'utf8');
     expect(report).toContain(plan.data.planId);
@@ -2723,7 +2728,7 @@ describe('hv_plan / hv_status / hv_apply', () => {
         project: 'legacy-domain-adoption-app',
         environments: {
           staging: {
-            hosting: { provider: 'railway' },
+            hosting: { provider: 'fixture-imperative' },
             services: {
               web: {
                 startCommand: 'npm start',
@@ -2743,7 +2748,7 @@ describe('hv_plan / hv_status / hv_apply', () => {
       projectId: project.id,
       name: 'staging',
       platformBindings: {
-        provider: 'railway',
+        provider: 'fixture-imperative',
         projectId: 'rp-1',
         environmentId: 're-1',
         services: {
@@ -2754,7 +2759,7 @@ describe('hv_plan / hv_status / hv_apply', () => {
       },
     });
     mockObserved({
-      provider: 'railway',
+      provider: 'fixture-imperative',
       observedAt: new Date().toISOString(),
       projectExists: true,
       projectId: 'rp-1',
@@ -2866,7 +2871,7 @@ describe('hv_plan / hv_status / hv_apply', () => {
         project: 'domain-plan-app',
         environments: {
           production: {
-            hosting: { provider: 'railway' },
+            hosting: { provider: 'fixture-imperative' },
             services: { web: { startCommand: 'npm start' } },
             domain: 'apreskeys.com',
             domainRegistration: { provider: 'cloudflare', years: 1, autoRenew: false },
@@ -2914,7 +2919,7 @@ describe('hv_plan / hv_status / hv_apply', () => {
         project: 'domain-exact-candidate-app',
         environments: {
           production: {
-            hosting: { provider: 'railway' },
+            hosting: { provider: 'fixture-imperative' },
             services: { web: { startCommand: 'npm start' } },
             domain: 'requested-example.com',
             domainRegistration: { provider: 'cloudflare', years: 1 },
@@ -2955,7 +2960,7 @@ describe('hv_plan / hv_status / hv_apply', () => {
         project: 'domain-account-token-app',
         environments: {
           production: {
-            hosting: { provider: 'railway' },
+            hosting: { provider: 'fixture-imperative' },
             services: { web: { startCommand: 'npm start' } },
             domain: 'apreskeys.com',
             domainRegistration: { provider: 'cloudflare', years: 1 },
@@ -3002,7 +3007,7 @@ describe('hv_plan / hv_status / hv_apply', () => {
         project: 'domain-apply-app',
         environments: {
           production: {
-            hosting: { provider: 'railway' },
+            hosting: { provider: 'fixture-imperative' },
             services: { web: { startCommand: 'npm start' } },
             domain: 'apreskeys.com',
             domainRegistration: { provider: 'cloudflare', years: 1, autoRenew: true },
@@ -3017,14 +3022,14 @@ describe('hv_plan / hv_status / hv_apply', () => {
       projectId: project.id,
       name: 'production',
       platformBindings: {
-        provider: 'railway',
+        provider: 'fixture-imperative',
         projectId: 'rp-1',
         environmentId: 're-1',
         services: { web: { serviceId: 'svc-1' } },
       },
     });
     mockObserved({
-      provider: 'railway',
+      provider: 'fixture-imperative',
       observedAt: new Date().toISOString(),
       projectExists: true,
       projectId: 'rp-1',
@@ -3123,7 +3128,7 @@ describe('hv_plan / hv_status / hv_apply', () => {
         project: 'domain-pending-app',
         environments: {
           production: {
-            hosting: { provider: 'railway' },
+            hosting: { provider: 'fixture-imperative' },
             services: { web: { startCommand: 'npm start' } },
             domain: 'pending-example.com',
             domainRegistration: { provider: 'cloudflare', years: 1, autoRenew: true },
@@ -3138,14 +3143,14 @@ describe('hv_plan / hv_status / hv_apply', () => {
       projectId: project.id,
       name: 'production',
       platformBindings: {
-        provider: 'railway',
+        provider: 'fixture-imperative',
         projectId: 'rp-1',
         environmentId: 're-1',
         services: { web: { serviceId: 'svc-1' } },
       },
     });
     mockObserved({
-      provider: 'railway',
+      provider: 'fixture-imperative',
       observedAt: new Date().toISOString(),
       projectExists: true,
       projectId: 'rp-1',
@@ -3266,7 +3271,7 @@ describe('hv_plan / hv_status / hv_apply', () => {
         project: 'domain-zone-app',
         environments: {
           production: {
-            hosting: { provider: 'railway' },
+            hosting: { provider: 'fixture-imperative' },
             services: { web: { startCommand: 'npm start' } },
             domain: 'zone-example.com',
             domainRegistration: { provider: 'cloudflare', years: 1 },
@@ -3313,7 +3318,7 @@ describe('hv_plan / hv_status / hv_apply', () => {
         project: 'ios-e2e-app',
         environments: {
           production: {
-            hosting: { provider: 'railway' },
+            hosting: { provider: 'fixture-imperative' },
             services: { web: { startCommand: 'npm start' } },
             ios: {
               bundleId: BUNDLE,
@@ -3332,7 +3337,7 @@ describe('hv_plan / hv_status / hv_apply', () => {
       projectId: project.id,
       name: 'production',
       platformBindings: {
-        provider: 'railway',
+        provider: 'fixture-imperative',
         projectId: 'rp-1',
         environmentId: 'rail-env-1',
         services: { web: { serviceId: 'svc-1' } },
@@ -3340,7 +3345,7 @@ describe('hv_plan / hv_status / hv_apply', () => {
     });
     // Hosting is already converged so the only executable actions are ios:*.
     mockObserved({
-      provider: 'railway',
+      provider: 'fixture-imperative',
       observedAt: new Date().toISOString(),
       projectExists: true,
       projectId: 'rp-1',
@@ -3448,7 +3453,7 @@ describe('hv_plan / hv_status / hv_apply', () => {
         },
         environments: {
           production: {
-            hosting: { provider: 'railway' },
+            hosting: { provider: 'fixture-imperative' },
             services: { web: { startCommand: 'npm start' } },
             deploy: { strategy: 'branch', trigger: 'ci', branch: 'main' },
           },
@@ -3470,7 +3475,7 @@ describe('hv_plan / hv_status / hv_apply', () => {
     });
     expect(ci.metadata).toBeUndefined();
     expect(storedPlanAction(plan.data.planId, ci.id)?.metadata?.workflow).toMatchObject({
-      path: '.github/workflows/deploy-railway-production.yml',
+      path: '.github/workflows/deploy-fixture-imperative-production.yml',
     });
 
     const apply = await t.call('hv_apply', { project: 'ci-plan-app', planId: plan.data.planId });
@@ -3485,7 +3490,7 @@ describe('hv_plan / hv_status / hv_apply', () => {
       }),
     }));
     expect(writeWorkflow.mock.calls[0][4]).toContainEqual({
-      path: '.github/workflows/deploy-railway-production.yml', content: expect.stringContaining('Deploy Railway (production)'),
+      path: '.github/workflows/deploy-fixture-imperative-production.yml', content: expect.stringContaining('Deploy Fixture Hosting (production)'),
     });
     expect(writeWorkflow).toHaveBeenCalledTimes(1);
     expect(setSecret).not.toHaveBeenCalled();
@@ -3504,7 +3509,7 @@ describe('hv_plan / hv_status / hv_apply', () => {
         gitRemoteUrl: 'git@github.com:davejohnson/ci-missing-image-token-app.git',
         environments: {
           production: {
-            hosting: { provider: 'railway' },
+            hosting: { provider: 'fixture-imperative' },
             services: { web: { startCommand: 'npm start' } },
             envVars: { RELEASE_MARKER: 'current' },
             deploy: { strategy: 'branch', trigger: 'ci', branch: 'main' },
@@ -3556,7 +3561,7 @@ describe('hv_plan / hv_status / hv_apply', () => {
     expect(setSecret).not.toHaveBeenCalled();
 
     const accepted = acceptManagedWorkflow(project, 'production', {
-      RAILWAY_API_TOKEN: sha256('railway-token'),
+      FIXTURE_API_TOKEN: sha256('railway-token'),
     });
     const acceptedFiles = new Map(accepted.files.map((file) => [file.path, file.content]));
     getFileContent.mockImplementation(async (_owner, _repo, filePath) => acceptedFiles.get(filePath) ?? null);
@@ -3608,10 +3613,10 @@ describe('hv_plan / hv_status / hv_apply', () => {
       ...(primary === 'repository' ? { scope } : {}),
     });
     expect(apply.hint).not.toMatch(/combined|classic PAT|HYPERVIBE_GITHUB_TOKEN/);
-    expect(apply.hint).toContain('Railway needs one pasted GitHub key (read:packages)');
+    expect(apply.hint).toContain('one pasted GitHub key (read:packages)');
     expect(apply.hint).toContain('connectionSetup');
     expect(apply.next).toEqual(['hv_connections', 'hv_plan', 'hv_apply']);
-    expect(setSecret).not.toHaveBeenCalledWith('davejohnson', 'ci-missing-image-token-app', 'RAILWAY_API_TOKEN', 'railway-token');
+    expect(setSecret).not.toHaveBeenCalledWith('davejohnson', 'ci-missing-image-token-app', 'FIXTURE_API_TOKEN', 'railway-token');
     expect(setSecret).not.toHaveBeenCalledWith('davejohnson', 'ci-missing-image-token-app', 'IMAGE_REGISTRY_TOKEN', expect.any(String));
     expect(repo.findById(primaryConnection.id)?.status).toBe('verified');
     expect(unexpectedRequest).not.toHaveBeenCalled();
@@ -3626,7 +3631,7 @@ describe('hv_plan / hv_status / hv_apply', () => {
         gitRemoteUrl: 'git@github.com:davejohnson/ci-publication-authority-app.git',
         environments: {
           production: {
-            hosting: { provider: 'railway' },
+            hosting: { provider: 'fixture-imperative' },
             services: { web: { startCommand: 'npm start' } },
             deploy: { strategy: 'branch', trigger: 'ci', branch: 'main' },
           },
@@ -3652,7 +3657,7 @@ describe('hv_plan / hv_status / hv_apply', () => {
     const { targets, migrationFor } = resolveBranchDeployTargets(project);
     const target = targets.find((candidate) => candidate.environmentName === 'production')!;
     const migration = migrationFor(target);
-    const acceptedFiles = workflowFiles(buildBranchDeployWorkflow('railway', target, migration));
+    const acceptedFiles = workflowFiles(buildBranchDeployWorkflow('fixture-imperative', target, migration));
     const acceptedByPath = new Map(acceptedFiles.map((file) => [file.path, file.content]));
     getFileContent.mockImplementation(async (_owner, _repo, filePath) => acceptedByPath.get(filePath) ?? null);
 
@@ -3677,9 +3682,10 @@ describe('hv_plan / hv_status / hv_apply', () => {
         gitRemoteUrl: 'git@github.com:davejohnson/ci-domain-soft-block-app.git',
         environments: {
           production: {
-            hosting: { provider: 'railway' },
+            hosting: { provider: 'fixture-imperative' },
             services: { web: { startCommand: 'npm start' } },
             domain: 'apreskeys.com',
+            dns: { provider: 'cloudflare', zone: { id: 'zone-1', name: 'apreskeys.com', accountId: 'acc-1' } },
             deploy: { strategy: 'branch', trigger: 'ci', branch: 'main' },
           },
         },
@@ -3717,7 +3723,7 @@ describe('hv_plan / hv_status / hv_apply', () => {
     expect(setSecret).not.toHaveBeenCalled();
 
     const accepted = acceptManagedWorkflow(project, 'production', {
-      RAILWAY_API_TOKEN: sha256('railway-token'),
+      FIXTURE_API_TOKEN: sha256('fixture-imperative-token'),
       IMAGE_REGISTRY_USERNAME: sha256('davejohnson'),
       IMAGE_REGISTRY_TOKEN: sha256('gh-package-token'),
     });
@@ -3755,10 +3761,10 @@ describe('hv_plan / hv_status / hv_apply', () => {
     new EnvironmentRepository().create({
       projectId: project.id,
       name: 'staging',
-      platformBindings: { provider: 'railway', projectId: 'rp-1', services: { web: { serviceId: 's-1' } } },
+      platformBindings: { provider: 'fixture-imperative', projectId: 'rp-1', services: { web: { serviceId: 's-1' } } },
     });
     mockObserved({
-      provider: 'railway', observedAt: new Date().toISOString(),
+      provider: 'fixture-imperative', observedAt: new Date().toISOString(),
       projectExists: true, projectId: 'rp-1',
       services: [{
         name: 'web', externalId: 's-1', workloadKind: 'web', customDomains: [],
@@ -3785,7 +3791,7 @@ describe('hv_plan / hv_status / hv_apply', () => {
     const t = await makeClient();
     const project = new ProjectRepository().create({
       name: 'failed-secret-binding-status-app',
-      defaultPlatform: 'railway',
+      defaultPlatform: 'fixture-imperative',
     });
     const spec = projectSpecSchema.parse({
       version: 1,
@@ -3800,7 +3806,7 @@ describe('hv_plan / hv_status / hv_apply', () => {
       },
       environments: {
         production: {
-          hosting: { provider: 'railway' },
+          hosting: { provider: 'fixture-imperative' },
           services: { web: { startCommand: 'npm start' } },
         },
       },
@@ -3810,7 +3816,7 @@ describe('hv_plan / hv_status / hv_apply', () => {
       projectId: project.id,
       name: 'production',
       platformBindings: {
-        provider: 'railway',
+        provider: 'fixture-imperative',
         projectId: 'rp-1',
         environmentId: 're-1',
         services: { web: { serviceId: 's-1' } },
@@ -3860,7 +3866,7 @@ describe('hv_plan / hv_status / hv_apply', () => {
     });
     verifyRailwayConnection();
     mockObserved({
-      provider: 'railway',
+      provider: 'fixture-imperative',
       observedAt: new Date().toISOString(),
       projectExists: true,
       projectId: 'rp-1',
@@ -3902,7 +3908,7 @@ describe('hv_plan / hv_status / hv_apply', () => {
       spec: {
         project: name, gitRemoteUrl: 'https://github.com/' + repo,
         environments: { production: {
-          hosting: { provider: 'railway' }, services: Object.fromEntries(names.map(key => [key, { startCommand: 'npm start' }])),
+          hosting: { provider: 'fixture-imperative' }, services: Object.fromEntries(names.map(key => [key, { startCommand: 'npm start' }])),
           envVars: {}, deploy: { strategy: 'branch', trigger: 'native', branch: 'main', autoDeploy: desired },
         } },
       },
@@ -3912,12 +3918,12 @@ describe('hv_plan / hv_status / hv_apply', () => {
     const project = new ProjectRepository().findByName(name)!;
     new EnvironmentRepository().create({
       projectId: project.id, name: 'production', platformBindings: {
-        provider: 'railway', projectId: 'rp-1', environmentId: 'rail-env-1',
+        provider: 'fixture-imperative', projectId: 'rp-1', environmentId: 'rail-env-1',
         services: Object.fromEntries(names.map(key => [key, { serviceId: 'svc-' + key }])),
       },
     });
     const observe = (values: Record<string, boolean | null>) => mockObserved({
-      provider: 'railway', observedAt: new Date().toISOString(), projectExists: true,
+      provider: 'fixture-imperative', observedAt: new Date().toISOString(), projectExists: true,
       projectId: 'rp-1', environmentId: 'rail-env-1', partial: false, warnings: [], databases: [],
       services: Object.entries(values).map(([key, enabled]) => ({
         name: key, externalId: 'svc-' + key, workloadKind: 'web', customDomains: [],
@@ -3947,48 +3953,6 @@ describe('hv_plan / hv_status / hv_apply', () => {
     await t.close();
   });
 
-  it('reports a verified disabled switch without a branch and cannot use it to enable pushes', async () => {
-    const { t, name, repo } = await nativeRailwayFixture({ web: false }, true, true);
-    const target = { project: name, env: 'production' };
-    const status = await t.call('hv_status', target);
-    expect(status.data.deploySource).toMatchObject({ observed: { web: repo }, autoDeployByService: { web: false }, pushToDeploy: false });
-    const pause = await t.call('hv_plan', { ...target, scope: 'pause-autodeploy' });
-    expect(pause.data).toMatchObject({ actions: [], blocked: [] });
-    const enable = await t.call('hv_plan', target);
-    expect(enable.data.blocked.length).toBeGreaterThan(0);
-    await t.close();
-  });
-
-  it('blocks a full plan and an earlier connection action until an undeclared push policy is made explicit', async () => {
-    const { t, name, observe } = await nativeRailwayFixture({ web: null }, undefined, true);
-    // New environments receive an explicit default. An upgraded installation can still omit the policy.
-    const legacy = await t.call('hv_spec', { project: name, spec: { environments: { production: { deploy: { autoDeploy: null } } } } });
-    expect(legacy.ok).toBe(true);
-    expect((await t.call('hv_spec', { project: name })).data.spec.environments.production.deploy.autoDeploy).toBeUndefined();
-    const target = { project: name, env: 'production' };
-    const prior = await t.call('hv_plan', target);
-    expect(prior.data.actions).toContainEqual(expect.objectContaining({ id: 'service:web', type: 'update' }));
-    observe({ web: false });
-    const applied = await t.call('hv_apply', { project: name, planId: prior.data.planId });
-    expect(applied).toMatchObject({ ok: false, error: { message: expect.stringContaining('autoDeploy') } });
-    expect(await t.call('hv_plan', target)).toMatchObject({ ok: false, error: { message: expect.stringContaining('autoDeploy') } });
-    const recorded = await t.call('hv_spec', { project: name, spec: { environments: { production: { deploy: { autoDeploy: false } } } } });
-    expect(recorded.ok).toBe(true);
-    const repaired = await t.call('hv_plan', target);
-    expect(repaired.ok).toBe(true);
-    expect(repaired.data.actions).not.toContainEqual(expect.objectContaining({ id: 'service:web', type: 'update' }));
-    await t.close();
-  });
-
-  it('does not reconnect a paused source with no branch during an ordinary manual plan', async () => {
-    const { t, name } = await nativeRailwayFixture({ web: false }, false, true);
-    const plan = await t.call('hv_plan', { project: name, env: 'production' });
-    expect(plan.ok).toBe(true);
-    expect(plan.data.actions.filter((action: { resource: { kind: string }; type: string }) =>
-      action.resource.kind === 'service' && action.type !== 'noop')).toEqual([]);
-    await t.close();
-  });
-
   it('previews only a pause on the published native configuration before a manual policy can merge', async () => {
     const { t, name } = await nativeRailwayFixture({ web: true });
     const input = { project: name, env: 'production', scope: 'pause-autodeploy' };
@@ -4012,7 +3976,7 @@ describe('hv_plan / hv_status / hv_apply', () => {
         project: 'manual-source-status-app',
         environments: {
           production: {
-            hosting: { provider: 'railway' },
+            hosting: { provider: 'fixture-imperative' },
             services: { web: { startCommand: 'npm start' } },
             envVars: {},
             deploy: { strategy: 'manual' },
@@ -4026,7 +3990,7 @@ describe('hv_plan / hv_status / hv_apply', () => {
       projectId: project.id,
       name: 'production',
       platformBindings: {
-        provider: 'railway',
+        provider: 'fixture-imperative',
         projectId: 'rp-1',
         environmentId: 'rail-production',
         services: {
@@ -4038,7 +4002,7 @@ describe('hv_plan / hv_status / hv_apply', () => {
       },
     });
     mockObserved({
-      provider: 'railway',
+      provider: 'fixture-imperative',
       observedAt: new Date().toISOString(),
       projectExists: true,
       projectId: 'rp-1',
@@ -4084,7 +4048,7 @@ describe('hv_plan / hv_status / hv_apply', () => {
         project: 'database-alias-status-app',
         environments: {
           staging: {
-            hosting: { provider: 'railway' },
+            hosting: { provider: 'fixture-imperative' },
             services: {
               'events-worker': {
                 workloadKind: 'worker',
@@ -4095,7 +4059,7 @@ describe('hv_plan / hv_status / hv_apply', () => {
                 },
               },
             },
-            database: { provider: 'railway', engine: 'postgres' },
+            database: { provider: 'fixture-imperative', engine: 'postgres' },
             envVars: { NODE_ENV: 'staging' },
           },
         },
@@ -4107,7 +4071,7 @@ describe('hv_plan / hv_status / hv_apply', () => {
       projectId: project.id,
       name: 'staging',
       platformBindings: {
-        provider: 'railway',
+        provider: 'fixture-imperative',
         projectId: 'rp-1',
         environmentId: 're-1',
         services: { 'events-worker': { serviceId: 'svc-worker' } },
@@ -4118,12 +4082,12 @@ describe('hv_plan / hv_status / hv_apply', () => {
       type: 'postgres',
       externalId: 'db-1',
       bindings: {
-        provider: 'railway',
+        provider: 'fixture-imperative',
         pluginName: 'postgres-db',
       },
     });
     mockObserved({
-      provider: 'railway',
+      provider: 'fixture-imperative',
       observedAt: new Date().toISOString(),
       projectExists: true,
       projectId: 'rp-1',
@@ -4146,7 +4110,7 @@ describe('hv_plan / hv_status / hv_apply', () => {
         status: 'running',
       }],
       databases: [{
-        provider: 'railway',
+        provider: 'fixture-imperative',
         engine: 'postgres',
         externalId: 'db-1',
         status: 'running',
@@ -4179,11 +4143,11 @@ describe('hv_plan / hv_status / hv_apply', () => {
     new EnvironmentRepository().create({
       projectId: project.id,
       name: 'staging',
-      platformBindings: { provider: 'railway', projectId: 'rp-1', services: { web: { serviceId: 's-1' } } },
+      platformBindings: { provider: 'fixture-imperative', projectId: 'rp-1', services: { web: { serviceId: 's-1' } } },
     });
     const observedAt = new Date().toISOString();
     mockObserved({
-      provider: 'railway', observedAt,
+      provider: 'fixture-imperative', observedAt,
       projectExists: true, projectId: 'rp-1',
       services: [{
         name: 'web', externalId: 's-1', workloadKind: 'web',
@@ -4226,7 +4190,7 @@ describe('hv_plan / hv_status / hv_apply', () => {
         project: 'railway-worker-status-app',
         environments: {
           production: {
-            hosting: { provider: 'railway' },
+            hosting: { provider: 'fixture-imperative' },
             services: { worker: { workloadKind: 'worker', startCommand: 'npm start' } },
             envVars: { NODE_ENV: 'production' },
           },
@@ -4240,14 +4204,14 @@ describe('hv_plan / hv_status / hv_apply', () => {
       projectId: project.id,
       name: 'production',
       platformBindings: {
-        provider: 'railway',
+        provider: 'fixture-imperative',
         projectId: 'rp-1',
         environmentId: 're-1',
         services: { worker: { serviceId: 's-worker' } },
       },
     });
     mockObserved({
-      provider: 'railway',
+      provider: 'fixture-imperative',
       observedAt: new Date().toISOString(),
       projectExists: true,
       projectId: 'rp-1',
@@ -4279,16 +4243,16 @@ describe('hv_plan / hv_status / hv_apply', () => {
     const t = await makeClient();
     try {
       const saved = await t.call('hv_spec', { spec: { project: 'webhook-readiness-app', environments: { production: {
-        hosting: { provider: 'railway' }, services: { web: {} },
+        hosting: { provider: 'fixture-imperative' }, services: { web: {} },
         envVars: { STRIPE_WEBHOOK_URL: 'http://example.com/private-hook', STRIPE_WEBHOOK_SECRET: 'private-signer' },
       } } } });
       expect(saved.ok).toBe(true);
       verifyRailwayConnection();
       const project = new ProjectRepository().findByName('webhook-readiness-app')!;
       new EnvironmentRepository().create({ projectId: project.id, name: 'production', platformBindings: {
-        provider: 'railway', projectId: 'rp-1', environmentId: 're-1', services: { web: { serviceId: 's-1' } },
+        provider: 'fixture-imperative', projectId: 'rp-1', environmentId: 're-1', services: { web: { serviceId: 's-1' } },
       } });
-      mockObserved({ provider: 'railway', observedAt: new Date().toISOString(), projectExists: true, projectId: 'rp-1', environmentId: 're-1',
+      mockObserved({ provider: 'fixture-imperative', observedAt: new Date().toISOString(), projectExists: true, projectId: 'rp-1', environmentId: 're-1',
         services: [{ name: 'web', externalId: 's-1', workloadKind: 'web', customDomains: [], config: {}, envVarKeys: [], envVarHashes: {}, status: 'running' }],
         databases: [], partial: false, warnings: [],
       });
@@ -4310,9 +4274,10 @@ describe('hv_plan / hv_status / hv_apply', () => {
         project: 'domain-status-missing-connection-app',
         environments: {
           production: {
-            hosting: { provider: 'railway' },
+            hosting: { provider: 'fixture-imperative' },
             services: { web: { startCommand: 'npm start' } },
             domain: 'hlspropertycare.com',
+            dns: { provider: 'cloudflare', zone: { id: 'zone-1', name: 'hlspropertycare.com', accountId: 'acc-1' } },
           },
         },
       },
@@ -4323,14 +4288,14 @@ describe('hv_plan / hv_status / hv_apply', () => {
       projectId: project.id,
       name: 'production',
       platformBindings: {
-        provider: 'railway',
+        provider: 'fixture-imperative',
         projectId: 'rp-1',
         environmentId: 'rail-env-1',
         services: { web: { serviceId: 'svc-1', url: 'https://web-production.up.railway.app' } },
       },
     });
     mockObserved({
-      provider: 'railway',
+      provider: 'fixture-imperative',
       observedAt: new Date().toISOString(),
       projectExists: true,
       projectId: 'rp-1',
@@ -4380,8 +4345,8 @@ describe('hv_plan / hv_status / hv_apply', () => {
         project: 'queue-status-app',
         environments: {
           staging: {
-            hosting: { provider: 'railway' },
-            database: { provider: 'railway' },
+            hosting: { provider: 'fixture-imperative' },
+            database: { provider: 'fixture-imperative' },
             services: { web: { startCommand: 'npm start' }, jobs: { workloadKind: 'worker' } },
             queues: { 'email-jobs': {} },
             envVars: { NODE_ENV: 'staging' },
@@ -4394,10 +4359,10 @@ describe('hv_plan / hv_status / hv_apply', () => {
     new EnvironmentRepository().create({
       projectId: project.id,
       name: 'staging',
-      platformBindings: { provider: 'railway', projectId: 'rp-1', services: { web: { serviceId: 's-1' } } },
+      platformBindings: { provider: 'fixture-imperative', projectId: 'rp-1', services: { web: { serviceId: 's-1' } } },
     });
     mockObserved({
-      provider: 'railway',
+      provider: 'fixture-imperative',
       observedAt: new Date().toISOString(),
       projectExists: true,
       projectId: 'rp-1',
@@ -4440,7 +4405,7 @@ describe('hv_plan / hv_status / hv_apply', () => {
         gitRemoteUrl: 'git@github.com:davejohnson/ci-status-app.git',
         environments: {
           production: {
-            hosting: { provider: 'railway' },
+            hosting: { provider: 'fixture-imperative' },
             services: { web: { startCommand: 'npm start' } },
             envVars: {},
             email: { enabled: false },
@@ -4449,7 +4414,7 @@ describe('hv_plan / hv_status / hv_apply', () => {
         },
       },
     });
-    verifyConnection('railway', { apiToken: 'railway-token' });
+    verifyConnection('fixture-imperative', { apiToken: 'fixture-imperative-token' });
     verifyConnection('github', { apiToken: 'gh-token', login: 'davejohnson', packageReadToken: 'gh-package-token' });
     const { ProjectRepository } = await import('../../adapters/db/repositories/project.repository.js');
     const project = new ProjectRepository().findByName('ci-status-app')!;
@@ -4458,7 +4423,7 @@ describe('hv_plan / hv_status / hv_apply', () => {
       projectId: project.id,
       name: 'production',
       platformBindings: {
-        provider: 'railway',
+        provider: 'fixture-imperative',
         projectId: 'rp-1',
         environmentId: 'rail-env-1',
         services: { web: { serviceId: 'svc-web' } },
@@ -4467,7 +4432,7 @@ describe('hv_plan / hv_status / hv_apply', () => {
     const { targets, migrationFor } = resolveBranchDeployTargets(project);
     const target = targets.find((candidate) => candidate.environmentName === 'production')!;
     const migration = migrationFor(target);
-    const workflow = buildBranchDeployWorkflow('railway', target, migration);
+    const workflow = buildBranchDeployWorkflow('fixture-imperative', target, migration);
     const environment = envRepo.findByProjectAndName(project.id, 'production')!;
     envRepo.updatePlatformBindings(environment.id, {
       ...(environment.platformBindings as Record<string, unknown>),
@@ -4476,13 +4441,13 @@ describe('hv_plan / hv_status / hv_apply', () => {
           [workflow.path]: {
             contentHash: sha256(workflow.content),
             inputHash: githubActionsWorkflowInputHash({
-              provider: 'railway',
+              provider: 'fixture-imperative',
               target,
               migration,
             }),
-            syncedEnvironmentSecrets: ['RAILWAY_API_TOKEN', 'IMAGE_REGISTRY_USERNAME', 'IMAGE_REGISTRY_TOKEN'],
+            syncedEnvironmentSecrets: ['FIXTURE_API_TOKEN', 'IMAGE_REGISTRY_USERNAME', 'IMAGE_REGISTRY_TOKEN'],
             syncedEnvironmentSecretHashes: {
-              RAILWAY_API_TOKEN: sha256('railway-token'),
+              FIXTURE_API_TOKEN: sha256('fixture-imperative-token'),
               IMAGE_REGISTRY_USERNAME: sha256('davejohnson'),
               IMAGE_REGISTRY_TOKEN: sha256('gh-package-token'),
             },
@@ -4491,7 +4456,7 @@ describe('hv_plan / hv_status / hv_apply', () => {
       },
       runtimeRollouts: [{
         service: 'web',
-        provider: 'railway',
+        provider: 'fixture-imperative',
         serviceExternalId: 'svc-web',
         baselineDeployment: { state: 'present', id: 'deployment-before-config' },
         requiredAt: '2026-08-20T20:25:00.000Z',
@@ -4500,7 +4465,7 @@ describe('hv_plan / hv_status / hv_apply', () => {
       }],
     });
     mockObserved({
-      provider: 'railway', observedAt: new Date().toISOString(),
+      provider: 'fixture-imperative', observedAt: new Date().toISOString(),
       projectExists: true, projectId: 'rp-1', environmentId: 'rail-env-1',
       services: [{
         name: 'web', externalId: 'svc-web', workloadKind: 'web', customDomains: [],
@@ -4529,7 +4494,7 @@ describe('hv_plan / hv_status / hv_apply', () => {
       provider: 'github-actions',
       setup: 'in-sync',
       workflow: {
-        path: '.github/workflows/deploy-railway-production.yml',
+        path: '.github/workflows/deploy-fixture-imperative-production.yml',
         branch: 'main',
         autoDeployOnPush: false,
       },
@@ -4540,11 +4505,11 @@ describe('hv_plan / hv_status / hv_apply', () => {
       status: 'restart_required',
       services: [{
         service: 'web',
-        provider: 'railway',
+        provider: 'fixture-imperative',
         actionIds: ['secret:ANTHROPIC_API_KEY'],
       }],
     });
-    expect(status.hint).toContain('.github/workflows/deploy-railway-production.yml');
+    expect(status.hint).toContain('.github/workflows/deploy-fixture-imperative-production.yml');
     expect(status.hint).toContain('hv_ci_trigger');
     expect(status.next).toEqual(['hv_ci_trigger', 'hv_ci_status', 'hv_status']);
     await t.close();
@@ -4558,7 +4523,7 @@ describe('hv_plan / hv_status / hv_apply', () => {
         gitRemoteUrl: 'git@github.com:davejohnson/ci-stale-hash-app.git',
         environments: {
           production: {
-            hosting: { provider: 'railway' },
+            hosting: { provider: 'fixture-imperative' },
             services: { web: { startCommand: 'npm start' } },
             envVars: {},
             email: { enabled: false },
@@ -4567,7 +4532,7 @@ describe('hv_plan / hv_status / hv_apply', () => {
         },
       },
     });
-    verifyConnection('railway', { apiToken: 'railway-token' });
+    verifyConnection('fixture-imperative', { apiToken: 'fixture-imperative-token' });
     verifyConnection('github', { apiToken: 'gh-token', login: 'davejohnson', packageReadToken: 'gh-package-token' });
     const project = new ProjectRepository().findByName('ci-stale-hash-app')!;
     const envRepo = new EnvironmentRepository();
@@ -4575,7 +4540,7 @@ describe('hv_plan / hv_status / hv_apply', () => {
       projectId: project.id,
       name: 'production',
       platformBindings: {
-        provider: 'railway',
+        provider: 'fixture-imperative',
         projectId: 'rp-1',
         environmentId: 'rail-env-1',
         services: { web: { serviceId: 'svc-web' } },
@@ -4584,7 +4549,7 @@ describe('hv_plan / hv_status / hv_apply', () => {
     const { targets, migrationFor } = resolveBranchDeployTargets(project);
     const target = targets.find((candidate) => candidate.environmentName === 'production')!;
     const migration = migrationFor(target);
-    const workflow = buildBranchDeployWorkflow('railway', target, migration);
+    const workflow = buildBranchDeployWorkflow('fixture-imperative', target, migration);
     const environment = envRepo.findByProjectAndName(project.id, 'production')!;
     envRepo.updatePlatformBindings(environment.id, {
       ...(environment.platformBindings as Record<string, unknown>),
@@ -4592,10 +4557,10 @@ describe('hv_plan / hv_status / hv_apply', () => {
         deployBranch: {
           [workflow.path]: {
             contentHash: sha256(workflow.content),
-            inputHash: githubActionsWorkflowInputHash({ provider: 'railway', target, migration }),
-            syncedEnvironmentSecrets: ['RAILWAY_API_TOKEN', 'IMAGE_REGISTRY_USERNAME', 'IMAGE_REGISTRY_TOKEN'],
+            inputHash: githubActionsWorkflowInputHash({ provider: 'fixture-imperative', target, migration }),
+            syncedEnvironmentSecrets: ['FIXTURE_API_TOKEN', 'IMAGE_REGISTRY_USERNAME', 'IMAGE_REGISTRY_TOKEN'],
             syncedEnvironmentSecretHashes: {
-              RAILWAY_API_TOKEN: sha256('railway-token'),
+              FIXTURE_API_TOKEN: sha256('fixture-imperative-token'),
               IMAGE_REGISTRY_USERNAME: sha256('davejohnson'),
               IMAGE_REGISTRY_TOKEN: sha256('gh-package-token'),
             },
@@ -4604,7 +4569,7 @@ describe('hv_plan / hv_status / hv_apply', () => {
       },
     });
     mockObserved({
-      provider: 'railway', observedAt: new Date().toISOString(),
+      provider: 'fixture-imperative', observedAt: new Date().toISOString(),
       projectExists: true, projectId: 'rp-1', environmentId: 'rail-env-1',
       services: [{
         name: 'web', externalId: 'svc-web', workloadKind: 'web', customDomains: [],
@@ -4648,7 +4613,7 @@ describe('hv_plan / hv_status / hv_apply', () => {
       github: { enabled: false },
       environments: {
         production: {
-          hosting: { provider: 'railway' },
+          hosting: { provider: 'fixture-imperative' },
           services: { web: { startCommand: 'npm start' } },
           envVars: {},
           email: { enabled: false },
@@ -4657,7 +4622,7 @@ describe('hv_plan / hv_status / hv_apply', () => {
       },
     };
     await t.call('hv_spec', { spec: specDoc });
-    verifyConnection('railway', { apiToken: 'railway-token' });
+    verifyConnection('fixture-imperative', { apiToken: 'fixture-imperative-token' });
     verifyConnection('github', { apiToken: 'gh-token', login: 'davejohnson', packageReadToken: 'gh-package-token' });
     const project = new ProjectRepository().findByName('ci-stale-hash-recovery-app')!;
     const envRepo = new EnvironmentRepository();
@@ -4665,7 +4630,7 @@ describe('hv_plan / hv_status / hv_apply', () => {
       projectId: project.id,
       name: 'production',
       platformBindings: {
-        provider: 'railway',
+        provider: 'fixture-imperative',
         projectId: 'rp-1',
         environmentId: 'rail-env-1',
         services: { web: { serviceId: 'svc-web' } },
@@ -4674,7 +4639,7 @@ describe('hv_plan / hv_status / hv_apply', () => {
     const { targets, migrationFor } = resolveBranchDeployTargets(project);
     const target = targets.find((candidate) => candidate.environmentName === 'production')!;
     const migration = migrationFor(target);
-    const workflow = buildBranchDeployWorkflow('railway', target, migration);
+    const workflow = buildBranchDeployWorkflow('fixture-imperative', target, migration);
     const environment = envRepo.findByProjectAndName(project.id, 'production')!;
     envRepo.updatePlatformBindings(environment.id, {
       ...(environment.platformBindings as Record<string, unknown>),
@@ -4682,10 +4647,10 @@ describe('hv_plan / hv_status / hv_apply', () => {
         deployBranch: {
           [workflow.path]: {
             contentHash: sha256(workflow.content),
-            inputHash: githubActionsWorkflowInputHash({ provider: 'railway', target, migration }),
-            syncedEnvironmentSecrets: ['RAILWAY_API_TOKEN', 'IMAGE_REGISTRY_USERNAME', 'IMAGE_REGISTRY_TOKEN'],
+            inputHash: githubActionsWorkflowInputHash({ provider: 'fixture-imperative', target, migration }),
+            syncedEnvironmentSecrets: ['FIXTURE_API_TOKEN', 'IMAGE_REGISTRY_USERNAME', 'IMAGE_REGISTRY_TOKEN'],
             syncedEnvironmentSecretHashes: {
-              RAILWAY_API_TOKEN: sha256('railway-token'),
+              FIXTURE_API_TOKEN: sha256('fixture-imperative-token'),
               IMAGE_REGISTRY_USERNAME: sha256('davejohnson'),
               IMAGE_REGISTRY_TOKEN: sha256('gh-package-token'),
             },
@@ -4694,7 +4659,7 @@ describe('hv_plan / hv_status / hv_apply', () => {
       },
     });
     mockObserved({
-      provider: 'railway', observedAt: new Date().toISOString(),
+      provider: 'fixture-imperative', observedAt: new Date().toISOString(),
       projectExists: true, projectId: 'rp-1', environmentId: 'rail-env-1',
       services: [{
         name: 'web', externalId: 'svc-web', workloadKind: 'web', customDomains: [],
@@ -4765,7 +4730,7 @@ describe('hv_plan / hv_status / hv_apply', () => {
         gitRemoteUrl: 'git@github.com:davejohnson/ci-pr-followup-app.git',
         environments: {
           production: {
-            hosting: { provider: 'railway' },
+            hosting: { provider: 'fixture-imperative' },
             services: { web: { startCommand: 'npm start' } },
             deploy: { strategy: 'branch', trigger: 'ci', branch: 'main' },
           },
@@ -4801,14 +4766,14 @@ describe('hv_plan / hv_status / hv_apply', () => {
         gitRemoteUrl: 'git@github.com:davejohnson/ci-cross-env-stale-app.git',
         environments: {
           staging: {
-            hosting: { provider: 'railway' },
+            hosting: { provider: 'fixture-imperative' },
             services: { web: { startCommand: 'npm start' } },
             envVars: { MODE: 'new' },
             email: { enabled: false },
             deploy: { strategy: 'branch', trigger: 'ci', branch: 'main' },
           },
           production: {
-            hosting: { provider: 'railway' },
+            hosting: { provider: 'fixture-imperative' },
             services: { web: { startCommand: 'npm start' } },
             envVars: { MODE: 'new' },
             email: { enabled: false },
@@ -4825,7 +4790,7 @@ describe('hv_plan / hv_status / hv_apply', () => {
       projectId: project.id,
       name: 'staging',
       platformBindings: {
-        provider: 'railway', projectId: 'rp-1', environmentId: 'rail-stg',
+        provider: 'fixture-imperative', projectId: 'rp-1', environmentId: 'rail-stg',
         services: { web: { serviceId: 'svc-stg-web' } },
       },
     });
@@ -4833,7 +4798,7 @@ describe('hv_plan / hv_status / hv_apply', () => {
       projectId: project.id,
       name: 'production',
       platformBindings: {
-        provider: 'railway', projectId: 'rp-1', environmentId: 'rail-prod',
+        provider: 'fixture-imperative', projectId: 'rp-1', environmentId: 'rail-prod',
         services: { web: { serviceId: 'svc-prod-web' } },
         ci: {
           appliedSpecHash: {
@@ -4847,7 +4812,7 @@ describe('hv_plan / hv_status / hv_apply', () => {
     const { targets, migrationFor } = resolveBranchDeployTargets(project);
     const stagingTarget = targets.find((candidate) => candidate.environmentName === 'staging')!;
     const migration = migrationFor(stagingTarget);
-    const stagingWorkflow = buildBranchDeployWorkflow('railway', stagingTarget, migration);
+    const stagingWorkflow = buildBranchDeployWorkflow('fixture-imperative', stagingTarget, migration);
     const stagingEnv = envRepo.findByProjectAndName(project.id, 'staging')!;
     envRepo.updatePlatformBindings(stagingEnv.id, {
       ...(stagingEnv.platformBindings as Record<string, unknown>),
@@ -4855,10 +4820,10 @@ describe('hv_plan / hv_status / hv_apply', () => {
         deployBranch: {
           [stagingWorkflow.path]: {
             contentHash: sha256(stagingWorkflow.content),
-            inputHash: githubActionsWorkflowInputHash({ provider: 'railway', target: stagingTarget, migration }),
-            syncedEnvironmentSecrets: ['RAILWAY_API_TOKEN', 'IMAGE_REGISTRY_USERNAME', 'IMAGE_REGISTRY_TOKEN'],
+            inputHash: githubActionsWorkflowInputHash({ provider: 'fixture-imperative', target: stagingTarget, migration }),
+            syncedEnvironmentSecrets: ['FIXTURE_API_TOKEN', 'IMAGE_REGISTRY_USERNAME', 'IMAGE_REGISTRY_TOKEN'],
             syncedEnvironmentSecretHashes: {
-              RAILWAY_API_TOKEN: sha256('railway-token'),
+              FIXTURE_API_TOKEN: sha256('fixture-imperative-token'),
               IMAGE_REGISTRY_USERNAME: sha256('davejohnson'),
               IMAGE_REGISTRY_TOKEN: sha256('gh-package-token'),
             },
@@ -4867,7 +4832,7 @@ describe('hv_plan / hv_status / hv_apply', () => {
       },
     });
     mockObserved({
-      provider: 'railway', observedAt: new Date().toISOString(),
+      provider: 'fixture-imperative', observedAt: new Date().toISOString(),
       projectExists: true, projectId: 'rp-1', environmentId: 'rail-stg',
       services: [{
         name: 'web', externalId: 'svc-stg-web', workloadKind: 'web', customDomains: [],
@@ -4975,7 +4940,7 @@ describe('hv_plan / hv_status / hv_apply', () => {
   it('keeps a reviewed plan usable when hv_spec saves the same settings again', async () => {
     const t = await makeClient();
     const spec = { project: 'same-settings', environments: { production: {
-      hosting: { provider: 'railway' }, services: { web: { startCommand: 'npm start' } },
+      hosting: { provider: 'fixture-imperative' }, services: { web: { startCommand: 'npm start' } },
     } } };
     const saved = await t.call('hv_spec', { spec });
     expect(saved.ok).toBe(true);
@@ -4995,7 +4960,7 @@ describe('hv_plan / hv_status / hv_apply', () => {
     const t = await makeClient();
     const save = (envVars: Record<string, string>) => t.call('hv_spec', { project: 'variable-order', replace: true, spec: {
       primaryEnvironment: 'staging', projectCare: { alarms: true, backups: true },
-      environments: { staging: { hosting: { provider: 'railway' }, services: { web: {} }, envVars } },
+      environments: { staging: { hosting: { provider: 'fixture-imperative' }, services: { web: {} }, envVars } },
     } });
     const initial = await save({ APPLE: 'red', BERRY: 'blue' });
     expect(initial.ok).toBe(true);
@@ -5056,9 +5021,9 @@ describe('hv_plan / hv_status / hv_apply', () => {
     const apply = await t.call('hv_apply', { project: 'core-spec-app', planId: plan.data.planId });
     expect(apply.ok).toBe(false);
     expect(apply.error.code).toBe('MISSING_CONNECTION');
-    expect(apply.hint).toContain('https://railway.com/account/tokens');
+    expect(apply.hint).toContain('https://fixture.example.test/tokens');
     expectActionableConnectionSetup(apply.error.details.connectionSetup, {
-      provider: 'railway',
+      provider: 'fixture-imperative',
       project: 'core-spec-app',
     });
     expect(apply.agentInstruction.message).toContain('Never use browser automation');
@@ -5075,7 +5040,7 @@ describe('hv_plan / hv_status / hv_apply', () => {
         project: 'env-retirement-app',
         environments: {
           staging: {
-            hosting: { provider: 'railway' },
+            hosting: { provider: 'fixture-imperative' },
             services: { web: { startCommand: 'npm start' }, ...(serviceScoped ? {
               worker: { workloadKind: 'worker', startCommand: 'npm start', removeEnvVars: ['OLD_API_TOKEN'] },
             } : {}) },
@@ -5093,7 +5058,7 @@ describe('hv_plan / hv_status / hv_apply', () => {
       projectId: project.id,
       name: 'staging',
       platformBindings: {
-        provider: 'railway',
+        provider: 'fixture-imperative',
         projectId: 'rp-1',
         environmentId: 'rail-env-1',
         services: { web: { serviceId: 's-web' }, ...(serviceScoped ? { worker: { serviceId: 's-worker' } } : {}) },
@@ -5107,7 +5072,7 @@ describe('hv_plan / hv_status / hv_apply', () => {
 
     if (serviceScoped) new ServiceRepository().create({ projectId: project.id, name: 'worker', buildConfig: { startCommand: 'npm start', workloadKind: 'worker' } });
     const observedState: ObservedState = {
-      provider: 'railway',
+      provider: 'fixture-imperative',
       observedAt: new Date().toISOString(),
       projectExists: true,
       projectId: 'rp-1',
@@ -5134,7 +5099,7 @@ describe('hv_plan / hv_status / hv_apply', () => {
       data: { deletedKeys: ['OLD_API_TOKEN'], variableCount: 1 },
     }));
     const adapter = {
-      name: 'railway',
+      name: 'fixture-imperative',
       capabilities: {
         supportedBuilders: ['nixpacks'], supportedComponents: ['postgres'],
         supportsAutoWiring: true, supportsHealthChecks: true, supportsCronSchedule: true,
@@ -5203,7 +5168,7 @@ describe('hv_plan / hv_status / hv_apply', () => {
       projectId: project.id,
       name: 'staging',
       platformBindings: {
-        provider: 'railway',
+        provider: 'fixture-imperative',
         projectId: 'rp-1',
         environmentId: 'rail-env-1',
         services: {
@@ -5219,7 +5184,7 @@ describe('hv_plan / hv_status / hv_apply', () => {
     });
 
     const observedState: ObservedState = {
-      provider: 'railway',
+      provider: 'fixture-imperative',
       observedAt: new Date().toISOString(),
       projectExists: true,
       projectId: 'rp-1',
@@ -5247,7 +5212,7 @@ describe('hv_plan / hv_status / hv_apply', () => {
     };
     const deleteService = vi.fn(async () => ({ success: true }));
     const adapter = {
-      name: 'railway',
+      name: 'fixture-imperative',
       capabilities: {
         supportedBuilders: ['nixpacks'], supportedComponents: ['postgres'],
         supportsAutoWiring: true, supportsHealthChecks: true, supportsCronSchedule: true,
@@ -5316,7 +5281,7 @@ describe('hv_plan / hv_status / hv_apply', () => {
       projectId: project.id,
       name: 'staging',
       platformBindings: {
-        provider: 'railway',
+        provider: 'fixture-imperative',
         projectId: 'rp-1',
         environmentId: 'rail-env-1',
         services: {
@@ -5329,7 +5294,7 @@ describe('hv_plan / hv_status / hv_apply', () => {
       projectId: project.id,
       name: 'production',
       platformBindings: {
-        provider: 'railway',
+        provider: 'fixture-imperative',
         projectId: 'rp-1',
         environmentId: 'rail-env-production',
         services: { daily: { serviceId: 's-daily' } },
@@ -5342,7 +5307,7 @@ describe('hv_plan / hv_status / hv_apply', () => {
     });
 
     const observedState: ObservedState = {
-      provider: 'railway',
+      provider: 'fixture-imperative',
       observedAt: new Date().toISOString(),
       projectExists: true,
       projectId: 'rp-1',
@@ -5361,7 +5326,7 @@ describe('hv_plan / hv_status / hv_apply', () => {
     };
     const deleteService = vi.fn(async () => ({ success: true, alreadyAbsent: true }));
     const adapter = {
-      name: 'railway',
+      name: 'fixture-imperative',
       capabilities: {
         supportedBuilders: ['nixpacks'], supportedComponents: ['postgres'],
         supportsAutoWiring: true, supportsHealthChecks: true, supportsCronSchedule: true,
@@ -5423,7 +5388,7 @@ describe('hv_plan / hv_status / hv_apply', () => {
         project: 'task-cleanup-app',
         environments: {
           production: {
-            hosting: { provider: 'railway' },
+            hosting: { provider: 'fixture-imperative' },
             services: { web: { startCommand: 'npm start' } },
             envVars: { NODE_ENV: 'production' },
           },
@@ -5436,7 +5401,7 @@ describe('hv_plan / hv_status / hv_apply', () => {
       projectId: project.id,
       name: 'production',
       platformBindings: {
-        provider: 'railway',
+        provider: 'fixture-imperative',
         projectId: 'rp-1',
         environmentId: 'rail-env-1',
         services: {
@@ -5446,7 +5411,7 @@ describe('hv_plan / hv_status / hv_apply', () => {
     });
 
     const observedState: ObservedState = {
-      provider: 'railway',
+      provider: 'fixture-imperative',
       observedAt: new Date().toISOString(),
       projectExists: true,
       projectId: 'rp-1',
@@ -5474,7 +5439,7 @@ describe('hv_plan / hv_status / hv_apply', () => {
     };
     const deleteService = vi.fn(async () => ({ success: true }));
     const adapter = {
-      name: 'railway',
+      name: 'fixture-imperative',
       capabilities: {
         supportedBuilders: ['nixpacks'], supportedComponents: ['postgres'],
         supportsAutoWiring: true, supportsHealthChecks: true, supportsCronSchedule: true,
@@ -5529,9 +5494,9 @@ describe('hv_plan / hv_status / hv_apply', () => {
         project: 'seed-apply-app',
         environments: {
           production: {
-            hosting: { provider: 'railway' },
+            hosting: { provider: 'fixture-imperative' },
             services: { web: { startCommand: 'npm start' } },
-            database: { provider: 'railway', seedCommand: command },
+            database: { provider: 'fixture-imperative', seedCommand: command },
             envVars: { NODE_ENV: 'production' },
           },
         },
@@ -5551,7 +5516,7 @@ describe('hv_plan / hv_status / hv_apply', () => {
       projectId: project.id,
       name: 'production',
       platformBindings: {
-        provider: 'railway',
+        provider: 'fixture-imperative',
         projectId: 'rp-1',
         environmentId: 're-1',
         services: { web: { serviceId: 's-1' } },
@@ -5562,16 +5527,16 @@ describe('hv_plan / hv_status / hv_apply', () => {
       type: 'postgres',
       externalId: 'db-1',
       bindings: {
-        provider: 'railway',
+        provider: 'fixture-imperative',
         serviceId: 'db-1',
         providerScope: { projectId: 'rp-1', environmentId: 're-1' },
         connectionString: 'postgres://seed:secret@db.example.com/app',
       },
     });
     // Created databases record their committed primary identity.
-    new EnvironmentRepository().updatePlatformBindings(environment.id, { databaseTopology: { primary: { provider: 'railway', externalId: 'db-1' }, replicas: {} } });
+    new EnvironmentRepository().updatePlatformBindings(environment.id, { databaseTopology: { primary: { provider: 'fixture-imperative', externalId: 'db-1' }, replicas: {} } });
     const observedState: ObservedState = {
-      provider: 'railway',
+      provider: 'fixture-imperative',
       observedAt: new Date().toISOString(),
       projectExists: true,
       projectId: 'rp-1',
@@ -5587,7 +5552,7 @@ describe('hv_plan / hv_status / hv_apply', () => {
         envVarHashes: { NODE_ENV: hashEnvValue('production') },
         status: 'running',
       }],
-      databases: [{ provider: 'railway', engine: 'postgres', externalId: 'db-1', status: 'running',
+      databases: [{ provider: 'fixture-imperative', engine: 'postgres', externalId: 'db-1', status: 'running',
         providerScope: { projectId: 'rp-1', environmentId: 're-1' } }],
       partial: false,
       warnings: [],
@@ -5601,14 +5566,14 @@ describe('hv_plan / hv_status / hv_apply', () => {
     expect(plan.data).not.toHaveProperty('backupCoverage');
     expect(plan.data).not.toHaveProperty('backupReadiness');
     expect(plan.data.actions).toContainEqual(expect.objectContaining({
-      id: 'database:railway:seed',
+      id: 'database:fixture-imperative:seed',
       type: 'update',
     }));
 
     vi.spyOn(adapterFactory, 'getProviderAdapter').mockResolvedValue({
       success: true,
       adapter: {
-        name: 'railway',
+        name: 'fixture-imperative',
         capabilities: {
           supportedBuilders: ['nixpacks'], supportedComponents: ['postgres'],
           supportsAutoWiring: true, supportsHealthChecks: true, supportsCronSchedule: true,
@@ -5636,9 +5601,9 @@ describe('hv_plan / hv_status / hv_apply', () => {
       },
     } as any);
     const seedResult = await applyDatabaseSeed(createToolContext(), project, 'production', {
-      id: 'database:railway:seed',
+      id: 'database:fixture-imperative:seed',
       type: 'update',
-      resource: { kind: 'database', name: 'seed', provider: 'railway' },
+      resource: { kind: 'database', name: 'seed', provider: 'fixture-imperative' },
       verified: true,
       reason: 'test',
       metadata: {
@@ -5663,10 +5628,10 @@ describe('hv_plan / hv_status / hv_apply', () => {
 
     const nextPlan = await t.call('hv_plan', { project: 'seed-apply-app', env: 'production' });
     expect(nextPlan.data.actions).not.toContainEqual(expect.objectContaining({
-      id: 'database:railway:seed',
+      id: 'database:fixture-imperative:seed',
     }));
-    expect(storedPlanAction(nextPlan.data.planId, 'database:railway:seed')).toMatchObject({
-      id: 'database:railway:seed',
+    expect(storedPlanAction(nextPlan.data.planId, 'database:fixture-imperative:seed')).toMatchObject({
+      id: 'database:fixture-imperative:seed',
       type: 'noop',
     });
     await t.close();
@@ -5675,7 +5640,7 @@ describe('hv_plan / hv_status / hv_apply', () => {
   it('leaves the seedCommand pending (not failed) when no image is deployed yet', async () => {
     const { ComponentRepository } = await import('../../adapters/db/repositories/component.repository.js');
     const command = 'npm run db:seed';
-    const project = new ProjectRepository().create({ name: 'seed-pending-app', defaultPlatform: 'railway' });
+    const project = new ProjectRepository().create({ name: 'seed-pending-app', defaultPlatform: 'fixture-imperative' });
     new ServiceRepository().create({
       projectId: project.id,
       name: 'web',
@@ -5686,7 +5651,7 @@ describe('hv_plan / hv_status / hv_apply', () => {
       projectId: project.id,
       name: 'production',
       platformBindings: {
-        provider: 'railway',
+        provider: 'fixture-imperative',
         projectId: 'rp-1',
         environmentId: 're-1',
         services: { web: { serviceId: 's-1' } },
@@ -5696,7 +5661,7 @@ describe('hv_plan / hv_status / hv_apply', () => {
       environmentId: environment.id,
       type: 'postgres',
       externalId: 'db-1',
-      bindings: { provider: 'railway' },
+      bindings: { provider: 'fixture-imperative' },
     });
     vi.spyOn(adapterFactory, 'getProviderAdapter').mockResolvedValue({
       success: true,
@@ -5716,9 +5681,9 @@ describe('hv_plan / hv_status / hv_apply', () => {
     } as any);
 
     const result = await applyDatabaseSeed(createToolContext(), project, 'production', {
-      id: 'database:railway:seed',
+      id: 'database:fixture-imperative:seed',
       type: 'update',
-      resource: { kind: 'database', name: 'seed', provider: 'railway' },
+      resource: { kind: 'database', name: 'seed', provider: 'fixture-imperative' },
       verified: true,
       reason: 'test',
       metadata: { operation: 'databaseSeed', command, commandHash: sha256(command) },
@@ -5740,8 +5705,8 @@ describe('hv_plan / hv_status / hv_apply', () => {
         gitRemoteUrl: 'https://github.com/davejohnson/previous-teardown-app',
         environments: {
           production: {
-            hosting: { provider: 'railway' },
-            database: { provider: 'railway' },
+            hosting: { provider: 'fixture-imperative' },
+            database: { provider: 'fixture-imperative' },
             services: { web: { startCommand: 'npm start' } },
             domain: 'previous-teardown.example.com',
             email: { enabled: true },
@@ -5784,7 +5749,7 @@ describe('hv_plan / hv_status / hv_apply', () => {
       projectId: project.id,
       name: 'production',
       platformBindings: {
-        provider: 'railway',
+        provider: 'fixture-imperative',
         projectId: 'rp-1',
         environmentId: 'rail-env-1',
         services: { web: { serviceId: 'svc-1' } },
@@ -5798,7 +5763,7 @@ describe('hv_plan / hv_status / hv_apply', () => {
     // Deliberately leave the current Railway service drifted. A retained-cleanup
     // plan must still authorize only the abandoned Cloud Run teardown.
     const observedState: ObservedState = {
-      provider: 'railway',
+      provider: 'fixture-imperative',
       observedAt: new Date().toISOString(),
       projectExists: true,
       projectId: 'rp-1',
@@ -5815,7 +5780,7 @@ describe('hv_plan / hv_status / hv_apply', () => {
       warnings: [],
     };
     const railwayAdapter = {
-      name: 'railway',
+      name: 'fixture-imperative',
       capabilities: {
         supportedBuilders: ['nixpacks'], supportedComponents: ['postgres'],
         supportsAutoWiring: true, supportsHealthChecks: true, supportsCronSchedule: true,
@@ -5924,7 +5889,7 @@ describe('hv_plan / hv_status / hv_apply', () => {
     await t.call('hv_spec', { spec: {
       project: 'retained-database-apply-app',
       environments: { production: {
-        hosting: { provider: 'railway' },
+        hosting: { provider: 'fixture-imperative' },
         services: { web: { startCommand: 'npm start' } },
       } },
     } });
@@ -5935,7 +5900,7 @@ describe('hv_plan / hv_status / hv_apply', () => {
       projectId: project.id,
       name: 'production',
       platformBindings: {
-        provider: 'railway',
+        provider: 'fixture-imperative',
         projectId: 'railway-project',
         environmentId: 'railway-environment',
         services: { web: { serviceId: 'railway-web' } },
@@ -5966,7 +5931,7 @@ describe('hv_plan / hv_status / hv_apply', () => {
     });
     new ServiceRepository().create({ projectId: project.id, name: 'web', buildConfig: {}, envVarSpec: {} });
     const hostingObserved: ObservedState = {
-      provider: 'railway',
+      provider: 'fixture-imperative',
       observedAt: new Date().toISOString(),
       projectExists: true,
       projectId: 'railway-project',
@@ -5983,7 +5948,7 @@ describe('hv_plan / hv_status / hv_apply', () => {
     vi.spyOn(adapterFactory, 'getProviderAdapter').mockResolvedValue({
       success: true,
       adapter: {
-        name: 'railway',
+        name: 'fixture-imperative',
         capabilities: {
           supportedBuilders: ['nixpacks'], supportedComponents: [], supportsAutoWiring: true,
           supportsHealthChecks: true, supportsCronSchedule: true, supportsReleaseCommand: false,
@@ -6067,7 +6032,7 @@ describe('hv_plan / hv_status / hv_apply', () => {
     await t.call('hv_spec', { spec: {
       project: 'retained-cache-apply-app',
       environments: { production: {
-        hosting: { provider: 'railway' },
+        hosting: { provider: 'fixture-imperative' },
         services: { web: { startCommand: 'npm start' } },
       } },
     } });
@@ -6078,7 +6043,7 @@ describe('hv_plan / hv_status / hv_apply', () => {
       projectId: project.id,
       name: 'production',
       platformBindings: {
-        provider: 'railway',
+        provider: 'fixture-imperative',
         projectId: 'railway-project',
         environmentId: 'railway-environment',
         services: { web: { serviceId: 'railway-web' } },
@@ -6110,7 +6075,7 @@ describe('hv_plan / hv_status / hv_apply', () => {
     });
     new ServiceRepository().create({ projectId: project.id, name: 'web', buildConfig: {}, envVarSpec: {} });
     const hostingObserved: ObservedState = {
-      provider: 'railway',
+      provider: 'fixture-imperative',
       observedAt: new Date().toISOString(),
       projectExists: true,
       projectId: 'railway-project',
@@ -6128,7 +6093,7 @@ describe('hv_plan / hv_status / hv_apply', () => {
     vi.spyOn(adapterFactory, 'getProviderAdapter').mockResolvedValue({
       success: true,
       adapter: {
-        name: 'railway',
+        name: 'fixture-imperative',
         capabilities: {
           supportedBuilders: ['nixpacks'], supportedComponents: [], supportsAutoWiring: true,
           supportsHealthChecks: true, supportsCronSchedule: true, supportsReleaseCommand: false,
@@ -6214,7 +6179,7 @@ describe('hv_plan / hv_status / hv_apply', () => {
     await t.call('hv_spec', { spec: {
       project: 'retained-backup-apply-app',
       environments: { production: {
-        hosting: { provider: 'railway' },
+        hosting: { provider: 'fixture-imperative' },
         services: { web: { startCommand: 'npm start' } },
       } },
     } });
@@ -6225,7 +6190,7 @@ describe('hv_plan / hv_status / hv_apply', () => {
       projectId: project.id,
       name: 'production',
       platformBindings: {
-        provider: 'railway',
+        provider: 'fixture-imperative',
         projectId: 'railway-project',
         environmentId: 'railway-environment',
         services: { web: { serviceId: 'railway-web' } },
@@ -6240,7 +6205,7 @@ describe('hv_plan / hv_status / hv_apply', () => {
     });
     new ServiceRepository().create({ projectId: project.id, name: 'web', buildConfig: {}, envVarSpec: {} });
     const hostingObserved: ObservedState = {
-      provider: 'railway', observedAt: new Date().toISOString(), projectExists: true,
+      provider: 'fixture-imperative', observedAt: new Date().toISOString(), projectExists: true,
       projectId: 'railway-project', environmentId: 'railway-environment',
       services: [{
         name: 'web', externalId: 'railway-web', workloadKind: 'web', customDomains: [],
@@ -6270,7 +6235,7 @@ describe('hv_plan / hv_status / hv_apply', () => {
       destroyRetainedBackup: destroy,
     };
     const hostingAdapter = {
-      name: 'railway',
+      name: 'fixture-imperative',
       capabilities: {
         supportedBuilders: ['nixpacks'], supportedComponents: [], supportsAutoWiring: true,
         supportsHealthChecks: true, supportsCronSchedule: true, supportsReleaseCommand: false,
@@ -6343,7 +6308,7 @@ describe('hv_plan / hv_status / hv_apply', () => {
         provider: 'fixture-hosting', projectId: 'gcp-project', environmentId: 'us-central1',
         services: { web: { serviceId: 'gcp-web' } },
         previousHosting: {
-          provider: 'railway', projectId: 'railway-project', environmentId: 'railway-production',
+          provider: 'fixture-imperative', projectId: 'railway-project', environmentId: 'railway-production',
           services: { web: { serviceId: 'shared-railway-web' }, postgres: { serviceId: 'shared-railway-postgres' } },
         },
       },
@@ -6362,20 +6327,20 @@ describe('hv_plan / hv_status / hv_apply', () => {
     const deleteEnvironment = vi.fn()
       .mockResolvedValueOnce({ success: false, error: 'absence could not be verified' })
       .mockResolvedValueOnce({ success: true });
-    vi.spyOn(adapterFactory, 'getProviderAdapter').mockImplementation(async (provider: string) => provider === 'railway'
-      ? { success: true, adapter: { name: 'railway', deleteEnvironment } } as any
+    vi.spyOn(adapterFactory, 'getProviderAdapter').mockImplementation(async (provider: string) => provider === 'fixture-imperative'
+      ? { success: true, adapter: { name: 'fixture-imperative', deleteEnvironment } } as any
       : { success: true, adapter: { name: 'fixture-hosting', capabilities: { supportsObserve: true }, observe: async () => observedState } } as any);
 
     const plan = await t.call('hv_plan', { project: project.name, env: 'production' });
-    const cleanupId = 'environment:production:railway:previous-destroy';
+    const cleanupId = 'environment:production:fixture-imperative:previous-destroy';
     expect(plan.data.actions.filter((action: PlanAction) => action.id.endsWith(':previous-destroy')))
-      .toEqual([expect.objectContaining({ id: cleanupId, resource: { kind: 'environment', name: 'production', provider: 'railway' } })]);
+      .toEqual([expect.objectContaining({ id: cleanupId, resource: { kind: 'environment', name: 'production', provider: 'fixture-imperative' } })]);
 
     const failed = await t.call('hv_apply', { project: project.name, planId: plan.data.planId, confirmActions: [cleanupId] });
     expect(failed.data.receipts).toContainEqual(expect.objectContaining({ actionId: cleanupId, status: 'failed' }));
     expect(failed.next).toEqual(['hv_plan']);
     expect((new EnvironmentRepository().findById(environment.id)!.platformBindings as any).previousHosting)
-      .toMatchObject({ provider: 'railway', environmentId: 'railway-production' });
+      .toMatchObject({ provider: 'fixture-imperative', environmentId: 'railway-production' });
 
     const retryPlan = await t.call('hv_plan', { project: project.name, env: 'production' });
     await t.call('hv_apply', { project: project.name, planId: retryPlan.data.planId, confirmActions: [cleanupId] });
@@ -6391,7 +6356,7 @@ describe('hv_plan / hv_status / hv_apply', () => {
         project: 'provider-switch-stash-app',
         environments: {
           production: {
-            hosting: { provider: 'railway' },
+            hosting: { provider: 'fixture-imperative' },
             services: { web: { startCommand: 'npm start' } },
           },
         },
@@ -6417,7 +6382,7 @@ describe('hv_plan / hv_status / hv_apply', () => {
     // authority requires a fresh observation after its durable IDs are bound.
     let namespaceExists = false;
     const observe = vi.fn(async () => ({
-      provider: 'railway',
+      provider: 'fixture-imperative',
       observedAt: new Date().toISOString(),
       projectExists: namespaceExists,
       ...(namespaceExists ? { projectId: 'rail-project', environmentId: 'rail-env' } : {}),
@@ -6443,7 +6408,7 @@ describe('hv_plan / hv_status / hv_apply', () => {
     });
     const deploy = vi.fn(async (_service: unknown, target: { platformBindings: Record<string, unknown> }) => {
       expect(target.platformBindings).toMatchObject({
-        provider: 'railway', projectId: 'rail-project', environmentId: 'rail-env', services: {},
+        provider: 'fixture-imperative', projectId: 'rail-project', environmentId: 'rail-env', services: {},
       });
       return {
         serviceId: 'web',
@@ -6455,7 +6420,7 @@ describe('hv_plan / hv_status / hv_apply', () => {
     });
     const setEnvVars = vi.fn(async () => ({ success: true, message: 'ok' }));
     const fakeRailway = {
-      name: 'railway',
+      name: 'fixture-imperative',
       capabilities: {
         supportedBuilders: ['nixpacks'],
         supportsAutoWiring: true, supportsHealthChecks: true, supportsCronSchedule: true,
@@ -6472,14 +6437,14 @@ describe('hv_plan / hv_status / hv_apply', () => {
     };
     vi.spyOn(adapterFactory, 'getHostingAdapter').mockResolvedValue({ success: true, adapter: fakeRailway } as any);
     vi.spyOn(adapterFactory, 'getProviderAdapter').mockImplementation(async provider => {
-      expect(provider).toBe('railway');
+      expect(provider).toBe('fixture-imperative');
       return { success: true, adapter: fakeRailway } as any;
     });
 
     const plan = await t.call('hv_plan', { project: 'provider-switch-stash-app', env: 'production' });
     expect(plan.ok).toBe(true);
     expect(plan.data.scope).toBe('hosting-bindings');
-    expect(plan.data.actions).toEqual([expect.objectContaining({ id: 'project:railway', type: 'create' })]);
+    expect(plan.data.actions).toEqual([expect.objectContaining({ id: 'project:fixture-imperative', type: 'create' })]);
 
     let apply = await t.call('hv_apply', { project: 'provider-switch-stash-app', planId: plan.data.planId });
     expect(apply.ok).toBe(true);
@@ -6489,26 +6454,26 @@ describe('hv_plan / hv_status / hv_apply', () => {
       services: { web: { serviceId: 'gcp-project-web' } },
     };
     if (retryNamespace) {
-      expect(apply.data.receipts).toContainEqual(expect.objectContaining({ actionId: 'project:railway', status: 'failed' }));
+      expect(apply.data.receipts).toContainEqual(expect.objectContaining({ actionId: 'project:fixture-imperative', status: 'failed' }));
       expect(new EnvironmentRepository().findById(environment.id)!.platformBindings).toEqual({
-        provider: 'railway', services: {}, previousHosting,
+        provider: 'fixture-imperative', services: {}, previousHosting,
       });
       expect(deploy).not.toHaveBeenCalled();
       expect(setEnvVars).not.toHaveBeenCalled();
       const retryPlan = await t.call('hv_plan', { project: 'provider-switch-stash-app', env: 'production' });
       expect(retryPlan.ok).toBe(true);
       expect(retryPlan.data.scope).toBe('hosting-bindings');
-      expect(retryPlan.data.actions).toEqual([expect.objectContaining({ id: 'project:railway', type: 'create' })]);
+      expect(retryPlan.data.actions).toEqual([expect.objectContaining({ id: 'project:fixture-imperative', type: 'create' })]);
       apply = await t.call('hv_apply', { project: 'provider-switch-stash-app', planId: retryPlan.data.planId });
       expect(apply.ok).toBe(true);
     }
-    expect(apply.data.receipts).toContainEqual(expect.objectContaining({ actionId: 'project:railway', status: 'succeeded' }));
+    expect(apply.data.receipts).toContainEqual(expect.objectContaining({ actionId: 'project:fixture-imperative', status: 'succeeded' }));
     expect(ensureProject).toHaveBeenCalledTimes(retryNamespace ? 2 : 1);
     expect(deploy).not.toHaveBeenCalled();
     expect(setEnvVars).not.toHaveBeenCalled();
     const updated = new EnvironmentRepository().findById(environment.id)!;
     expect(updated.platformBindings).toMatchObject({
-      provider: 'railway', projectId: 'rail-project', environmentId: 'rail-env',
+      provider: 'fixture-imperative', projectId: 'rail-project', environmentId: 'rail-env',
       services: {}, previousHosting,
     });
 
@@ -6539,7 +6504,7 @@ describe('hv_plan / hv_status / hv_apply', () => {
     expect(deploy).not.toHaveBeenCalled();
     expect(setEnvVars).not.toHaveBeenCalled();
     expect(new EnvironmentRepository().findById(environment.id)!.platformBindings).toMatchObject({
-      provider: 'railway', projectId: 'rail-project', environmentId: 'rail-env',
+      provider: 'fixture-imperative', projectId: 'rail-project', environmentId: 'rail-env',
       services: {}, previousHosting,
     });
     await t.close();

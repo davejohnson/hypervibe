@@ -1,4 +1,5 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, beforeAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { registerImperativeFixtureProvider, unregisterImperativeFixtureProvider } from '../../test/imperative-fixture-provider.js';
 import { mkdtempSync } from 'fs';
 import { tmpdir } from 'os';
 import path from 'path';
@@ -16,6 +17,9 @@ import { CACHE_OPERATIONS } from '../../domain/services/cache-plan.service.js';
 import { bindingIdentityFingerprint } from '../../domain/services/binding-identity.js';
 import { providerRegistry } from '../../domain/registry/provider.registry.js';
 import { z } from 'zod';
+
+beforeAll(() => { registerImperativeFixtureProvider('fixture-imperative'); });
+afterAll(() => { unregisterImperativeFixtureProvider('fixture-imperative'); });
 
 // Synthetic lifecycle owners exercise shared safety without restoring cloud CRUD.
 for (const [name, teardownBoundary] of [['fixture-hosting', 'services']] as const) {
@@ -59,11 +63,11 @@ describe('cache destroy apply identity', () => {
     const directory = mkdtempSync(path.join(tmpdir(), 'hypervibe-cache-destroy-'));
     SqliteAdapter.getInstance(path.join(directory, 'test.db')).migrate();
     ctx = createCommandContext();
-    project = ctx.repos.projects.create({ name: 'cache-destroy-identity', defaultPlatform: 'railway' });
+    project = ctx.repos.projects.create({ name: 'cache-destroy-identity', defaultPlatform: 'fixture-imperative' });
     environment = ctx.repos.environments.create({
       projectId: project.id,
       name: 'staging',
-      platformBindings: { provider: 'railway', projectId: 'rail-project' },
+      platformBindings: { provider: 'fixture-imperative', projectId: 'rail-project' },
     });
     vi.spyOn(PlanService.prototype, 'preflight').mockReturnValue([]);
     vi.spyOn(PlanService.prototype, 'providerPreflight').mockReturnValue([]);
@@ -78,7 +82,7 @@ describe('cache destroy apply identity', () => {
 
   it('blocks when a secondary destructive binding changes after planning', async () => {
     const reviewedBindings = {
-      provider: 'railway',
+      provider: 'fixture-imperative',
       providerScope: { projectId: 'rail-project' },
       resourceKind: 'service',
       volumeId: 'volume-reviewed',
@@ -91,9 +95,9 @@ describe('cache destroy apply identity', () => {
       bindings: reviewedBindings,
     });
     const action: PlanAction = {
-      id: 'cache:railway:destroy',
+      id: 'cache:fixture-imperative:destroy',
       type: 'destroy',
-      resource: { kind: 'cache', name: 'redis', provider: 'railway' },
+      resource: { kind: 'cache', name: 'redis', provider: 'fixture-imperative' },
       verified: true,
       reason: 'Cache destroy identity regression fixture',
       dataBearing: true,
@@ -110,7 +114,7 @@ describe('cache destroy apply identity', () => {
     const spec = projectSpecSchema.parse({
       version: 1,
       project: project.name,
-      environments: { staging: { hosting: { provider: 'railway' }, services: {} } },
+      environments: { staging: { hosting: { provider: 'fixture-imperative' }, services: {} } },
     });
     const plan = ctx.repos.runs.create({
       projectId: project.id,
@@ -149,15 +153,15 @@ describe('cache destroy apply identity', () => {
 
   it('blocks when the reviewed cache binding disappeared after planning', async () => {
     const reviewedBindings = {
-      provider: 'railway',
+      provider: 'fixture-imperative',
       providerScope: { projectId: 'rail-project' },
       resourceKind: 'service',
       volumeId: 'volume-reviewed',
     };
     const action: PlanAction = {
-      id: 'cache:railway:destroy',
+      id: 'cache:fixture-imperative:destroy',
       type: 'destroy',
-      resource: { kind: 'cache', name: 'redis', provider: 'railway' },
+      resource: { kind: 'cache', name: 'redis', provider: 'fixture-imperative' },
       verified: true,
       reason: 'Cache destroy identity regression fixture',
       dataBearing: true,
@@ -173,7 +177,7 @@ describe('cache destroy apply identity', () => {
     const spec = projectSpecSchema.parse({
       version: 1,
       project: project.name,
-      environments: { staging: { hosting: { provider: 'railway' }, services: {} } },
+      environments: { staging: { hosting: { provider: 'fixture-imperative' }, services: {} } },
     });
     const plan = ctx.repos.runs.create({
       projectId: project.id,
@@ -423,8 +427,8 @@ describe('cache destroy apply identity', () => {
       },
     });
     const action: PlanAction = {
-      id: 'cache:railway', type: 'create',
-      resource: { kind: 'cache', name: 'redis', provider: 'railway' },
+      id: 'cache:fixture-imperative', type: 'create',
+      resource: { kind: 'cache', name: 'redis', provider: 'fixture-imperative' },
       verified: true, reason: 'Replace cache', billable: true,
       metadata: {
         operation: CACHE_OPERATIONS.ensure,
@@ -434,7 +438,7 @@ describe('cache destroy apply identity', () => {
     vi.spyOn(adapterFactory, 'getCacheAdapter').mockResolvedValue({
       success: true,
       adapter: {
-        name: 'railway',
+        name: 'fixture-imperative',
         capabilities: {
           supportedCaches: ['redis'], supportsTls: false, supportsHighAvailability: false,
           supportsPersistence: true, serverlessOptimized: false,
@@ -444,7 +448,7 @@ describe('cache destroy apply identity', () => {
           component: {
             id: '', environmentId: environment.id, type: 'redis' as const,
             externalId: 'railway-cache',
-            bindings: { provider: 'railway', providerScope: { projectId: 'rail-project' } },
+            bindings: { provider: 'fixture-imperative', providerScope: { projectId: 'rail-project' } },
             createdAt: new Date(), updatedAt: new Date(),
           },
           receipt: { success: true, message: 'created' },
@@ -456,7 +460,7 @@ describe('cache destroy apply identity', () => {
     const spec = projectSpecSchema.parse({
       version: 1, project: project.name,
       environments: {
-        staging: { hosting: { provider: 'railway' }, services: {}, cache: { provider: 'railway' } },
+        staging: { hosting: { provider: 'fixture-imperative' }, services: {}, cache: { provider: 'fixture-imperative' } },
       },
     });
     const plan = ctx.repos.runs.create({

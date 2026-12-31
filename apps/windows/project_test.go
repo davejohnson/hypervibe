@@ -68,7 +68,7 @@ func TestSignInRow(t *testing.T) {
 		"aws":     {"", "Sign in to AWS…", "aws"},
 		"azure":   {"", "", ""},
 		"gcp":     {"", "", ""},
-		"railway": {"", "", ""},
+		"unknown": {"", "", ""},
 	} {
 		account, action, login := signInRow(provider, all)
 		if got := [3]string{account, action, login}; got != want {

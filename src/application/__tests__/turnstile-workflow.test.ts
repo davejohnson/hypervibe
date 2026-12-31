@@ -16,6 +16,7 @@ import {
   unregisterCloudflarePluginForTest,
   type CloudflarePluginModule,
 } from '../../test/cloudflare-plugin-fixture.js';
+import { registerImperativeFixtureProvider } from '../../test/imperative-fixture-provider.js';
 import { reviewTurnstilePlan, turnstileConfiguration, type TurnstileWidgetIntent } from '../../adapters/providers/cloudflare/tofu/turnstile-widget.js';
 import { planRunDocumentSchema } from '../../domain/plan/converge.executor.js';
 import { projectSpecSchema } from '../../domain/spec/spec.schema.js';
@@ -285,25 +286,29 @@ it('approves only the reviewed widget change and keeps settings the environment 
   expect(reviewTurnstilePlan(shown(planned), branded)).toBe(false);
 });
 
-it('does not set up a widget on Railway, where its keys could not be installed', async () => {
-  const { commands, connect } = start('hv-widget-railway-');
-  const declared = await commands.execute('hv_spec', { project, spec: { gitRemoteUrl: 'https://github.com/example/website.git',
-    environments: { staging: { ...environment, hosting: { provider: 'railway' } } }, secrets: fields } });
-  expect(declared.ok, JSON.stringify(declared.error)).toBe(true);
-  connect('staging.example.org');
-  const requests = vi.fn();
-  vi.stubGlobal('fetch', requests);
-  for (const scope of ['turnstile', 'turnstile-install']) {
-    const answer = await commands.execute('hv_plan', { project, env: 'staging', scope });
-    expect(answer.error?.message).toContain('available for Google Cloud, AWS and Azure environments');
+it('does not set up a widget on a non-engine host, where its keys could not be installed', async () => {
+  const unregisterFixture = registerImperativeFixtureProvider();
+  try {
+    const { commands, connect } = start('hv-widget-non-engine-');
+    const declared = await commands.execute('hv_spec', { project, spec: { gitRemoteUrl: 'https://github.com/example/website.git',
+      environments: { staging: { ...environment, hosting: { provider: 'fixture-hosting' } } }, secrets: fields } });
+    expect(declared.ok, JSON.stringify(declared.error)).toBe(true);
+    connect('staging.example.org');
+    const requests = vi.fn();
+    vi.stubGlobal('fetch', requests);
+    for (const scope of ['turnstile', 'turnstile-install']) {
+      const answer = await commands.execute('hv_plan', { project, env: 'staging', scope });
+      expect(answer.error?.message).toContain('available for Google Cloud, AWS and Azure environments');
+    }
+    expect(requests).not.toHaveBeenCalled();
+    const { previewRecaptchaDelivery } = await import('../recaptcha-delivery.js');
+    const spec = projectSpecSchema.parse({ version: 1, project, secrets: fields, environments: { staging: { ...environment, hosting: { provider: 'fixture-hosting' } } } });
+    expect(await previewRecaptchaDelivery({} as never, { project: { name: project, id: 'local' } as never, spec, environmentName: 'staging', specRevision: 1 },
+      { siteKeySlot: 'WIDGET_ID', legacySecretSlot: 'SERVER_KEY' }, { siteKey, legacySecret: secret }, 'turnstile'))
+      .toMatchObject({ kind: 'blocked', message: expect.stringContaining('Google Cloud, AWS or Azure') });
+  } finally {
+    unregisterFixture();
   }
-  expect(requests).not.toHaveBeenCalled();
-  // The shared installer refuses the same thing on its own, and Railway's reCAPTCHA plan rules are unchanged.
-  const { previewRecaptchaDelivery } = await import('../recaptcha-delivery.js');
-  const spec = projectSpecSchema.parse({ version: 1, project, secrets: fields, environments: { staging: { ...environment, hosting: { provider: 'railway' } } } });
-  expect(await previewRecaptchaDelivery({} as never, { project: { name: project, id: 'local' } as never, spec, environmentName: 'staging', specRevision: 1 },
-    { siteKeySlot: 'WIDGET_ID', legacySecretSlot: 'SERVER_KEY' }, { siteKey, legacySecret: secret }, 'turnstile'))
-    .toMatchObject({ kind: 'blocked', message: expect.stringContaining('not Railway') });
 });
 
 it('lets only a scoped Turnstile plan carry a widget action', () => {

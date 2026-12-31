@@ -1,12 +1,16 @@
 import '../../../application/providers.js';
 import { providerRegistry } from '../../../domain/registry/provider.registry.js';
-import { describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { registerImperativeFixtureProvider, unregisterImperativeFixtureProvider } from '../../../test/imperative-fixture-provider.js';
 import { prepareHostingBindingTransition } from '../hosting-binding-transition.js';
 import '../../../adapters/providers/gcp/cloudrun.adapter.js';
-import '../../../adapters/providers/railway/railway.adapter.js';
+
+registerImperativeFixtureProvider('fixture-imperative');
+beforeAll(() => { registerImperativeFixtureProvider('fixture-imperative'); });
+afterAll(() => { unregisterImperativeFixtureProvider('fixture-imperative'); });
 
 // Synthetic hosting isolates orchestration safety from removed cloud resource CRUD.
-const fixtureHostingMetadata = providerRegistry.getMetadata('railway')!;
+const fixtureHostingMetadata = providerRegistry.getMetadata('fixture-imperative')!;
 providerRegistry.register({
   metadata: {
     ...fixtureHostingMetadata, name: 'fixture-hosting', displayName: 'Fixture hosting',
@@ -48,10 +52,10 @@ describe('hosting binding scope transitions', () => {
     provider: "fixture-hosting", projectId: 'logical-production', environmentId: 'us-east1',
     providerScope: oldScope, services: { web: { serviceId: 'old-web' } },
   };
-  const newTarget = { provider: 'railway', projectId: 'new-rail-project', environmentId: 'new-rail-environment' };
+  const newTarget = { provider: 'fixture-imperative', projectId: 'new-rail-project', environmentId: 'new-rail-environment' };
 
   it.each([true, false])('binds the first target namespace while retaining prior cleanup (created: %s)', created => {
-    const staged = { provider: 'railway', services: {}, previousHosting };
+    const staged = { provider: 'fixture-imperative', services: {}, previousHosting };
     const before = structuredClone(staged);
     const result = prepareHostingBindingTransition({ current: staged, target: { ...newTarget, created } });
 
@@ -63,11 +67,11 @@ describe('hosting binding scope transitions', () => {
   });
 
   it('can retry a pending namespace binding and later reobserve its exact identity without replacing the stash', () => {
-    const staged = { provider: 'railway', services: {}, previousHosting };
-    const pending = prepareHostingBindingTransition({ current: staged, target: { provider: 'railway' } });
+    const staged = { provider: 'fixture-imperative', services: {}, previousHosting };
+    const pending = prepareHostingBindingTransition({ current: staged, target: { provider: 'fixture-imperative' } });
     expect(pending).toMatchObject({ ok: true, changed: false });
     if (!pending.ok) throw new Error(pending.error);
-    expect({ ...staged, ...pending.patch }).toMatchObject({ provider: 'railway', services: {}, previousHosting });
+    expect({ ...staged, ...pending.patch }).toMatchObject({ provider: 'fixture-imperative', services: {}, previousHosting });
 
     // Synthetic provider readback after the initial binding: repeating these
     // exact IDs must preserve both the old cleanup boundary and new services.
@@ -85,18 +89,18 @@ describe('hosting binding scope transitions', () => {
     ['partial prior provider scope', { providerScope: { projectId: 'prior-rail-project' } }],
     ['unscoped service', { services: { web: { serviceId: 'uncertain-web' } } }],
     ['unresolved service creation', { serviceCreateRecovery: { web: {
-      provider: 'railway', operation: 'create', resourceName: 'web', state: 'unresolved',
+      provider: 'fixture-imperative', operation: 'create', resourceName: 'web', state: 'unresolved',
       providerScope: { projectId: 'prior-rail-project', environmentId: 'prior-rail-environment' },
     } } }],
     ['maintenance recovery', { maintenance: { state: 'active' } }],
-    ['runtime rollout recovery', { runtimeRollouts: [{ service: 'web', provider: 'railway' }] }],
+    ['runtime rollout recovery', { runtimeRollouts: [{ service: 'web', provider: 'fixture-imperative' }] }],
     ['malformed volume recovery', { serviceVolumes: null }],
     ['retained service volume', { serviceVolumes: { web: {
-      provider: 'railway', state: 'bound', externalId: 'old-volume',
+      provider: 'fixture-imperative', state: 'bound', externalId: 'old-volume',
       target: { projectId: 'prior-rail-project', environmentId: 'prior-rail-environment', serviceId: 'old-web', mountPath: '/data' },
     } } }],
   ])('does not reinterpret %s as an empty initial target', (_name, retained) => {
-    const staged = { provider: 'railway', services: {}, previousHosting, ...retained };
+    const staged = { provider: 'fixture-imperative', services: {}, previousHosting, ...retained };
     const before = structuredClone(staged);
     const result = prepareHostingBindingTransition({ current: staged, target: { ...newTarget, created: true } });
 

@@ -1,9 +1,9 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, beforeAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { registerImperativeFixtureProvider, unregisterImperativeFixtureProvider } from '../../../test/imperative-fixture-provider.js';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import { initializeDatabase, SqliteAdapter } from '../../../adapters/db/sqlite.adapter.js';
-import '../../../adapters/providers/railway/railway.adapter.js';
 import { ProjectRepository } from '../../../adapters/db/repositories/project.repository.js';
 import { EnvironmentRepository } from '../../../adapters/db/repositories/environment.repository.js';
 import { ServiceRepository } from '../../../adapters/db/repositories/service.repository.js';
@@ -20,14 +20,17 @@ import { parseDelegatedSecretBindings } from '../../services/delegated-secret.se
 import { hashEnvValue } from '../../ports/observe.port.js';
 import { PlanService } from '../plan.service.js';
 
+beforeAll(() => { registerImperativeFixtureProvider('fixture-imperative'); });
+afterAll(() => { unregisterImperativeFixtureProvider('fixture-imperative'); });
+
 const FRIEND_KEY = 'sk-ant-api03-plan-secret';
-const databaseRecoverySource = { provider: 'railway', primaryExternalId: 'rail-postgres',
+const databaseRecoverySource = { provider: 'fixture-imperative', primaryExternalId: 'rail-postgres',
   providerScope: { projectId: 'rail-project', environmentId: 'rail-environment' },
   resourceIdentity: { volumeId: 'postgres-volume', volumeInstanceId: 'postgres-volume-instance' } };
 
 function observed(serviceOverrides: Partial<ObservedState['services'][number]> = {}): ObservedState {
   return {
-    provider: 'railway',
+    provider: 'fixture-imperative',
     observedAt: new Date().toISOString(),
     projectExists: true,
     projectId: 'rail-project',
@@ -45,7 +48,7 @@ function observed(serviceOverrides: Partial<ObservedState['services'][number]> =
       ...serviceOverrides,
     }],
     databases: [{
-      provider: 'railway',
+      provider: 'fixture-imperative',
       engine: 'postgres',
       externalId: 'rail-postgres',
       providerScope: { ...databaseRecoverySource.providerScope },
@@ -74,9 +77,9 @@ function replaceWithHypervibeManagedSecrets(
     },
     environments: {
       production: {
-        hosting: { provider: 'railway' },
+        hosting: { provider: 'fixture-imperative' },
         services: { web: {} },
-        database: { provider: 'railway' },
+        database: { provider: 'fixture-imperative' },
       },
     },
   });
@@ -90,7 +93,7 @@ describe('PlanService delegated secret inputs', () => {
     tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hypervibe-delegated-plan-'));
     SqliteAdapter.resetInstance();
     initializeDatabase(path.join(tempDir, 'hypervibe.db'));
-    project = new ProjectRepository().create({ name: 'friend-app', defaultPlatform: 'railway' });
+    project = new ProjectRepository().create({ name: 'friend-app', defaultPlatform: 'fixture-imperative' });
     new SpecStore().replace(project, {
       version: 1,
       project: project.name,
@@ -102,9 +105,9 @@ describe('PlanService delegated secret inputs', () => {
       },
       environments: {
         production: {
-          hosting: { provider: 'railway' },
+          hosting: { provider: 'fixture-imperative' },
           services: { web: {} },
-          database: { provider: 'railway' },
+          database: { provider: 'fixture-imperative' },
         },
       },
     });
@@ -112,12 +115,12 @@ describe('PlanService delegated secret inputs', () => {
       projectId: project.id,
       name: 'production',
       platformBindings: {
-        provider: 'railway',
+        provider: 'fixture-imperative',
         projectId: 'rail-project',
         environmentId: 'rail-environment',
         services: { web: { serviceId: 'rail-service' } },
         // Created databases record their committed primary identity.
-        databaseTopology: { primary: { provider: 'railway', externalId: 'rail-postgres' }, replicas: {} },
+        databaseTopology: { primary: { provider: 'fixture-imperative', externalId: 'rail-postgres' }, replicas: {} },
       },
     });
     new ServiceRepository().create({ projectId: project.id, name: 'web', buildConfig: {}, envVarSpec: {} });
@@ -126,13 +129,13 @@ describe('PlanService delegated secret inputs', () => {
       environmentId: environment.id,
       type: 'postgres',
       externalId: 'rail-postgres',
-      bindings: { provider: 'railway', pluginName: 'Postgres', serviceId: 'rail-postgres',
+      bindings: { provider: 'fixture-imperative', pluginName: 'Postgres', serviceId: 'rail-postgres',
         providerScope: { ...databaseRecoverySource.providerScope } },
     });
     vi.spyOn(adapterFactory, 'getProviderAdapter').mockResolvedValue({
       success: true,
       adapter: {
-        name: 'railway',
+        name: 'fixture-imperative',
         capabilities: { supportsObserve: true },
         observe: vi.fn().mockResolvedValue(observed()),
       } as never,
@@ -141,7 +144,7 @@ describe('PlanService delegated secret inputs', () => {
     // Supply provider-port evidence while exercising the real backup gates.
     vi.spyOn(adapterFactory, 'getDatabaseOperations').mockImplementation((...args) => adapterFactory.getDatabaseAdapter(...args));
     vi.spyOn(adapterFactory, 'getDatabaseAdapter').mockResolvedValue({ success: true,
-      adapter: { name: 'railway', observeRecoverySource: async () => databaseRecoverySource } as never });
+      adapter: { name: 'fixture-imperative', observeRecoverySource: async () => databaseRecoverySource } as never });
   });
 
   afterEach(() => {
@@ -159,7 +162,7 @@ describe('PlanService delegated secret inputs', () => {
       const { providerScope: _scope, ...legacyBindings } = component.bindings;
       components.update(component.id, { bindings: { ...legacyBindings, projectId: 'rail-project' } });
       const connection = new ConnectionRepository().create({
-        provider: 'railway',
+        provider: 'fixture-imperative',
         credentialsEncrypted: getSecretStore().encryptObject({ apiToken: 'railway-account-token' }),
       });
       new ConnectionRepository().updateStatus(connection.id, 'verified');
@@ -279,7 +282,7 @@ describe('PlanService delegated secret inputs', () => {
   it('injects the resolved value to recover a failed service and records only its accepted hash', async () => {
     process.env.FRIEND_ANTHROPIC_API_KEY = FRIEND_KEY;
     const connection = new ConnectionRepository().create({
-      provider: 'railway',
+      provider: 'fixture-imperative',
       credentialsEncrypted: getSecretStore().encryptObject({ apiToken: 'railway-account-token' }),
     });
     new ConnectionRepository().updateStatus(connection.id, 'verified');
@@ -291,7 +294,7 @@ describe('PlanService delegated secret inputs', () => {
       receipt: { success: true, message: 'deployed' },
     }));
     const adapter = {
-      name: 'railway',
+      name: 'fixture-imperative',
       capabilities: {
         supportedBuilders: ['nixpacks'],
         supportedComponents: ['postgres'],
@@ -320,7 +323,7 @@ describe('PlanService delegated secret inputs', () => {
     const provision = vi.fn();
     vi.mocked(adapterFactory.getDatabaseAdapter).mockResolvedValue({
       success: true,
-      adapter: { name: 'railway', provision, observeRecoverySource: async () => databaseRecoverySource },
+      adapter: { name: 'fixture-imperative', provision, observeRecoverySource: async () => databaseRecoverySource },
     } as never);
 
     const planned = await new PlanService().plan(project, 'production', {
@@ -507,7 +510,7 @@ describe('PlanService delegated secret inputs', () => {
     vi.mocked(adapterFactory.getProviderAdapter).mockResolvedValue({
       success: true,
       adapter: {
-        name: 'railway',
+        name: 'fixture-imperative',
         capabilities: { supportsObserve: false },
       } as never,
     });
@@ -539,18 +542,18 @@ describe('PlanService delegated secret inputs', () => {
       },
       environments: {
         production: {
-          hosting: { provider: 'railway' },
+          hosting: { provider: 'fixture-imperative' },
           services: { web: {} },
-          database: { provider: 'railway' },
+          database: { provider: 'fixture-imperative' },
         },
         staging: {
-          hosting: { provider: 'railway' },
+          hosting: { provider: 'fixture-imperative' },
           services: { web: {} },
         },
       },
     });
     const observe = vi.fn().mockResolvedValue({
-      provider: 'railway',
+      provider: 'fixture-imperative',
       observedAt: new Date().toISOString(),
       projectExists: true,
       projectId: 'rail-project',
@@ -568,7 +571,7 @@ describe('PlanService delegated secret inputs', () => {
     vi.mocked(adapterFactory.getProviderAdapter).mockResolvedValue({
       success: true,
       adapter: {
-        name: 'railway',
+        name: 'fixture-imperative',
         capabilities: { supportsObserve: true },
         observe,
       } as never,
@@ -582,11 +585,11 @@ describe('PlanService delegated secret inputs', () => {
     const deploy = vi.fn();
     vi.spyOn(adapterFactory, 'getHostingAdapter').mockResolvedValue({
       success: true,
-      adapter: { name: 'railway', capabilities: { supportsObserve: true }, observe,
+      adapter: { name: 'fixture-imperative', capabilities: { supportsObserve: true }, observe,
         ensureEnvironment, setEnvVars, deploy } as never,
     });
     const connection = new ConnectionRepository().create({
-      provider: 'railway',
+      provider: 'fixture-imperative',
       credentialsEncrypted: getSecretStore().encryptObject({ apiToken: 'railway-account-token' }),
     });
     new ConnectionRepository().updateStatus(connection.id, 'verified');
@@ -623,7 +626,7 @@ describe('PlanService delegated secret inputs', () => {
 
     // Fresh provider evidence now confirms the exact namespace and absent services.
     observe.mockResolvedValue({
-      provider: 'railway', observedAt: new Date().toISOString(), projectExists: true,
+      provider: 'fixture-imperative', observedAt: new Date().toISOString(), projectExists: true,
       projectId: 'rail-project', environmentId: 'rail-staging', services: [], databases: [],
       completeness: { project: 'complete', environment: 'complete', services: 'complete', databases: 'complete' },
       partial: false, warnings: [],

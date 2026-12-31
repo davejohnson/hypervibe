@@ -1,4 +1,5 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, beforeAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { registerImperativeFixtureProvider, unregisterImperativeFixtureProvider } from '../../test/imperative-fixture-provider.js';
 import { expectActionableConnectionSetup, parseToolEnvelope } from './tool-result.js';
 import { mkdtempSync, rmSync } from 'fs';
 import { createHash } from 'node:crypto';
@@ -23,7 +24,6 @@ import { resetPlugins } from '../../plugin/index.js';
 import { loadAppStorePluginModule, registerAppStorePluginForTest } from '../../test/appstore-plugin-fixture.js';
 
 const { AppStoreConnectAdapter } = await loadAppStorePluginModule();
-import '../../adapters/providers/railway/railway.adapter.js';
 import { EnvironmentRepository } from '../../adapters/db/repositories/environment.repository.js';
 import { resolveManagedWorkflowContract, workflowFiles } from '../../domain/services/ci-deploy.service.js';
 import { buildBranchDeployWorkflow } from '../../domain/services/github-ops.service.js';
@@ -31,6 +31,9 @@ import { iosBuildContractFingerprint } from '../../domain/services/ios-release-e
 import { environmentDeploymentContractHash } from '../../domain/services/deployment-contract.service.js';
 import { MANAGED_CI_RELEASE_EVIDENCE_VERSION, managedCiReleaseArtifactPrefix } from '../../domain/services/managed-ci-evidence.js';
 import { extractGitHubScript, installReleaseEvidenceValidator, releaseEvidenceValidatorRequire } from '../../domain/services/__tests__/managed-ci-workflow.test-utils.js';
+
+beforeAll(() => { registerImperativeFixtureProvider('fixture-imperative'); });
+afterAll(() => { unregisterImperativeFixtureProvider('fixture-imperative'); });
 
 let tempDir: string;
 
@@ -71,7 +74,7 @@ function seedConnection(options: {
   new ConnectionRepository().updateStatus(github.id, 'verified');
   const project = new ProjectRepository().create({
     name: 'example',
-    defaultPlatform: 'railway',
+    defaultPlatform: 'fixture-imperative',
     gitRemoteUrl: 'https://github.com/davejohnson/example',
   });
   new SpecStore().replace(project, {
@@ -80,7 +83,7 @@ function seedConnection(options: {
     gitRemoteUrl: 'https://github.com/davejohnson/example',
     environments: {
       production: {
-        hosting: { provider: 'railway' },
+        hosting: { provider: 'fixture-imperative' },
         services: { web: {} },
         deploy: { strategy: 'branch', trigger: 'ci' },
         ios: {
@@ -119,13 +122,13 @@ function seedConnection(options: {
       configured.environments.production.ios!.release!.build.expectedInfoPlist = Object.fromEntries(Object.entries(options.expectedInfoPlist).reverse());
     }
     new EnvironmentRepository().create({ projectId: project.id, name: 'staging', platformBindings: {
-      provider: 'railway', projectId: 'rail-project', environmentId: 'rail-stage', services: { web: { serviceId: 'stage-web' } },
+      provider: 'fixture-imperative', projectId: 'rail-project', environmentId: 'rail-stage', services: { web: { serviceId: 'stage-web' } },
     } });
   }
   new SpecStore().replace(project, configured);
   new EnvironmentRepository().create({
     projectId: project.id, name: 'production',
-    platformBindings: { provider: 'railway', projectId: 'rail-project', environmentId: 'rail-env', services: { web: { serviceId: 'rail-web' } } },
+    platformBindings: { provider: 'fixture-imperative', projectId: 'rail-project', environmentId: 'rail-env', services: { web: { serviceId: 'rail-web' } } },
   });
   const spec = new SpecStore().get(project)!.spec;
   const contract = resolveManagedWorkflowContract({ project, environmentName: 'production', environmentSpec: spec.environments.production });
@@ -154,7 +157,7 @@ function seedConnection(options: {
     releasedAt: '2026-07-01T00:10:00Z',
   };
   const server = {
-    version: MANAGED_CI_RELEASE_EVIDENCE_VERSION, provider: 'railway', environment: 'production', source: { repository: 'davejohnson/example', sha: options.newerServer ? 'e'.repeat(40) : releaseSha },
+    version: MANAGED_CI_RELEASE_EVIDENCE_VERSION, provider: 'fixture-imperative', environment: 'production', source: { repository: 'davejohnson/example', sha: options.newerServer ? 'e'.repeat(40) : releaseSha },
     programFingerprint: contract.target.programFingerprint,
     deploymentContractFingerprint: environmentDeploymentContractHash(spec, 'production'),
     target: { ...contract.target.releaseTarget!, resources: contract.target.releaseTarget!.resources.map((resource) => ({ ...resource, imageUri: 'ghcr.io/davejohnson/example@sha256:' + 'd'.repeat(64) })) },
@@ -380,7 +383,7 @@ async function emitSubmissionServerEvidence(fixture: ReturnType<typeof seedConne
     { env: {
       HYPERVIBE_RELEASE_VALIDATOR_PATH: validator.validatorPath, HYPERVIBE_RELEASE_VALIDATOR_SHA256: validator.validatorSha256,
       HYPERVIBE_RELEASE_SHA: server.source.sha, GITHUB_REPOSITORY: 'davejohnson/example',
-      HYPERVIBE_RELEASE_PROVIDER: 'railway', HYPERVIBE_RELEASE_ENVIRONMENT: server.environment,
+      HYPERVIBE_RELEASE_PROVIDER: 'fixture-imperative', HYPERVIBE_RELEASE_ENVIRONMENT: server.environment,
       HYPERVIBE_RELEASE_SERVICES: '["web"]', HYPERVIBE_RELEASE_TARGET_SCOPE: JSON.stringify(server.target.scope),
       HYPERVIBE_RELEASE_RESOURCES: JSON.stringify(resources), HYPERVIBE_RELEASE_BINDINGS_FINGERPRINT: server.target.bindingsFingerprint,
       HYPERVIBE_RELEASE_PROGRAM_FINGERPRINT: server.programFingerprint,
@@ -574,7 +577,7 @@ describe('hv_appstore_submit', () => {
 
   it.each([false, true])('uses the original server workflow trigger at the program SHA (historical push enabled: %s)', async historicalPush => {
     const fixture = seedConnection({ promotion: true, api: true, newerServer: true, stagingAutoDeploy: !historicalPush });
-    const historical = buildBranchDeployWorkflow('railway', { ...fixture.sourceContract.target, autoDeployOnPush: historicalPush },
+    const historical = buildBranchDeployWorkflow('fixture-imperative', { ...fixture.sourceContract.target, autoDeployOnPush: historicalPush },
       { includeStep: false }, fixture.spec.environments.staging.ios);
     const fileRead = vi.mocked(GitHubAdapter.prototype.getFileContent).getMockImplementation()!;
     vi.mocked(GitHubAdapter.prototype.getFileContent).mockImplementation(async (owner, repo, file, ref) =>

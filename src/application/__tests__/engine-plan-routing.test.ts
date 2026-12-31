@@ -16,30 +16,36 @@ import { engineSecretStore } from '../engine-secrets.js';
 import * as engine from '../infrastructure-engine.js';
 import * as awsEngine from '../infrastructure-engine-aws.js';
 import * as movedDomains from '../moved-domain-record.js';
+import {
+  registerImperativeFixtureProvider,
+  unregisterImperativeFixtureProvider,
+} from '../../test/imperative-fixture-provider.js';
 
 let directory: string;
 beforeEach(() => {
+  registerImperativeFixtureProvider();
   directory = mkdtempSync(path.join(tmpdir(), 'hv-engine-plan-routing-'));
   SqliteAdapter.resetInstance();
   SqliteAdapter.getInstance(path.join(directory, 'test.db')).migrate();
   vi.stubGlobal('fetch', vi.fn(() => { throw new Error('Network forbidden in command routing tests'); }));
 });
 afterEach(() => {
+  unregisterImperativeFixtureProvider();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
   SqliteAdapter.resetInstance();
   rmSync(directory, { recursive: true, force: true });
 });
 
-function fixture(provider: 'aws' | 'cloudrun' | 'azure' | 'railway', dependency?: 'migration' | 'traffic') {
+function fixture(provider: 'aws' | 'cloudrun' | 'azure' | 'fixture-hosting', dependency?: 'migration' | 'traffic') {
   const ctx = createCommandContext();
   const project = ctx.repos.projects.create({ name: 'engine-plan-routing', defaultPlatform: provider });
   const bucket = (provider: string, region: string) => ({ files: { provider, region, type: 'bucket', injectInto: [] } });
   const storage = provider === 'aws' ? bucket('s3', 'us-east-1') : provider === 'azure' ? bucket('azureblob', 'eastus2') : bucket('gcs', 'us-central1');
   const spec = projectSpecSchema.parse({ version: 1, project: project.name, environments: {
     staging: { hosting: { provider }, services: { web: {} }, ...(dependency === 'migration' && { storage }) },
-    ...(dependency && { live: { hosting: { provider: 'railway' }, services: { web: {} }, ...(dependency === 'migration'
-      ? { storage: bucket('railway', 'iad'), dataMigration: { id: 'copy', fromEnvironment: 'staging', include: { storage: ['files'] } } }
+    ...(dependency && { live: { hosting: { provider: 'fixture-hosting' }, services: { web: {} }, ...(dependency === 'migration'
+      ? { storage: bucket('fixture-hosting', 'us-east-1'), dataMigration: { id: 'copy', fromEnvironment: 'staging', include: { storage: ['files'] } } }
       : { domain: 'site.example.org', domainProxy: true, domainTarget: { environment: 'staging', service: 'web' },
         maintenance: { enabled: true, mode: 'application', page: 'off' } }) } }),
   } });
@@ -195,7 +201,7 @@ describe('saved cloud ownership at hv_apply', () => {
   });
 
   it('does not open a Google secret store for an unmanaged environment', async () => {
-    const { ctx, project, spec } = fixture('railway');
+    const { ctx, project, spec } = fixture('fixture-hosting');
     const stores = cloudEngines.map(cloud => vi.spyOn(cloud, 'secretStore').mockResolvedValue({ blocked: 'reached' }));
     expect(await engineSecretStore(ctx, project, spec, 'staging')).toHaveProperty('blocked');
     for (const store of stores) expect(store).not.toHaveBeenCalled();
@@ -394,7 +400,7 @@ describe('engine hv_plan command boundaries', () => {
     expect(f.scoped).not.toHaveBeenCalled();
   });
 
-  it.each(['railway'] as const)('rejects teardown of %s before any planner', async provider => {
+  it.each(['fixture-hosting'] as const)('rejects teardown of %s before any planner', async provider => {
     const f = fixture(provider);
     const result = await f.commands.execute('hv_plan', { project: f.project.name, env: 'staging', scope: 'teardown' });
     expect(result.ok).toBe(false);
@@ -406,7 +412,7 @@ describe('engine hv_plan command boundaries', () => {
   it.each([
     ['cloudrun', undefined], ['cloudrun', 'full'], ['cloudrun', 'infrastructure'],
     ['aws', 'full'], ['aws', 'infrastructure'],
-    ['railway', undefined], ['railway', 'backups'],
+    ['fixture-hosting', undefined], ['fixture-hosting', 'backups'],
   ] as const)('rejects teardown-only inputs for %s scope=%s', async (provider, scope) => {
     const f = fixture(provider);
     const result = await f.commands.execute('hv_plan', { project: f.project.name, env: 'staging',

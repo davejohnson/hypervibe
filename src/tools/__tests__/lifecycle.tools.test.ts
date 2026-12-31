@@ -17,7 +17,6 @@ import { ServiceRepository } from '../../adapters/db/repositories/service.reposi
 import { ConnectionRepository } from '../../adapters/db/repositories/connection.repository.js';
 import { ComponentRepository } from '../../adapters/db/repositories/component.repository.js';
 import { getSecretStore } from '../../adapters/secrets/secret-store.js';
-import { RailwayAdapter, type RailwayProjectDetails } from '../../adapters/providers/railway/railway.adapter.js';
 import { CloudRunAdapter } from '../../adapters/providers/gcp/cloudrun.adapter.js';
 import { CloudSqlAdapter } from '../../adapters/providers/gcp/cloudsql.adapter.js';
 import {
@@ -31,7 +30,6 @@ import {
 } from '../../test/sendgrid-plugin-fixture.js';
 import { GitHubAdapter } from '../../adapters/providers/github/github.adapter.js';
 import { AzurePostgresAdapter } from '../../adapters/providers/azure/azure-postgres.adapter.js';
-import type { ObservedService, ObservedState } from '../../domain/ports/observe.port.js';
 import { providerRegistry } from '../../domain/registry/provider.registry.js';
 import { adapterFactory } from '../../domain/services/adapter.factory.js';
 import { registerLifecycleTools } from '../lifecycle.tools.js';
@@ -44,7 +42,7 @@ providerRegistry.register({
   ...fixtureDatabaseProvider,
   metadata: {
     ...fixtureDatabaseProvider.metadata, name: 'fixture-database', displayName: 'Fixture database',
-    lifecycle: { databaseEngines: ['postgres'], databaseConnectivity: { compatibleHostingProviders: ['railway', 'fixture-hosting'] } },
+    lifecycle: { databaseEngines: ['postgres'], databaseConnectivity: { compatibleHostingProviders: ['cloudrun', 'fixture-hosting'] } },
     maturity: { lifecycle: { database: { status: 'ready-for-live' } } },
   },
   retainedCleanup: {
@@ -89,7 +87,7 @@ providerRegistry.register({
     name: 'fixture-cache', displayName: 'Fixture cache', category: 'cache',
     credentialsSchema: z.object({ projectId: z.string(), credentials: z.string() }),
     connectionAliases: ['cloudrun'],
-    lifecycle: { cacheEngines: ['redis'], cacheConnectivity: { compatibleHostingProviders: ['railway'] } },
+    lifecycle: { cacheEngines: ['redis'], cacheConnectivity: { compatibleHostingProviders: ['cloudrun', 'fixture-hosting'] } },
     maturity: { lifecycle: { cache: { status: 'ready-for-live', reason: 'Synthetic test provider.' } } },
   },
   factory: async credentials => { const adapter = new FixtureCacheAdapter(); await adapter.connect(credentials); return adapter; },
@@ -158,8 +156,8 @@ async function makeFullClient() {
 describe('replies the agent can act on without the user', () => {
   it('sends an apply of a plan that no longer exists back to planning', async () => {
     const { SpecStore } = await import('../../domain/spec/spec.store.js');
-    const project = new ProjectRepository().create({ name: 'gone-plan', defaultPlatform: 'railway' });
-    new SpecStore().replace(project, { version: 1, project: project.name, environments: { staging: { hosting: { provider: 'railway' }, services: { web: {} } } } });
+    const project = new ProjectRepository().create({ name: 'gone-plan', defaultPlatform: 'cloudrun' });
+    new SpecStore().replace(project, { version: 1, project: project.name, environments: { staging: { hosting: { provider: 'cloudrun' }, services: { web: {} } } } });
     const client = await makeFullClient();
     try {
       const result = await client.call('hv_apply', { project: project.name, planId: 'missing-plan' });
@@ -198,11 +196,11 @@ describe('replies the agent can act on without the user', () => {
 describe('hv_destroy', () => {
   it('reports retained volume drift in status even after volume intent is omitted', async () => {
     const { SpecStore } = await import('../../domain/spec/spec.store.js');
-    const project = new ProjectRepository().create({ name: 'volume-status', defaultPlatform: 'railway' });
-    new SpecStore().replace(project, { version: 1, project: project.name, environments: { staging: { hosting: { provider: 'railway' }, services: { web: {} } } } });
+    const project = new ProjectRepository().create({ name: 'volume-status', defaultPlatform: 'fixture-hosting' });
+    new SpecStore().replace(project, { version: 1, project: project.name, environments: { staging: { hosting: { provider: 'fixture-hosting' }, services: { web: {} } } } });
     new EnvironmentRepository().create({ projectId: project.id, name: 'staging', platformBindings: {
-      provider: 'railway', projectId: 'p', environmentId: 'e', services: { web: { serviceId: 's' } },
-      serviceVolumes: { web: { provider: 'railway', state: 'creating', target: { projectId: 'p', environmentId: 'e', serviceId: 's', mountPath: '/data' } } },
+      provider: 'fixture-hosting', projectId: 'p', environmentId: 'e', services: { web: { serviceId: 's' } },
+      serviceVolumes: { web: { provider: 'fixture-hosting', state: 'creating', target: { projectId: 'p', environmentId: 'e', serviceId: 's', mountPath: '/data' } } },
     } });
     vi.spyOn(adapterFactory, 'getProviderAdapter').mockResolvedValue({ success: false, error: 'synthetic connection unavailable' });
     const client = await makeFullClient();
@@ -360,7 +358,7 @@ describe('hv_inspect / hv_import', () => {
     const t = await makeClient();
 
     const retained = await t.call('hv_import', {
-      provider: 'railway',
+      provider: 'cloudsql',
       mode: 'retained-cleanup',
       project: 'app',
       env: 'production',
@@ -371,7 +369,7 @@ describe('hv_inspect / hv_import', () => {
     expect(retained.error.message).toContain('other import mode');
 
     const adopt = await t.call('hv_import', {
-      provider: 'railway',
+      provider: 'cloudsql',
       mode: 'adopt',
       name: 'provider-project',
       project: 'wrong-mode-project',
@@ -382,137 +380,17 @@ describe('hv_inspect / hv_import', () => {
     await t.close();
   });
 
-  const details: RailwayProjectDetails = {
-    id: 'rp-1',
-    name: 'demo-app',
-    environments: {
-      edges: [{ node: { id: 'env-prod', name: 'production' } }],
-    },
-    services: {
-      edges: [{
-        node: {
-          id: 'svc-web',
-          name: 'web',
-          repoTriggers: { pageInfo: { hasNextPage: false }, edges: [{ node: { id: 'trigger-prod', projectId: 'rp-1', serviceId: 'svc-web', environmentId: 'env-prod', repository: 'acme/demo-app', branch: 'main' } }] },
-          serviceInstances: {
-            edges: [{
-              node: {
-                environmentId: 'env-prod',
-                domains: {
-                  serviceDomains: [{ domain: 'web-production.up.railway.app' }],
-                  customDomains: [{ domain: 'demo-app.example.com' }],
-                },
-                startCommand: 'npm start',
-                healthcheckPath: undefined,
-                numReplicas: 1,
-                sleepApplication: false,
-              },
-            }],
-          },
-        },
-      }],
-    },
-    plugins: { edges: [] },
-  };
-
-  function createRailwayConnection(verified = false) {
-    const repository = new ConnectionRepository();
-    const connection = repository.create({
-      provider: 'railway',
-      credentialsEncrypted: getSecretStore().encryptObject({ apiToken: 'token' }),
-    });
-    return verified ? repository.updateStatus(connection.id, 'verified')! : connection;
-  }
-
-  function mockAdapter(projectDetails: RailwayProjectDetails = details) {
-    vi.spyOn(RailwayAdapter.prototype, 'connect').mockResolvedValue();
-    vi.spyOn(RailwayAdapter.prototype, 'disconnect').mockResolvedValue();
-    vi.spyOn(RailwayAdapter.prototype, 'listProjects').mockResolvedValue([{ id: projectDetails.id, name: projectDetails.name }]);
-    vi.spyOn(RailwayAdapter.prototype, 'getProjectDetails').mockResolvedValue(projectDetails);
-    vi.spyOn(RailwayAdapter.prototype, 'findProjectsByName').mockResolvedValue([{ id: projectDetails.id, name: projectDetails.name }]);
-    vi.spyOn(RailwayAdapter.prototype, 'getServiceVariables').mockResolvedValue({ DATABASE_URL: 'postgres://x' });
-  }
-
-  function railwayDatabaseProject(
-    projectId: string,
-    environmentIds: string[]
-  ): RailwayProjectDetails {
-    return {
-      id: projectId,
-      name: `${projectId}-app`,
-      environments: {
-        edges: environmentIds.map((environmentId) => ({
-          node: { id: environmentId, name: environmentId },
-        })),
-      },
-      services: {
-        edges: [{
-          node: {
-            id: 'railway-db-service',
-            name: 'primary-data',
-            repoTriggers: { edges: [] },
-            serviceInstances: {
-              edges: environmentIds.map((environmentId) => ({
-                node: {
-                  environmentId,
-                  domains: { serviceDomains: [], customDomains: [] },
-                  source: { image: 'postgres:17' },
-                },
-              })),
-            },
-          },
-        }],
-      },
-      plugins: { edges: [] },
-    };
-  }
-
-  function observedService(input: {
-    id: string;
-    name: string;
-    workloadKind?: ObservedService['workloadKind'];
-    url?: string;
-    startCommand?: string;
-    releaseCommand?: string;
-    healthCheckPath?: string;
-    cronSchedule?: string;
-    envVarKeys?: string[];
-    customDomains?: string[];
-    customDomainStatus?: ObservedService['customDomainStatus'];
-  }): ObservedService {
-    const envVarKeys = input.envVarKeys ?? [];
-    return {
-      name: input.name,
-      externalId: input.id,
-      workloadKind: input.workloadKind ?? 'web',
-      ...(input.url ? { url: input.url } : {}),
-      customDomains: input.customDomains ?? [],
-      ...(input.customDomainStatus ? { customDomainStatus: input.customDomainStatus } : {}),
-      config: {
-        ...(input.startCommand ? { startCommand: input.startCommand } : {}),
-        ...(input.releaseCommand ? { releaseCommand: input.releaseCommand } : {}),
-        ...(input.healthCheckPath ? { healthCheckPath: input.healthCheckPath } : {}),
-        ...(input.cronSchedule ? { cronSchedule: input.cronSchedule } : {}),
-        public: Boolean(input.url),
-      },
-      sourceState: 'disconnected',
-      envVarKeys,
-      envVarHashes: Object.fromEntries(envVarKeys.map((key) => [key, `hash:${key}`])),
-      status: 'running',
-    };
-  }
-
-  it('hv_inspect returns MISSING_CONNECTION when no Railway connection exists', async () => {
+  it('hv_inspect returns MISSING_CONNECTION when no Cloud Run connection exists', async () => {
     new ProjectRepository().create({
       name: 'inspect-app',
       gitRemoteUrl: 'https://github.com/davejohnson/inspect-app',
     });
     const t = await makeClient();
-    const result = await t.call('hv_inspect', { provider: 'railway', project: 'inspect-app' });
+    const result = await t.call('hv_inspect', { provider: 'cloudrun', project: 'inspect-app' });
     expect(result.ok).toBe(false);
     expect(result.error.code).toBe('MISSING_CONNECTION');
     expectActionableConnectionSetup(result.error.details.connectionSetup, {
-      provider: 'railway',
+      provider: 'cloudrun',
       project: 'inspect-app',
       scope: 'davejohnson/inspect-app',
     });
@@ -530,7 +408,6 @@ describe('hv_inspect / hv_import', () => {
     expect(result.data.providers).toEqual(expect.arrayContaining([
       expect.objectContaining({ provider: 'github', resources: expect.arrayContaining(['repository', 'ref']) }),
       expect.objectContaining({ provider: 'cloudflare', resources: expect.arrayContaining(['zone', 'dns']) }),
-      expect.objectContaining({ provider: 'railway', resources: expect.arrayContaining(['project', 'environment']) }),
       expect.objectContaining({
         provider: 'cloudsql',
         resources: expect.arrayContaining(['connection', 'database']),
@@ -558,24 +435,7 @@ describe('hv_inspect / hv_import', () => {
       expect(evidence).toMatchObject({status: 'live-unverified'});
       expect(evidence).not.toHaveProperty('liveEvidence');
     }
-    expect(result.data.providers.find((entry: { provider: string }) => entry.provider === 'railway'))
-      .toMatchObject({
-        maturity: {
-          lifecycle: {
-            hosting: { status: 'ready-for-live' },
-            database: { status: 'ready-for-live' },
-            cache: { status: 'ready-for-live' },
-            storage: { status: 'ready-for-live' },
-            queue: {
-              status: 'ready-for-live',
-              reason: expect.any(String),
-            },
-          },
-        },
-        lifecycle: expect.objectContaining({
-          queue: { backend: 'postgres', resources: 'application-managed' },
-        }),
-      });
+    expect(result.data.providers.find((entry: { provider: string }) => entry.provider === 'railway')).toBeUndefined();
     expect(result.data.providers.find((entry: { provider: string }) => entry.provider === 'fixture-cache'))
       .toMatchObject({
         maturity: {
@@ -584,7 +444,7 @@ describe('hv_inspect / hv_import', () => {
           },
         },
       });
-    expect(providerRegistry.namesFor('storage').sort()).toEqual(['azureblob', 'gcs', 'railway', 's3']);
+    expect(providerRegistry.namesFor('storage').sort()).toEqual(['azureblob', 'gcs', 's3']);
     for (const provider of providerRegistry.namesFor('hosting')) {
       expect(providerRegistry.get(provider)?.inspection?.resources, provider)
         .toContain('environment');
@@ -790,149 +650,6 @@ describe('hv_inspect / hv_import', () => {
     await t.close();
   });
 
-  it('hv_inspect selects the resource-specific component in mixed database/cache environments regardless of insertion order', async () => {
-    const project = new ProjectRepository().create({ name: 'mixed-datastore-inspection' });
-    const first = new EnvironmentRepository().create({
-      projectId: project.id,
-      name: 'database-first',
-      platformBindings: { provider: 'railway', projectId: 'app-1' },
-    });
-    const second = new EnvironmentRepository().create({
-      projectId: project.id,
-      name: 'cache-first',
-      platformBindings: { provider: 'railway', projectId: 'app-2' },
-    });
-    const components = new ComponentRepository();
-    const firstDatabase = components.create({
-      environmentId: first.id,
-      type: 'postgres',
-      externalId: 'db-first',
-      bindings: { provider: 'railway' },
-    });
-    const firstCache = components.create({
-      environmentId: first.id,
-      type: 'redis',
-      externalId: 'cache-second',
-      bindings: { provider: 'railway' },
-    });
-    const secondCache = components.create({
-      environmentId: second.id,
-      type: 'redis',
-      externalId: 'cache-first',
-      bindings: { provider: 'railway' },
-    });
-    const secondDatabase = components.create({
-      environmentId: second.id,
-      type: 'postgres',
-      externalId: 'db-second',
-      bindings: { provider: 'railway' },
-    });
-    const observeDatabase = vi.fn(async (_environment, component) => ({
-      provider: 'railway', engine: 'postgres', externalId: component.externalId,
-      providerScope: { projectId: 'project-1' }, status: 'running',
-    }));
-    const observeCache = vi.fn(async (_environment, component) => ({
-      provider: 'railway', engine: 'redis', externalId: component.externalId,
-      providerScope: { projectId: 'project-1' }, status: 'running',
-    }));
-    vi.spyOn(adapterFactory, 'getProviderAdapter').mockResolvedValue({
-      success: true,
-      adapter: {
-        name: 'railway',
-        observeDatabase,
-        observeCache,
-        disconnect: async () => {},
-      },
-    } as never);
-    const t = await makeClient();
-
-    await t.call('hv_inspect', {
-      provider: 'railway', project: project.name, env: first.name, resource: 'cache',
-    });
-    await t.call('hv_inspect', {
-      provider: 'railway', project: project.name, env: second.name, resource: 'database',
-    });
-
-    expect(observeCache).toHaveBeenCalledWith(first, expect.objectContaining({ id: firstCache.id }), expect.anything());
-    expect(observeDatabase).toHaveBeenCalledWith(second, expect.objectContaining({ id: secondDatabase.id }), expect.anything());
-    expect(observeCache).not.toHaveBeenCalledWith(first, expect.objectContaining({ id: firstDatabase.id }), expect.anything());
-    expect(observeDatabase).not.toHaveBeenCalledWith(second, expect.objectContaining({ id: secondCache.id }), expect.anything());
-    await t.close();
-  });
-
-  it.each([
-    ['database', 'databases', 'postgres', 'db-1'],
-    ['cache', 'caches', 'redis', 'cache-1'],
-  ] as const)('hv_inspect uses full environment observation for Railway %s inspection', async (
-    resource,
-    collection,
-    engine,
-    externalId
-  ) => {
-    const project = new ProjectRepository().create({ name: `railway-${resource}-inspection` });
-    const environment = new EnvironmentRepository().create({
-      projectId: project.id,
-      name: 'production',
-      platformBindings: {
-        provider: 'railway',
-        projectId: 'rp-1',
-        environmentId: 'env-prod',
-      },
-    });
-    new ComponentRepository().create({
-      environmentId: environment.id,
-      type: engine,
-      externalId,
-      bindings: { provider: 'railway', projectId: 'rp-1' },
-    });
-    const observedResource = {
-      provider: 'railway',
-      engine,
-      externalId,
-      providerScope: { projectId: 'rp-1', environmentId: 'env-prod' },
-      status: 'running',
-    };
-    const observe = vi.fn(async (): Promise<ObservedState> => ({
-      provider: 'railway',
-      observedAt: '2026-09-09T00:00:00.000Z',
-      projectExists: true,
-      projectId: 'rp-1',
-      environmentId: 'env-prod',
-      services: [],
-      databases: resource === 'database' ? [observedResource] : [],
-      caches: resource === 'cache' ? [observedResource] : [],
-      completeness: { databases: 'complete', caches: 'complete' },
-      partial: false,
-      warnings: [],
-    } as ObservedState));
-    vi.spyOn(adapterFactory, 'getProviderAdapter').mockResolvedValue({
-      success: true,
-      adapter: { name: 'railway', observe, disconnect: async () => {} },
-    } as never);
-    const t = await makeClient();
-
-    const result = await t.call('hv_inspect', {
-      provider: 'railway',
-      project: project.name,
-      env: environment.name,
-      resource,
-    });
-
-    expect(result.ok, JSON.stringify(result)).toBe(true);
-    expect(result.data).toMatchObject({
-      provider: 'railway',
-      mode: resource,
-      project: project.name,
-      environment: environment.name,
-      observed: {
-        [collection]: [expect.objectContaining({ externalId })],
-        completeness: 'complete',
-      },
-    });
-    expect(observe).toHaveBeenCalledWith(environment, { databaseEnvAliases: {} });
-    await t.close();
-  });
-
   it('hv_import confirmation-gates one exact scoped retained database cleanup identity', async () => {
     const project = new ProjectRepository().create({ name: 'retained-database-app' });
     const environment = new EnvironmentRepository().create({
@@ -1004,126 +721,6 @@ describe('hv_inspect / hv_import', () => {
       externalId: null,
       bindings: { provisioningIncomplete: true },
     });
-    await t.close();
-  });
-
-  it('hv_import retains the Railway database instance in the selected local environment scope', async () => {
-    const project = new ProjectRepository().create({ name: 'railway-retained-db-app' });
-    const environment = new EnvironmentRepository().create({
-      projectId: project.id,
-      name: 'staging',
-      platformBindings: {
-        provider: 'railway',
-        projectId: 'railway-project',
-        environmentId: 'railway-staging',
-      },
-    });
-    createRailwayConnection(true);
-    mockAdapter(railwayDatabaseProject('railway-project', [
-      'railway-production',
-      'railway-staging',
-    ]));
-    const t = await makeClient();
-
-    const result = await t.call('hv_import', {
-      provider: 'railway',
-      mode: 'retained-database-cleanup',
-      project: project.name,
-      env: environment.name,
-      id: 'railway-db-service',
-      confirm: true,
-    });
-
-    expect(result.ok).toBe(true);
-    expect(new EnvironmentRepository().findById(environment.id)!.platformBindings.previousDatabase)
-      .toEqual({
-        provider: 'railway',
-        externalId: 'railway-db-service',
-        engine: 'postgres',
-        name: 'primary-data',
-        resourceKind: 'service',
-        providerScope: {
-          projectId: 'railway-project',
-          environmentId: 'railway-staging',
-        },
-      });
-    await t.close();
-  });
-
-  it('hv_import preserves a unique retained Railway database scope after the hosting binding moved', async () => {
-    const project = new ProjectRepository().create({ name: 'railway-moved-db-app' });
-    const environment = new EnvironmentRepository().create({
-      projectId: project.id,
-      name: 'production',
-      platformBindings: {
-        provider: 'railway',
-        projectId: 'current-project',
-        environmentId: 'current-environment',
-      },
-    });
-    createRailwayConnection(true);
-    mockAdapter(railwayDatabaseProject('retained-project', ['retained-environment']));
-    const t = await makeClient();
-
-    const result = await t.call('hv_import', {
-      provider: 'railway',
-      mode: 'retained-database-cleanup',
-      project: project.name,
-      env: environment.name,
-      id: 'railway-db-service',
-      confirm: true,
-    });
-
-    expect(result.ok).toBe(true);
-    expect(new EnvironmentRepository().findById(environment.id)!.platformBindings.previousDatabase)
-      .toMatchObject({
-        externalId: 'railway-db-service',
-        resourceKind: 'service',
-        providerScope: {
-          projectId: 'retained-project',
-          environmentId: 'retained-environment',
-        },
-      });
-    await t.close();
-  });
-
-  it('hv_import refuses a truncated Railway database inventory', async () => {
-    const project = new ProjectRepository().create({ name: 'railway-truncated-db-app' });
-    const environment = new EnvironmentRepository().create({
-      projectId: project.id,
-      name: 'production',
-      platformBindings: {
-        provider: 'railway',
-        projectId: 'railway-project-0',
-        environmentId: 'railway-environment-0',
-      },
-    });
-    createRailwayConnection(true);
-    mockAdapter(railwayDatabaseProject('railway-project-0', ['railway-environment-0']));
-    const projects = Array.from({ length: 26 }, (_, index) => ({
-      id: `railway-project-${index}`,
-      name: `railway-project-${index}`,
-    }));
-    vi.mocked(RailwayAdapter.prototype.listProjects).mockResolvedValue(projects);
-    vi.mocked(RailwayAdapter.prototype.getProjectDetails).mockImplementation(async (projectId) => (
-      railwayDatabaseProject(projectId, [`railway-environment-${projectId.split('-').at(-1)}`])
-    ));
-    const t = await makeClient();
-
-    const result = await t.call('hv_import', {
-      provider: 'railway',
-      mode: 'retained-database-cleanup',
-      project: project.name,
-      env: environment.name,
-      id: 'railway-db-service',
-      confirm: true,
-    });
-
-    expect(result.ok).toBe(false);
-    expect(result.error).toMatchObject({ code: 'PROVIDER_ERROR' });
-    expect(result.error.message).toContain('incomplete database inventory');
-    expect(new EnvironmentRepository().findById(environment.id)!.platformBindings.previousDatabase)
-      .toBeUndefined();
     await t.close();
   });
 
@@ -1786,7 +1383,7 @@ describe('hv_inspect / hv_import', () => {
     expect(missingProvider.hint).toContain('provider, project, and env');
 
     const untypedSelector = await t.call('hv_inspect', {
-      provider: 'railway',
+      provider: 'cloudrun',
       project: project.name,
       env: 'staging',
       id: 'provider-id',
@@ -1797,7 +1394,7 @@ describe('hv_inspect / hv_import', () => {
     expect(untypedSelector.hint).toContain('provider, project, and env');
 
     const ignoredDatabaseRegion = await t.call('hv_inspect', {
-      provider: 'railway',
+      provider: 'azure-postgres',
       project: project.name,
       env: 'staging',
       resource: 'database',
@@ -1810,7 +1407,7 @@ describe('hv_inspect / hv_import', () => {
       suggestedCall: {
         command: 'hv_inspect',
         input: {
-          provider: 'railway',
+          provider: 'azure-postgres',
           project: project.name,
           env: 'staging',
           resource: 'database',
@@ -1828,7 +1425,7 @@ describe('hv_inspect / hv_import', () => {
     expect(mixedModes.error.code).toBe('VALIDATION');
 
     const connectionWithEnv = await t.call('hv_inspect', {
-      provider: 'railway',
+      provider: 'cloudrun',
       project: project.name,
       env: 'staging',
       resource: 'connection',
@@ -1837,66 +1434,6 @@ describe('hv_inspect / hv_import', () => {
     expect(connectionWithEnv.error.code).toBe('VALIDATION');
     expect(connectionWithEnv.error.details.invalid).toEqual(['env']);
 
-    await t.close();
-  });
-
-  it('hv_inspect exposes bounded provider domain verification for a selected environment', async () => {
-    const project = new ProjectRepository().create({ name: 'inspect-domain-app' });
-    new EnvironmentRepository().create({
-      projectId: project.id,
-      name: 'production',
-      platformBindings: { provider: 'railway', projectId: 'rp-1', environmentId: 'env-prod' },
-    });
-    createRailwayConnection(true);
-    vi.spyOn(RailwayAdapter.prototype, 'connect').mockResolvedValue();
-    vi.spyOn(RailwayAdapter.prototype, 'disconnect').mockResolvedValue();
-    vi.spyOn(RailwayAdapter.prototype, 'observe').mockResolvedValue({
-      provider: 'railway',
-      observedAt: '2026-08-07T00:00:00.000Z',
-      projectExists: true,
-      projectId: 'rp-1',
-      environmentId: 'env-prod',
-      services: [observedService({
-        id: 'svc-web',
-        name: 'web',
-        url: 'https://web-production.up.railway.app',
-        customDomains: ['example.com'],
-        customDomainStatus: {
-          'example.com': {
-            providerVerified: false,
-            dnsConfigured: false,
-            dnsRecords: [{
-              name: '_railway-verify',
-              type: 'TXT',
-              value: 'railway-verify=public-token',
-              purpose: 'verification',
-            }],
-          },
-        },
-      })],
-      databases: [],
-      partial: false,
-      warnings: [],
-    });
-    const t = await makeClient();
-
-    const result = await t.call('hv_inspect', {
-      provider: 'railway',
-      project: project.name,
-      env: 'production',
-    });
-
-    expect(result.ok).toBe(true);
-    expect(result.data.observed.services[0]).toMatchObject({
-      customDomains: ['example.com'],
-      customDomainStatus: {
-        'example.com': {
-          providerVerified: false,
-          dnsConfigured: false,
-          dnsRecords: [expect.objectContaining({ type: 'TXT', purpose: 'verification' })],
-        },
-      },
-    });
     await t.close();
   });
 
@@ -1929,68 +1466,6 @@ describe('hv_inspect / hv_import', () => {
       observation: 'present',
       ref: { name: 'refs/heads/hypervibe/github-infrastructure', sha: 'abc123' },
     });
-    await t.close();
-  });
-
-  it('hv_import reports Railway project adoption as unsupported without opening a provider connection', async () => {
-    const t = await makeClient();
-    const result = await t.call('hv_import', { provider: 'railway', name: 'demo-app' });
-    expect(result.ok).toBe(false);
-    expect(result.error.code).toBe('UNSUPPORTED');
-    expect(result.hint).toContain('hv_inspect');
-    expect(result.next).toContain('hv_inspect');
-    await t.close();
-  });
-
-  it('hv_inspect lists importable Railway projects when no name is given', async () => {
-    createRailwayConnection(true);
-    mockAdapter();
-    const t = await makeClient();
-
-    const result = await t.call('hv_inspect', { provider: 'railway' });
-    expect(result.ok).toBe(true);
-    expect(result.data.projects).toEqual([
-      { id: 'rp-1', name: 'demo-app', railwayId: 'rp-1', environmentCount: 1, serviceCount: 1 },
-    ]);
-    await t.close();
-  });
-
-  it('hv_inspect returns raw inspection data with auto-detected mappings without writing local state', async () => {
-    createRailwayConnection(true);
-    mockAdapter();
-    const t = await makeClient();
-
-    const result = await t.call('hv_inspect', { provider: 'railway', name: 'demo-app' });
-    expect(result.ok).toBe(true);
-    expect(result.data.inspected).toBe(true);
-    expect(result.data.imported).toBe(false);
-    expect(result.data.autoDetected).toEqual({ production: 'production' });
-    expect(result.data.needsMapping).toEqual([]);
-    expect(result.data.envVarNames).toEqual(['DATABASE_URL']);
-    expect(result.data.components).toEqual([]);
-    expect(new ProjectRepository().findByName('demo-app')).toBeNull();
-    await t.close();
-  });
-
-  it('hv_inspect does not guess when multiple Railway projects share an import name', async () => {
-    createRailwayConnection(true);
-    mockAdapter();
-    vi.spyOn(RailwayAdapter.prototype, 'findProjectsByName').mockResolvedValue([
-      { id: 'rp-1', name: 'demo-app' },
-      { id: 'rp-2', name: 'demo-app' },
-    ]);
-    const t = await makeClient();
-
-    const result = await t.call('hv_inspect', { provider: 'railway', name: 'demo-app' });
-
-    expect(result.ok).toBe(false);
-    expect(result.error.code).toBe('VALIDATION');
-    expect(result.error.message).toContain('Multiple Railway resources matched');
-    expect(result.error.details.projects).toEqual([
-      { name: 'demo-app', id: 'rp-1' },
-      { name: 'demo-app', id: 'rp-2' },
-    ]);
-    expect(result.hint).toContain('id');
     await t.close();
   });
 

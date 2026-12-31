@@ -248,8 +248,8 @@ export function requiredConnectionChecklist(ctx: CommandContext, spec: ProjectSp
         requiredCredentialKeys,
         missingCredentialKeys: verified ? ['packageReadToken'] : requiredCredentialKeys,
         guidance: keyOnly
-          ? 'Railway needs one pasted GitHub key (read:packages) to pull the app’s private image. Add it to the saved GitHub connection.'
-          : 'Sign in to GitHub with hv_connections provider="github" action="connect". Railway then needs one pasted GitHub key (read:packages) to pull the app’s private image.',
+          ? 'This workflow needs one pasted GitHub key (read:packages) to read private GitHub Packages. Add it to the saved GitHub connection.'
+          : 'Sign in to GitHub with hv_connections provider="github" action="connect". This workflow also needs one pasted GitHub key (read:packages) to read private GitHub Packages.',
         // Sign in first. The key then goes on the connection that holds GitHub access (no scope for the sign-in).
         connectionAction: keyOnly
           ? { ...actionContext, action: 'describe', ...(setup.scope ? { scope: setup.scope } : {}), role: 'packageReadToken' }

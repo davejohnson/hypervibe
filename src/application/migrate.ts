@@ -3,7 +3,8 @@ import { resolveGitHeadCommitSha } from '../lib/git-remote.js';
 import { repositorySourceArchive } from './repository-source.js';
 import { getDb } from '../adapters/db/sqlite.adapter.js';
 import { checkoutPreview } from '../lib/workspace-context.js';
-import { declaresSharedCloudSql } from '../domain/services/infrastructure-engine-selection.js';
+import { declaresSharedCloudSql, isEngineManaged } from '../domain/services/infrastructure-engine-selection.js';
+import { isExternallyUsableDatabaseUrl } from '../domain/services/database-ops.service.js';
 import { chooseCloudSqlVersion, newCloudSqlSettings, sharedServerOldestMajor, unrecordedCloudSqlMajor } from '../domain/spec/database-defaults.js';
 import { browserApprovedRunActions } from './browser-approved-run.js';
 import { acquireMigrationTargetLease, type MigrationTargetLease } from '../adapters/db/migration-target-lease.js';
@@ -36,7 +37,7 @@ import { desiredDomainServiceName } from '../domain/services/domain-attach-polic
 import { observeDomainTarget } from '../domain/services/domain-target.service.js';
 import { migrationDatabaseBindingConflict } from './migration-database-binding.js';
 import { readHostingEnvVars } from '../domain/services/hosting-env.service.js';
-import { bucketSummaries, compareMigrationBucket, hasVerifiedBuckets, missingDeployedBucket, prepareMigrationBuckets, selectMigrationBuckets } from './migration-storage.js';
+import { bucketSummaries, compareMigrationBucket, hasVerifiedBuckets, missingDeployedBucket, prepareMigrationBuckets, selectMigrationBuckets, unsupportedMigrationBucketSource } from './migration-storage.js';
 import { launchEnvironment, type LaunchResult } from './launch.js';
 import {
   ENGINE_DATABASE_URL_KEY,
@@ -371,6 +372,43 @@ export async function migrateEnvironment(ctx: CommandContext, params: MigratePar
 type MigrationRunParams = MigrateParams & { warnings: string[] };
 const settingsOnlyInputs = new Set(['project', 'from', 'to', 'sourceDirectory', 'warnings', 'importSecrets']);
 
+/** Rejects local loopback or Unix-socket proxy URLs that cannot be reached from a remote Cloud Run transfer job. */
+function isRemoteTransferDatabaseUrl(url: string): boolean {
+  if (!isExternallyUsableDatabaseUrl(url)) return false;
+  try {
+    const parsed = new URL(url);
+    const hostname = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
+    if (hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '::1') return false;
+    const socketHost = parsed.searchParams.get('host');
+    if (socketHost && socketHost.startsWith('/')) return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function reconcilePendingTransferCleanup(
+  scope: { token: () => Promise<string>; gcpProjectId: string; region: string },
+  pendingTransfer: NonNullable<ReturnType<MigrationTargetLease['pending']>>,
+  targetName: string,
+  lease: MigrationTargetLease
+): Promise<MigrateResult | null> {
+  const wait = transferSettleMinutes(pendingTransfer);
+  // A copy job that is not there yet may still appear while its creation is in flight: its record is kept until that time has passed.
+  const inFlight = !pendingTransfer.jobUid && wait > 0;
+  // Finishing a copy job's cleanup removes only what carries that transfer's own mark and has ended or never ran, so any run may do it.
+  const cleared = (!inFlight && await verifyTransferResourcesAbsent(scope, pendingTransfer))
+    || await recoverTerminalTransferResources(scope, pendingTransfer);
+  if (!cleared && wait > 0) {
+    return { status: 'blocked', message: `The previous transfer into ${targetName} (job ${pendingTransfer.jobId}) was interrupted and may still be settling. Try again in ${wait} minute${wait === 1 ? '' : 's'}; what it left is then removed first. Nothing new was started.` };
+  }
+  if (!cleared) {
+    return { status: 'blocked', message: `Cleanup of the previous transfer into ${targetName} is unverified for job ${pendingTransfer.jobId}. A reviewed refresh can finish cleanup once its recorded execution is terminal. No replacement copy was started.` };
+  }
+  lease.record(null);
+  return null;
+}
+
 async function runMigration(ctx: CommandContext, params: MigrationRunParams, lease: MigrationTargetLease,
   suppliedPlan = params.planId ? new ConvergeExecutor().loadPlan(params.planId) : undefined,
   finalPause?: { domain: string; web: string; fingerprint: string; resources: string; check: () => Promise<MigrateResult | undefined> }): Promise<MigrateResult> {
@@ -381,10 +419,25 @@ async function runMigration(ctx: CommandContext, params: MigrationRunParams, lea
   const { specResult } = source;
   const { sourceEnvironment } = source;
   const sourceSpec = specResult.spec.environments[params.from]!;
-  if (sourceSpec.hosting.provider === 'railway' || sourceSpec.database?.provider === 'railway') {
-    return { status: 'blocked', message: `Migration from Railway environment "${params.from}" is no longer supported; Railway support is being removed from Hypervibe.` };
-  }
   const declaredTarget = specResult.spec.environments[params.to];
+  if (sourceSpec.hosting.provider === 'railway' || sourceSpec.database?.provider === 'railway') {
+    const pendingTransfer = lease.pending();
+    if (pendingTransfer && params.copyOnly !== 'preview' && declaredTarget?.hosting.provider === 'cloudrun') {
+      const cleanupContext = await resolveEngineContext(ctx, params.project, specResult.spec, params.to);
+      if ('blocked' in cleanupContext) {
+        return { status: 'blocked', message: `Previous Railway transfer into ${params.to} (job ${pendingTransfer.jobId}) still has pending cleanup, but Google Cloud access failed: ${cleanupContext.blocked}` };
+      }
+      const cleanupScope = {
+        token: () => cleanupContext.adapter.engineAccessToken(),
+        gcpProjectId: cleanupContext.gcpProjectId,
+        region: cleanupContext.region,
+      };
+      const pendingBlock = await reconcilePendingTransferCleanup(cleanupScope, pendingTransfer, params.to, lease);
+      if (pendingBlock) return pendingBlock;
+      return { status: 'blocked', message: `Cleaned up the interrupted transfer resources for ${params.to} (job ${pendingTransfer.jobId}). Migration from Railway environment "${params.from}" is no longer supported; Railway support has been removed from Hypervibe.` };
+    }
+    return { status: 'blocked', message: `Migration from Railway environment "${params.from}" is no longer supported; Railway support has been removed from Hypervibe.` };
+  }
   const migrationMode = cloudEngineFor(specResult.spec, params.to)?.migration;
   if (declaredTarget && params.verifyOnly && migrationMode !== 'full') {
     return { status: 'blocked', message: 'Data comparisons are available only for copies made to Google Cloud.' };
@@ -443,6 +496,13 @@ async function runMigration(ctx: CommandContext, params: MigrationRunParams, lea
     ctx.repos.environments.findByProjectAndName(params.project.id, params.to) ?? undefined);
   const initialConflict = bindingConflict();
   if (initialConflict) return { status: 'blocked', message: initialConflict };
+  if (params.cutover && isEngineManaged(sourceSpec)) {
+    return { status: 'blocked', message: `Guided cutover is not available when the source environment "${params.from}" is managed by the OpenTofu engine (${sourceSpec.hosting.provider}). Plan each environment separately or use domain handoff instead.` };
+  }
+  if (migrationMode !== 'settings') {
+    const unsupportedBucket = unsupportedMigrationBucketSource(sourceSpec);
+    if (unsupportedBucket) return { status: 'blocked', message: unsupportedBucket };
+  }
 
 
   const reviewSetup = (change: string, propose: () => { patch: unknown; message: string } | { blocked: string }): MigrateResult => {
@@ -557,6 +617,9 @@ async function runMigration(ctx: CommandContext, params: MigrationRunParams, lea
   if (sourceSpec.database && targetSpec.database?.provider !== 'cloudsql') {
     return { status: 'blocked', message: 'The source database needs a matching Cloud SQL database in the target environment.' };
   }
+  if (!params.verifyOnly && sourceSpec.database?.provider === 'cloudsql') {
+    return { status: 'blocked', message: `Guided remote database transfer from Cloud SQL source "${params.from}" is not supported because Cloud SQL connections use a local Unix socket proxy that remote transfer jobs cannot reach. Export and import a backup instead.` };
+  }
   const selected = selectMigrationBuckets(sourceSpec, targetSpec, sourceEnvironment, context.gcpProjectId, params.to);
   if (!selected.buckets) return { status: 'blocked', message: selected.blocked };
   const buckets = selected.buckets;
@@ -567,19 +630,8 @@ async function runMigration(ctx: CommandContext, params: MigrationRunParams, lea
   // 3. Review runtime-secret names. Containers are prepared through the engine before values move.
   let pendingSecretValues: Record<string, string> | undefined;
   if (pendingTransfer && params.copyOnly !== 'preview') {
-    const wait = transferSettleMinutes(pendingTransfer);
-    // A copy job that is not there yet may still appear while its creation is in flight: its record is kept until that time has passed.
-    const inFlight = !pendingTransfer.jobUid && wait > 0;
-    // Finishing a copy job's cleanup removes only what carries that transfer's own mark and has ended or never ran, so any run may do it.
-    const cleared = (!inFlight && await verifyTransferResourcesAbsent(scope, pendingTransfer))
-      || await recoverTerminalTransferResources(scope, pendingTransfer);
-    if (!cleared && wait > 0) {
-      return { status: 'blocked', message: `The previous transfer into ${params.to} (job ${pendingTransfer.jobId}) was interrupted and may still be settling. Try again in ${wait} minute${wait === 1 ? '' : 's'}; what it left is then removed first. Nothing new was started.` };
-    }
-    if (!cleared) {
-      return { status: 'blocked', message: `Cleanup of the previous transfer into ${params.to} is unverified for job ${pendingTransfer.jobId}. A reviewed refresh can finish cleanup once its recorded execution is terminal. No replacement copy was started.` };
-    }
-    lease.record(null);
+    const pendingBlock = await reconcilePendingTransferCleanup(scope, pendingTransfer, params.to, lease);
+    if (pendingBlock) return pendingBlock;
   }
   const environment = () => ctx.repos.environments.findById(context.environment.id) ?? context.environment;
   const migration = () => {
@@ -915,11 +967,19 @@ async function runMigration(ctx: CommandContext, params: MigrationRunParams, lea
       const target = await transferDatabaseTarget(transfer, params.to, gcpDatabaseLocation(context.gcpProjectId, expected.platformBindings.engine as EngineBinding));
       if (!target) return { status: 'blocked', message: 'The target database is not ready yet. Run hv_migrate again.' };
       if (superseded()) return supersededResult;
-      const result = await sourceAccess.lease.withConnection((sourceUrl) => runTransferJob<DatabaseTransferResult>(transfer, {
-        purpose: 'database', image: postgresToolsImage(major), script: databaseTransferScript(), env: {},
-        sourceSecrets: { SOURCE_DATABASE_URL: sourceUrl },
-        ...target, timeoutSeconds: 3600,
-      }));
+      const result = await sourceAccess.lease.withConnection((sourceUrl) => {
+        if (!isRemoteTransferDatabaseUrl(sourceUrl)) {
+          return Promise.resolve<DatabaseTransferResult>({
+            ok: false,
+            error: `Source database connection for "${params.from}" uses a local address or Unix socket that remote transfer jobs cannot reach.`,
+          });
+        }
+        return runTransferJob<DatabaseTransferResult>(transfer, {
+          purpose: 'database', image: postgresToolsImage(major), script: databaseTransferScript(), env: {},
+          sourceSecrets: { SOURCE_DATABASE_URL: sourceUrl },
+          ...target, timeoutSeconds: 3600,
+        });
+      });
       if (!result.ok) return { status: 'blocked', message: result.error ?? 'The database copy failed.' };
       const checked = checkedCopy(result.source, result.target, result.restoreWarnings);
       if ('blocked' in checked) return { status: 'blocked', message: checked.blocked, details: checked.details };
@@ -1184,10 +1244,18 @@ async function verifyMigratedCopy(params: {
     if (!access.ok) return { status: 'blocked', message: `Could not open the source database: ${access.error}` };
     let checked: DatabaseTransferResult;
     try {
-      checked = await access.lease.withConnection((sourceUrl) => runTransferJob<DatabaseTransferResult>(transfer, {
-        purpose: 'database', image: postgresToolsImage(params.targetMajor), script: databaseManifestScript(), env: {}, sourceSecrets: { SOURCE_DATABASE_URL: sourceUrl },
-        ...target, timeoutSeconds: 1800,
-      }));
+      checked = await access.lease.withConnection((sourceUrl) => {
+        if (!isRemoteTransferDatabaseUrl(sourceUrl)) {
+          return Promise.resolve<DatabaseTransferResult>({
+            ok: false,
+            error: `Source database connection for "${params.sourceEnvironment.name}" uses a local address or Unix socket that remote transfer jobs cannot reach.`,
+          });
+        }
+        return runTransferJob<DatabaseTransferResult>(transfer, {
+          purpose: 'database', image: postgresToolsImage(params.targetMajor), script: databaseManifestScript(), env: {}, sourceSecrets: { SOURCE_DATABASE_URL: sourceUrl },
+          ...target, timeoutSeconds: 1800,
+        });
+      });
     } finally {
       await access.lease.release().catch(() => undefined);
     }

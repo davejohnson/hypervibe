@@ -84,9 +84,8 @@ const rules: Rule[] = [
   },
   {
     name: 'railway-dependency',
-    why: 'Railway is frozen. Nothing outside its own folder may take a new dependency on it.',
-    violates: ({ file, target, external }) => !external && target.startsWith('src/adapters/providers/railway/')
-      && !file.startsWith('src/adapters/providers/railway/'),
+    why: 'Railway has been removed from Hypervibe. Core src/ must never import a Railway adapter.',
+    violates: ({ target, external }) => !external && target.startsWith('src/adapters/providers/railway'),
   },
   {
     name: 'core-imports-appstoreconnect',

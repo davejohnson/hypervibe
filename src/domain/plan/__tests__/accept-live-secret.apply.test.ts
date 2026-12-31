@@ -1,9 +1,9 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, beforeAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { registerImperativeFixtureProvider, unregisterImperativeFixtureProvider } from '../../../test/imperative-fixture-provider.js';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import { initializeDatabase, SqliteAdapter } from '../../../adapters/db/sqlite.adapter.js';
-import '../../../adapters/providers/railway/railway.adapter.js';
 import { ProjectRepository } from '../../../adapters/db/repositories/project.repository.js';
 import { EnvironmentRepository } from '../../../adapters/db/repositories/environment.repository.js';
 import { ServiceRepository } from '../../../adapters/db/repositories/service.repository.js';
@@ -18,6 +18,9 @@ import { createToolContext } from '../../../application/context.js';
 import { executePlanApply } from '../../../application/apply-plan.js';
 import { PlanService } from '../plan.service.js';
 
+beforeAll(() => { registerImperativeFixtureProvider('fixture-imperative'); });
+afterAll(() => { unregisterImperativeFixtureProvider('fixture-imperative'); });
+
 const KEY = 'OWNER_API_KEY';
 const SERVICES = ['web', 'worker'];
 const OWNER_VALUE = 'value-the-owner-set-on-the-provider';
@@ -30,7 +33,7 @@ describe('accepting a delegated secret value that is already live', () => {
 
   function observed(): ObservedState {
     return {
-      provider: 'railway', observedAt: new Date().toISOString(), projectExists: true,
+      provider: 'fixture-imperative', observedAt: new Date().toISOString(), projectExists: true,
       projectId: 'rail-project', environmentId: 'rail-environment',
       services: SERVICES.map((name) => ({
         name, externalId: `rail-${name}`, workloadKind: name === 'worker' ? 'worker' as const : 'web' as const,
@@ -48,22 +51,22 @@ describe('accepting a delegated secret value that is already live', () => {
     SqliteAdapter.resetInstance();
     initializeDatabase(path.join(tempDir, 'hypervibe.db'));
     live = new Map(SERVICES.map((name) => [name, OWNER_VALUE]));
-    project = new ProjectRepository().create({ name: 'accept-live-app', defaultPlatform: 'railway' });
+    project = new ProjectRepository().create({ name: 'accept-live-app', defaultPlatform: 'fixture-imperative' });
     new SpecStore().replace(project, {
       version: 1, project: project.name,
       secrets: { [KEY]: { principal: 'github:owner', environments: ['production'] } },
-      environments: { production: { hosting: { provider: 'railway' }, services: { web: {}, worker: { workloadKind: 'worker' } } } },
+      environments: { production: { hosting: { provider: 'fixture-imperative' }, services: { web: {}, worker: { workloadKind: 'worker' } } } },
     });
     new EnvironmentRepository().create({ projectId: project.id, name: 'production', platformBindings: {
-      provider: 'railway', projectId: 'rail-project', environmentId: 'rail-environment',
+      provider: 'fixture-imperative', projectId: 'rail-project', environmentId: 'rail-environment',
       services: { web: { serviceId: 'rail-web' }, worker: { serviceId: 'rail-worker' } },
     } });
     for (const name of SERVICES) new ServiceRepository().create({ projectId: project.id, name, buildConfig: { workloadKind: name === 'worker' ? 'worker' : 'web' }, envVarSpec: {} });
-    const connection = new ConnectionRepository().create({ provider: 'railway', credentialsEncrypted: getSecretStore().encryptObject({ apiToken: 'railway-account-token' }) });
+    const connection = new ConnectionRepository().create({ provider: 'fixture-imperative', credentialsEncrypted: getSecretStore().encryptObject({ apiToken: 'railway-account-token' }) });
     new ConnectionRepository().updateStatus(connection.id, 'verified');
     setEnvVars = vi.fn(async () => ({ success: true, message: 'synced' }));
     const adapter = {
-      name: 'railway',
+      name: 'fixture-imperative',
       capabilities: { supportedBuilders: ['nixpacks'], supportedComponents: [], supportsAutoWiring: true, supportsHealthChecks: true,
         supportsCronSchedule: true, supportsReleaseCommand: false, supportsMultiEnvironment: true, managedTls: true, supportsAutoScaling: true, supportsObserve: true },
       connect: async () => {}, verify: async () => ({ success: true }),

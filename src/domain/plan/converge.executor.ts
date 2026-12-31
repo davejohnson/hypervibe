@@ -321,7 +321,6 @@ export const planRunDocumentSchema = z.object({
     envVarsEncrypted: z.string().optional(),
     delegatedSecretKeys: z.array(z.string()).optional(),
     delegatedSecretVarsEncrypted: z.string().optional(),
-    recaptchaRuntimePairEncrypted: z.string().min(1).optional(),
   }).passthrough().optional(),
 }).passthrough().superRefine((document, ctx) => {
   if (document.scope === 'database-import') {
@@ -340,12 +339,6 @@ export const planRunDocumentSchema = z.object({
   if (document.postgresArchiveEncrypted !== undefined || document.actions.some(action =>
     action.id.startsWith('database-import:') || action.metadata?.operation === 'postgresArchiveImport')) {
     ctx.addIssue({ code: 'custom', message: 'Database imports need a separate review.' });
-  }
-  const recaptchaRuntime = document.overrides?.recaptchaRuntimePairEncrypted;
-  const markedPair = document.actions.filter(action => action.metadata?.privatePairSource === 'recaptcha');
-  if ((recaptchaRuntime || markedPair.length) && (document.scope !== 'secrets' || !recaptchaRuntime || document.overrides?.delegatedSecretVarsEncrypted
-    || ![1, 2].includes(markedPair.length) || document.actions.length !== markedPair.length)) {
-    ctx.addIssue({ code: 'custom', message: 'Private reCAPTCHA installation requires exactly the reviewed Railway settings and encrypted values.' });
   }
 
   if (document.scope === 'pause-autodeploy' || document.actions.some(action => action.metadata?.operation === PROVIDER_NATIVE_AUTO_DEPLOY_OPERATION)) {
@@ -693,8 +686,8 @@ export const planRunDocumentSchema = z.object({
     if (!keys.length || new Set(keys).size !== keys.length || document.actions.length !== keys.length
       || new Set(document.actions.map(action => action.resource.name)).size !== keys.length
       || document.actions.some(action => !isScopedSecretAction(action) || !keys.includes(action.resource.name))
-      || !document.observedFingerprint || !document.overrides || !(document.overrides.delegatedSecretVarsEncrypted || recaptchaRuntime)
-      || Object.keys(document.overrides).some(key => !['delegatedSecretKeys', 'delegatedSecretVarsEncrypted', 'recaptchaRuntimePairEncrypted'].includes(key))
+      || !document.observedFingerprint || !document.overrides || !document.overrides.delegatedSecretVarsEncrypted
+      || Object.keys(document.overrides).some(key => !['delegatedSecretKeys', 'delegatedSecretVarsEncrypted'].includes(key))
       || document.sourceCommitSha || document.integrationFingerprints || document.lockEnvironmentIds?.length || document.inputRequired?.length) {
       ctx.addIssue({ code: 'custom', message: 'Secret-only plans require exact selected delegated keys, encrypted input, verified bound targets and no other actions or deployment inputs.' });
     }

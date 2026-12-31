@@ -5,7 +5,7 @@ defines the shared product target and acceptance for GCP, AWS and Azure; this
 reference does not claim that its GCP routing is implemented on the other clouds.
 
 Cloud hosting has one infrastructure path. `hosting.provider` values `cloudrun`,
-`aws` and `azure` always use the managed OpenTofu engine; Railway never does.
+`aws` and `azure` always use the managed OpenTofu engine.
 There is no engine setting: an older spec's `hosting.engine` is dropped on read. Unsupported capabilities stop with
 an explicit blocker; they never select the removed handwritten lifecycle.
 
@@ -28,7 +28,6 @@ an explicit blocker; they never select the removed handwritten lifecycle.
 - Hypervibe owns sign-in, short-lived tokens and credential values, image builds
   and releases, logs, health, SQL and object transfers. These operations verify
   existing infrastructure; they cannot create missing prerequisites.
-- Existing Railway lifecycle remains available.
 
 ## Authorization and routing
 

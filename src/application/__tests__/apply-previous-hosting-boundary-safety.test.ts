@@ -1,4 +1,5 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, beforeAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { registerImperativeFixtureProvider, unregisterImperativeFixtureProvider } from '../../test/imperative-fixture-provider.js';
 import { mkdtempSync, rmSync } from 'fs';
 import { tmpdir } from 'os';
 import path from 'path';
@@ -14,6 +15,9 @@ import type { Environment } from '../../domain/entities/environment.entity.js';
 import type { PlanAction } from '../../domain/plan/plan.types.js';
 import { providerRegistry, standardDatabaseRuntimeProjection } from '../../domain/registry/provider.registry.js';
 import { z } from 'zod';
+
+beforeAll(() => { registerImperativeFixtureProvider('fixture-imperative'); });
+afterAll(() => { unregisterImperativeFixtureProvider('fixture-imperative'); });
 
 // Synthetic lifecycle owners exercise shared safety without restoring cloud CRUD.
 for (const [name, teardownBoundary] of [['fixture-hosting', 'services'], ['fixture-project-hosting', 'project']] as const) {
@@ -71,7 +75,7 @@ for (const [name, hosting] of [['fixture-cache', 'fixture-hosting']] as const) {
 }
 
 const environmentTarget = {
-  provider: 'railway',
+  provider: 'fixture-imperative',
   projectId: 'railway-shared-project',
   environmentId: 'railway-production',
 };

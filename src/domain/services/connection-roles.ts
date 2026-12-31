@@ -21,10 +21,6 @@ export const CREDENTIAL_PAGES = {
     setupUrl: 'https://github.com/settings/tokens/new?scopes=read:packages',
     setupDocsUrl: 'https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry',
   },
-  railway: {
-    setupUrl: 'https://railway.com/account/tokens',
-    setupDocsUrl: 'https://docs.railway.com/integrations/api',
-  },
   openaiAdmin: {
     setupUrl: 'https://platform.openai.com/settings/organization/admin-keys',
     setupDocsUrl: 'https://developers.openai.com/api/reference/administration/overview',
@@ -54,17 +50,11 @@ type RegisteredRole = PastedKeyRole | (CredentialRole & { credentialKey?: never;
 
 const roles: Record<string, RegisteredRole[]> = {
   github: [
-    // Repository access comes from the browser sign-in. This is the one key still pasted.
+    // Repository access comes from the browser sign-in. This is the one key still pasted when private package access is needed.
     { issuer: 'GitHub', sourceVariable: 'HYPERVIBE_GITHUB_PACKAGES_TOKEN', credentialKey: 'packageReadToken', destinationRole: 'package-read',
-      page: { purpose: "let Railway pull your app's private image from GitHub" },
-      description: 'Key that lets Railway pull the app\'s private image from GitHub. Needed only for apps hosted on Railway: the GitHub sign-in cannot read GitHub Packages',
+      page: { purpose: 'read private GitHub Packages for your app' },
+      description: 'Key that reads private GitHub Packages (read:packages): the GitHub sign-in cannot read GitHub Packages',
       permissions: ['read:packages'], creationUrl: CREDENTIAL_PAGES.githubPackages.setupUrl },
-  ],
-  railway: [
-    { issuer: 'Railway', sourceVariable: 'HYPERVIBE_RAILWAY_TOKEN', credentialKey: 'apiToken', destinationRole: 'provider-management',
-      page: { purpose: 'deploy and manage your app on Railway', hint: 'Select "No workspace" so it is an account token.' },
-      description: 'Manage deployments with a Railway account token. Select "No workspace".', permissions: ['your account access across workspaces'],
-      creationUrl: CREDENTIAL_PAGES.railway.setupUrl },
   ],
 };
 

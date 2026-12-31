@@ -1,4 +1,5 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, beforeAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { registerImperativeFixtureProvider, unregisterImperativeFixtureProvider } from '../../test/imperative-fixture-provider.js';
 import { mkdtempSync } from 'fs';
 import { tmpdir } from 'os';
 import path from 'path';
@@ -18,6 +19,9 @@ import { executePlanApply } from '../apply-plan.js';
 import '../providers.js';
 import { providerRegistry, standardDatabaseRuntimeProjection } from '../../domain/registry/provider.registry.js';
 import { z } from 'zod';
+
+beforeAll(() => { registerImperativeFixtureProvider('fixture-imperative'); });
+afterAll(() => { unregisterImperativeFixtureProvider('fixture-imperative'); });
 
 // Synthetic lifecycle owners exercise shared safety without restoring cloud CRUD.
 for (const [name, teardownBoundary] of [['fixture-hosting', 'services'], ['fixture-project-hosting', 'project'], ['fixture-regional-hosting', 'project']] as const) {
@@ -340,7 +344,7 @@ describe('failed datastore provisioning identity retention', () => {
         environmentId: environment.id,
         type: 'redis',
         externalId: null,
-        bindings: { provider: 'railway', providerScope, unresolvedMutation },
+        bindings: { provider: 'fixture-imperative', providerScope, unresolvedMutation },
         createdAt: new Date(),
         updatedAt: new Date(),
       } as Component,
@@ -363,16 +367,16 @@ describe('failed datastore provisioning identity retention', () => {
       project: project.name,
       environments: {
         staging: {
-          hosting: { provider: 'railway' },
+          hosting: { provider: 'fixture-imperative' },
           services: {},
-          cache: { provider: 'railway' },
+          cache: { provider: 'fixture-imperative' },
         },
       },
     });
     const action: PlanAction = {
-      id: 'cache:railway',
+      id: 'cache:fixture-imperative',
       type: 'create',
-      resource: { kind: 'cache', name: 'redis', provider: 'railway' },
+      resource: { kind: 'cache', name: 'redis', provider: 'fixture-imperative' },
       billable: true,
       verified: true,
       reason: 'Create Railway Redis',
@@ -398,7 +402,7 @@ describe('failed datastore provisioning identity retention', () => {
     expect(ctx.repos.components.findByEnvironmentAndType(environment.id, 'redis')).toMatchObject({
       externalId: null,
       bindings: {
-        provider: 'railway',
+        provider: 'fixture-imperative',
         providerScope,
         unresolvedMutation,
         provisioningIncomplete: true,
@@ -619,7 +623,7 @@ describe('failed datastore provisioning identity retention', () => {
 
   it('keeps a failed cache receipt failed while retaining its scoped provider identity', async () => {
     const previousBindings = {
-      provider: 'railway',
+      provider: 'fixture-imperative',
       instanceId: 'railway-cache-old',
       providerScope: { projectId: 'rail-project', environmentId: 'rail-environment' },
       connectionUrl: 'redis://stored-locally',
@@ -712,7 +716,7 @@ describe('failed datastore provisioning identity retention', () => {
         provider: 'fixture-regional-cache',
         instanceId: externalId,
         providerScope,
-        previousProvider: 'railway',
+        previousProvider: 'fixture-imperative',
         previousExternalId: previous.externalId,
         previousBindings,
         provisioningIncomplete: true,
@@ -1009,19 +1013,19 @@ describe('retained hosting create recovery', () => {
   it('blocks a stale service-create action before resolving or mutating a hosting adapter', async () => {
     const project = ctx.repos.projects.create({
       name: 'hosting-create-recovery',
-      defaultPlatform: 'railway',
+      defaultPlatform: 'fixture-imperative',
     });
     const environment = ctx.repos.environments.create({
       projectId: project.id,
       name: 'staging',
       platformBindings: {
-        provider: 'railway',
+        provider: 'fixture-imperative',
         projectId: 'rail-project',
         environmentId: 'rail-environment',
         services: {},
         serviceCreateRecovery: {
           web: {
-            provider: 'railway',
+            provider: 'fixture-imperative',
             operation: 'create',
             resourceName: 'web-staging',
             providerScope: { projectId: 'rail-project', environmentId: 'rail-environment' },
@@ -1040,7 +1044,7 @@ describe('retained hosting create recovery', () => {
       project: project.name,
       environments: {
         staging: {
-          hosting: { provider: 'railway' },
+          hosting: { provider: 'fixture-imperative' },
           services: { web: {} },
         },
       },
@@ -1048,7 +1052,7 @@ describe('retained hosting create recovery', () => {
     const action: PlanAction = {
       id: 'service:web',
       type: 'create',
-      resource: { kind: 'service', name: 'web', provider: 'railway' },
+      resource: { kind: 'service', name: 'web', provider: 'fixture-imperative' },
       verified: true,
       reason: 'Stale plan says the service is absent',
     };

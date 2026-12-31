@@ -20,15 +20,21 @@ import {
   registerCloudflarePluginForTest,
   unregisterCloudflarePluginForTest,
 } from '../../test/cloudflare-plugin-fixture.js';
+import {
+  registerImperativeFixtureProvider,
+  unregisterImperativeFixtureProvider,
+} from '../../test/imperative-fixture-provider.js';
 
 let directory: string;
 beforeEach(async () => {
   directory = mkdtempSync(path.join(tmpdir(), 'hv-cutover-readiness-'));
   SqliteAdapter.resetInstance();
   SqliteAdapter.getInstance(path.join(directory, 'state.db')).migrate();
+  registerImperativeFixtureProvider('fixture-imperative');
   await registerCloudflarePluginForTest();
 });
 afterEach(() => {
+  unregisterImperativeFixtureProvider('fixture-imperative');
   unregisterCloudflarePluginForTest();
   vi.restoreAllMocks();
   SqliteAdapter.resetInstance();
@@ -52,8 +58,8 @@ function fixture(sourceSettings = {}, targetSettings = {}) {
   } } });
   const store = new SpecStore();
   store.replace(project, { version: 1, project: project.name, gitRemoteUrl: 'https://github.com/example/fixture.git', environments: {
-    staging: { hosting: { provider: 'cloudrun' }, services: web, deploy: { strategy: 'branch', trigger: 'ci' } },
-    production: { hosting: { provider: 'cloudrun' }, services: web, domain, ...sourceSettings },
+    staging: { hosting: { provider: 'fixture-imperative' }, services: web, deploy: { strategy: 'branch', trigger: 'ci' } },
+    production: { hosting: { provider: 'fixture-imperative' }, services: web, domain, ...sourceSettings },
     gcp: { hosting: { provider: 'cloudrun' }, services: web, ...targetSettings },
   } });
   vi.spyOn(launch, 'launchEnvironment').mockImplementation(async (_ctx, params) => params.stopAfter
@@ -70,7 +76,7 @@ function fixture(sourceSettings = {}, targetSettings = {}) {
 }
 
 const domainProof: Partial<PlanAction> = { id: 'domain:' + domain, type: 'noop', verified: true,
-  resource: { kind: 'domain', name: domain, provider: 'cloudrun' } };
+  resource: { kind: 'domain', name: domain, provider: 'fixture-imperative' } };
 const routeProof: Partial<PlanAction> = { id: 'maintenance:production:traffic', type: 'noop', verified: true,
   resource: { kind: 'maintenance', name: domain, provider: 'cloudflare' },
   metadata: { hostname: domain, targetEnvironment: 'gcp', targetService: 'web', operation: 'maintenanceEdgeRoute' } };
@@ -85,7 +91,7 @@ it('keeps outbound-only email outside the inbound handoff', async () => {
   expect(fetch).not.toHaveBeenCalled();
 });
 
-const dailyDatabase = { backups: { mode: 'daily' }, database: { provider: 'cloudsql' } };
+const dailyDatabase = { backups: { mode: 'daily' }, database: { provider: 'fixture-imperative' } };
 it('offers cutover from daily backups without requiring Cloud SQL backups', async () => {
   const f = fixture(dailyDatabase, { database: { provider: 'cloudsql' } });
   f.actions(domainProof);
@@ -146,12 +152,12 @@ it('keeps the web app serving when a removed worker still has a bound volume', a
 
 it.each([false, true])('offers cutover with verified file copies and no scheduled archive, with bucket backups enabled: %s', async automatedBackups => {
   const storage = (provider: string, region: string) => ({ documents: { provider, region, type: 'bucket', injectInto: [] } });
-  const sourceStorage = storage('railway', 'sjc');
+  const sourceStorage = storage('fixture-imperative', 'sjc');
   const targetStorage = { documents: { ...storage('gcs', 'us-central1').documents, ...(automatedBackups && { automatedBackups: true }) } };
   const f = fixture({ ...dailyDatabase, storage: sourceStorage }, { database: { provider: 'cloudsql' }, storage: targetStorage });
   const source = f.ctx.repos.environments.findByProjectAndName(f.project.id, 'production')!;
   const boundSource = f.ctx.repos.environments.updatePlatformBindings(source.id, { storage: {
-    documents: { provider: 'railway', externalId: 'documents-id', instanceScope: { projectId: 'railway-project' } },
+    documents: { provider: 'fixture-imperative', externalId: 'documents-id', instanceScope: { projectId: 'fixture-project', environmentId: 'production' } },
   } })!;
   const spec = f.spec().environments;
   const { buckets } = selectMigrationBuckets(spec.production!, spec.gcp!, boundSource, 'fixture', 'gcp');

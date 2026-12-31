@@ -1,6 +1,7 @@
 import '../../../application/providers.js';
 import { providerRegistry } from '../../../domain/registry/provider.registry.js';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, beforeAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { registerImperativeFixtureProvider, unregisterImperativeFixtureProvider } from '../../../test/imperative-fixture-provider.js';
 import { mkdtempSync, rmSync, mkdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -29,8 +30,12 @@ import { managedCiReleaseArtifactName, MANAGED_CI_RELEASE_EVIDENCE_FILE } from '
 import type { PlanAction } from '../../plan/plan.types.js';
 import { resolvePlanActionAuthority } from '../../plan/action-authority.js';
 
+registerImperativeFixtureProvider('fixture-imperative');
+beforeAll(() => { registerImperativeFixtureProvider('fixture-imperative'); });
+afterAll(() => { unregisterImperativeFixtureProvider('fixture-imperative'); });
+
 // Synthetic hosting isolates orchestration safety from removed cloud resource CRUD.
-const fixtureHostingMetadata = providerRegistry.getMetadata('railway')!;
+const fixtureHostingMetadata = providerRegistry.getMetadata('fixture-imperative')!;
 providerRegistry.register({
   metadata: {
     ...fixtureHostingMetadata, name: 'fixture-hosting', displayName: 'Fixture hosting',
@@ -242,7 +247,7 @@ describe('post-release schedule activation contract', () => {
 
   it('rejects forged authority and unsupported CI without reading or changing a provider', async () => {
     const state = setup();
-    state.action.resource.provider = 'railway';
+    state.action.resource.provider = 'fixture-imperative';
     expect(await state.apply()).toMatchObject({ success: false, status: 'blocked' });
     state.action.resource.provider = "fixture-hosting";
     state.action.metadata = { ...state.action.metadata, extraAuthority: 'unreviewed' };

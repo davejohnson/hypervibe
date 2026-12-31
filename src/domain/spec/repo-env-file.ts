@@ -394,7 +394,7 @@ export function specLocalEnvRequirements(
   const requirements: LocalEnvRequirement[] = [];
   // Google Cloud, AWS and Azure collect outside keys on a local page and keep
   // them in the cloud's secret store, so those environments get no fill-in
-  // slots. Railway still reads its values from these files.
+  // slots. Legacy non-engine providers still read their values from these files.
   const readsLocalFiles = (name: string): boolean => !isEngineManaged(spec.environments[name]);
   if (selectedEnvironmentName && !readsLocalFiles(selectedEnvironmentName)) return requirements;
   const canonicalActionsEnvironment = selectedEnvironmentName

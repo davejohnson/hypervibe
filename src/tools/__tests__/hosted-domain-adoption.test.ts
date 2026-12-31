@@ -1,7 +1,8 @@
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { afterAll, beforeAll, afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { registerImperativeFixtureProvider, unregisterImperativeFixtureProvider } from '../../test/imperative-fixture-provider.js';
 import { SqliteAdapter } from '../../adapters/db/sqlite.adapter.js';
 import { PublicDnsClient } from '../../adapters/dns/public-dns.client.js';
 import {
@@ -24,6 +25,9 @@ import type { IProviderLifecycleAdapter } from '../../domain/ports/provider.port
 import { SpecStore } from '../../domain/spec/spec.store.js';
 import { environmentSpecSchema } from '../../domain/spec/spec.schema.js';
 import * as managedCi from '../../domain/services/managed-ci.service.js';
+
+beforeAll(() => { registerImperativeFixtureProvider('fixture-imperative'); });
+afterAll(() => { unregisterImperativeFixtureProvider('fixture-imperative'); });
 
 // Redacted source shape: a verified Railway hostname, an individually identified
 // proxied apex CNAME and a separate, same-name mail TXT outside this migration.
@@ -52,16 +56,16 @@ afterEach(() => {
 
 async function fixture() {
   const ctx = createCommandContext(), commands = createCommandRegistry(ctx);
-  const project = ctx.repos.projects.create({ name: 'existing-domain', defaultPlatform: 'railway' });
+  const project = ctx.repos.projects.create({ name: 'existing-domain', defaultPlatform: 'fixture-imperative' });
   const environment = ctx.repos.environments.create({ projectId: project.id, name: 'staging', platformBindings: {
-    provider: 'railway', projectId: 'source-project', environmentId: 'source-env', services: { web: { serviceId: 'source-web' } },
+    provider: 'fixture-imperative', projectId: 'source-project', environmentId: 'source-env', services: { web: { serviceId: 'source-web' } },
   } });
   new SpecStore().replace(project, { version: 1, project: project.name, gitRemoteUrl: 'https://github.com/fixture/existing-domain.git',
-    environments: { staging: { hosting: { provider: 'railway' }, services: { web: {} },
+    environments: { staging: { hosting: { provider: 'fixture-imperative' }, services: { web: {} },
       deploy: { strategy: 'branch', trigger: 'ci', branch: 'staging' } } } });
   const saved = await commands.execute('hv_spec', { project: project.name, spec: { environments: { staging: { domain: hostname, dns } } } });
   expect(saved).toMatchObject({ ok: true });
-  const observed: ObservedState = { provider: 'railway', projectId: 'source-project', environmentId: 'source-env', projectExists: true,
+  const observed: ObservedState = { provider: 'fixture-imperative', projectId: 'source-project', environmentId: 'source-env', projectExists: true,
     completeness: { project: 'complete', services: 'complete', environment: 'complete', databases: 'complete' },
     observedAt: new Date().toISOString(), partial: false, warnings: [], databases: [], services: [{ name: 'web', externalId: 'source-web',
       workloadKind: 'web', status: 'running', sourceState: 'disconnected', config: {}, envVarKeys: [], envVarHashes: {}, customDomains: [hostname],
@@ -70,13 +74,13 @@ async function fixture() {
           { type: 'CNAME', name: hostname, value: target, purpose: 'DNS_RECORD_PURPOSE_TRAFFIC_ROUTE' },
           { type: 'TXT', name: '_railway-verify', value: 'synthetic-verification-value', purpose: 'verification' },
         ] } } }] };
-  const adapter = { name: 'railway', capabilities: { supportsObserve: true }, observe: vi.fn(async () => structuredClone(observed)),
+  const adapter = { name: 'fixture-imperative', capabilities: { supportsObserve: true }, observe: vi.fn(async () => structuredClone(observed)),
     attachCustomDomain: vi.fn(), detachCustomDomain: vi.fn(), deploy: vi.fn() };
   vi.spyOn(ctx.adapterFactory, 'getProviderAdapter').mockResolvedValue({ success: true, adapter: adapter as unknown as IProviderLifecycleAdapter });
   const connection = ctx.repos.connections.create({ provider: 'cloudflare', credentialsEncrypted: ctx.secretStore.encryptObject({ apiToken: 'synthetic-token', accountId }) });
   ctx.repos.connections.updateStatus(connection.id, 'verified');
   vi.spyOn(cloudflarePlugin.CloudflareAdapter.prototype, 'checkMaintenanceEdgePrerequisites').mockResolvedValue({ ready: true });
-  const railway = ctx.repos.connections.create({ provider: 'railway', credentialsEncrypted: ctx.secretStore.encryptObject({ apiToken: 'synthetic-hosting' }) });
+  const railway = ctx.repos.connections.create({ provider: 'fixture-imperative', credentialsEncrypted: ctx.secretStore.encryptObject({ apiToken: 'synthetic-hosting' }) });
   ctx.repos.connections.updateStatus(railway.id, 'verified');
   vi.spyOn(cloudflarePlugin.CloudflareHttpDnsObserver.prototype, 'observeZone').mockResolvedValue({ status: 'present', value: { identity, providerNativeId: zoneId,
     dnssec: 'disabled', visibility: 'public', nameservers: ['ns.example.net'] } });
@@ -446,7 +450,7 @@ it('allows source domain-adoption plan and apply when target edgeDomain is alrea
     targetEnvironment: 'next',
     targetId: targetEnv.id,
     targetService: 'web',
-    sourceProvider: 'railway',
+    sourceProvider: 'fixture-imperative',
     providerProjectId: 'source-project',
     providerEnvironmentId: 'source-env',
     sourceService: 'web',

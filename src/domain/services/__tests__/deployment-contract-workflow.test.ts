@@ -5,9 +5,9 @@ import { providerRegistry } from '../../registry/provider.registry.js';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { describe, expect, it, vi } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { registerImperativeFixtureProvider, unregisterImperativeFixtureProvider } from '../../../test/imperative-fixture-provider.js';
 import '../../../adapters/providers/gcp/cloudrun.adapter.js';
-import '../../../adapters/providers/railway/railway.adapter.js';
 import type {
   BranchDeployEnvironmentKind,
   BranchDeployProvider,
@@ -22,6 +22,10 @@ import {
   releaseEvidenceValidatorRequire,
   workflowStepIdentifiers,
 } from './managed-ci-workflow.test-utils.js';
+
+registerImperativeFixtureProvider('fixture-imperative');
+beforeAll(() => { registerImperativeFixtureProvider('fixture-imperative'); });
+afterAll(() => { unregisterImperativeFixtureProvider('fixture-imperative'); });
 
 const GATE_STEP_NAME = 'Deployment safety gate: verify Hypervibe reconciliation';
 const ANNOTATION_TITLE = 'Deployment blocked — Hypervibe reconciliation required';
@@ -45,12 +49,12 @@ const SPEC = {
   },
   environments: {
     staging: {
-      hosting: { provider: 'railway' },
+      hosting: { provider: 'fixture-imperative' },
       services: { web: { workloadKind: 'web' } },
       deploy: { strategy: 'branch', trigger: 'ci', branch: 'main' },
     },
     production: {
-      hosting: { provider: 'railway' },
+      hosting: { provider: 'fixture-imperative' },
       services: { web: { workloadKind: 'web' } },
       deploy: { strategy: 'branch', trigger: 'ci', branch: 'main' },
     },
@@ -97,7 +101,7 @@ function target(
 }
 
 function workflow(
-  provider: BranchDeployProvider = 'railway',
+  provider: BranchDeployProvider = 'fixture-imperative',
   environmentName: 'staging' | 'production' = 'staging'
 ) {
   return buildBranchDeployWorkflow(
@@ -108,7 +112,7 @@ function workflow(
 }
 
 describe('production deployment source', () => {
-  const build = workflow('railway', 'production').content;
+  const build = workflow('fixture-imperative', 'production').content;
   const steps = parse(build).jobs.deploy.steps;
   const selected = DEPLOY_SHA;
   const other = 'b'.repeat(40);
@@ -141,7 +145,7 @@ describe('production deployment source', () => {
     expect(order.indexOf('Verify production branch head')).toBeGreaterThan(order.indexOf('Resolve deploy SHA'));
     expect(order.indexOf('Verify production branch head')).toBeLessThan(order.indexOf('actions/checkout@v7'));
     expect(order).toContain('Verify rollback release evidence');
-    expect(workflow('railway', 'staging').content).not.toContain('Verify production branch head');
+    expect(workflow('fixture-imperative', 'staging').content).not.toContain('Verify production branch head');
   });
 });
 
@@ -194,7 +198,7 @@ async function runGate(
     setOutput: vi.fn(),
     summary,
   };
-  const generated = workflow('railway', environmentName).content;
+  const generated = workflow('fixture-imperative', environmentName).content;
   const readFileSync = vi.fn(() => JSON.stringify(document));
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hypervibe-contract-gate-'));
   try {
@@ -339,13 +343,11 @@ describe('generated deployment-contract safety gate', () => {
   });
 
   it('places the parsed contract and evidence steps around every build and provider mutation', () => {
-    for (const provider of ['railway'] as const) {
+    for (const provider of ['fixture-imperative'] as const) {
       for (const environmentName of ['staging', 'production'] as const) {
         const generated = workflow(provider, environmentName);
         const steps = workflowStepIdentifiers(generated.content);
-        const providerMutation = provider === 'railway'
-          ? 'Deploy image to Railway'
-          : 'Deploy image to Cloud Run';
+        const providerMutation = 'Deploy image to Fixture Hosting';
         const gateIndex = steps.indexOf(GATE_STEP_NAME);
         const imageBuildIndex = steps.indexOf('docker/build-push-action@v6');
         const rollbackEvidenceIndex = steps.indexOf('Resolve immutable rollback image');
@@ -372,7 +374,7 @@ describe('generated deployment-contract safety gate', () => {
 
 describe('generated deployment failure evidence', () => {
   it('adds a bounded sanitized failure artifact job for every provider and environment', () => {
-    for (const provider of ['railway'] as const) {
+    for (const provider of ['fixture-imperative'] as const) {
       for (const environmentName of ['staging', 'production'] as const) {
         const generated = workflow(provider, environmentName);
 
@@ -391,7 +393,7 @@ describe('generated deployment failure evidence', () => {
   });
 
   it('keeps the failed deploy diagnosis while redacting credential-shaped log values', async () => {
-    const generated = workflow('railway', 'staging');
+    const generated = workflow('fixture-imperative', 'staging');
     const script = extractGitHubScript(
       generated.content,
       'Capture sanitized deployment failure evidence'
@@ -407,7 +409,7 @@ describe('generated deployment failure evidence', () => {
         data: Buffer.from([
           'ordinary build output',
           'Authorization: Bearer extremely-sensitive-token',
-          'RAILWAY_API_TOKEN=railway-sensitive-token',
+          'FIXTURE_API_TOKEN=railway-sensitive-token',
           'DATABASE_URL=postgresql://postgres:database-password@example.test/app',
           'request=https://example.test/deploy?token=query-sensitive-token',
           'Railway deployment dep-123 failed with status CRASHED',
@@ -443,7 +445,7 @@ describe('generated deployment failure evidence', () => {
     expect(writeFileSync).toHaveBeenCalledOnce();
     const evidence = String(writeFileSync.mock.calls[0]?.[1]);
     expect(evidence).toContain('Railway deployment dep-123 failed with status CRASHED');
-    expect(evidence).toContain('RAILWAY_API_TOKEN=***');
+    expect(evidence).toContain('FIXTURE_API_TOKEN=***');
     expect(evidence).not.toContain('extremely-sensitive-token');
     expect(evidence).not.toContain('railway-sensitive-token');
     expect(evidence).not.toContain('database-password');

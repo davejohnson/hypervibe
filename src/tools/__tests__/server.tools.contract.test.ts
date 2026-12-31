@@ -367,7 +367,7 @@ describe('server tool surface', () => {
       runtime: { kind: 'node', version: '24' },
       environments: {
         staging: {
-          hosting: { provider: 'railway' },
+          hosting: { provider: 'cloudrun', region: 'us-central1' },
           services: {
             worker: { workloadKind: 'worker', startCommand: 'npm run worker' },
           },
@@ -380,10 +380,10 @@ describe('server tool surface', () => {
       environments: {
         staging: {
           platformBindings: {
-            provider: 'railway',
-            projectId: 'railway-project',
-            environmentId: 'railway-staging',
-            services: { worker: { serviceId: 'railway-worker' } },
+            provider: 'cloudrun',
+            projectId: 'gcp-project',
+            environmentId: 'us-central1',
+            services: { worker: { serviceId: 'cloudrun-worker' } },
           },
         },
       },
@@ -413,7 +413,7 @@ describe('server tool surface', () => {
     expect(logsResult.error).toMatchObject({ code: 'MISSING_CONNECTION' });
     expect(logsResult.error?.details).toMatchObject({
       connectionSetup: expect.objectContaining({
-        provider: 'railway',
+        provider: 'cloudrun',
         project: 'invoiceperfect.com',
       }),
     });

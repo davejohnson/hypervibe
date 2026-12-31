@@ -22,6 +22,10 @@ import {
   missingDelegatedInputResolutions,
   removedPushDeployResolutions,
 } from '../resolutions.js';
+import {
+  registerImperativeFixtureProvider,
+  unregisterImperativeFixtureProvider,
+} from '../../test/imperative-fixture-provider.js';
 
 let directory: string;
 
@@ -29,9 +33,11 @@ beforeEach(() => {
   directory = mkdtempSync(path.join(tmpdir(), 'hv-resolutions-'));
   SqliteAdapter.resetInstance();
   SqliteAdapter.getInstance(path.join(directory, 'test.db')).migrate();
+  registerImperativeFixtureProvider();
 });
 
 afterEach(() => {
+  unregisterImperativeFixtureProvider();
   vi.restoreAllMocks();
   SqliteAdapter.resetInstance();
   rmSync(directory, { recursive: true, force: true });
@@ -136,7 +142,7 @@ describe('structured CommandEnvelope resolutions', () => {
 
   it('attaches structured resolutions on hv_plan for removed push-deploy notices, missing inputs, and DNS blocks while respecting hard-block precedence', async () => {
     const ctx = createCommandContext();
-    const project = ctx.repos.projects.create({ name: 'resolutions-tool-app', defaultPlatform: 'railway' });
+    const project = ctx.repos.projects.create({ name: 'resolutions-tool-app', defaultPlatform: 'fixture-hosting' });
     const environment = ctx.repos.environments.create({ projectId: project.id, name: 'staging' });
     const store = new SpecStore();
     store.replace(project, {
@@ -144,7 +150,7 @@ describe('structured CommandEnvelope resolutions', () => {
       project: project.name,
       environments: {
         staging: {
-          hosting: { provider: 'railway' },
+          hosting: { provider: 'fixture-hosting' },
           domain: 'staging.example.com',
           services: { web: {} },
         },

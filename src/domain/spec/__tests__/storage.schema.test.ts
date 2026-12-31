@@ -20,17 +20,17 @@ describe('storage spec', () => {
     expect(environment('railway', 'railway', { automatedBackups: true }).success).toBe(false);
   });
 
-  it('accepts Railway storage targeting declared services across hosting providers', () => {
+  it('accepts storage targeting declared services across hosting providers', () => {
     expect(environmentSpecSchema.safeParse({
       hosting: { provider: 'cloudrun' },
       services: { api: {}, worker: { workloadKind: 'worker' } },
-      storage: { uploads: { provider: 'railway', type: 'bucket', region: 'sjc', injectInto: ['api', 'worker'] } },
+      storage: { uploads: { provider: 'gcs', type: 'bucket', region: 'us-central1', injectInto: ['api', 'worker'] } },
     }).success).toBe(true);
   });
 
-  it('requires a supported region and permits a standalone bucket with no runtime injection', () => {
-    expect(storageSpecSchema.safeParse({ provider: 'railway', type: 'bucket', region: 'xyz', injectInto: ['api'] }).success).toBe(false);
-    expect(storageSpecSchema.safeParse({ provider: 'railway', type: 'bucket', region: 'sjc', injectInto: [] }).success).toBe(true);
+  it('requires a non-empty region and permits a standalone bucket with no runtime injection', () => {
+    expect(storageSpecSchema.safeParse({ provider: 'gcs', type: 'bucket', region: '', injectInto: ['api'] }).success).toBe(false);
+    expect(storageSpecSchema.safeParse({ provider: 'gcs', type: 'bucket', region: 'us-central1', injectInto: [] }).success).toBe(true);
   });
 
   it('keeps non-Railway provider ids and regions portable for registered adapters', () => {

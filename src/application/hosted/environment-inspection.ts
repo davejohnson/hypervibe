@@ -351,7 +351,6 @@ export async function inspectHostedEnvironmentV1(
       status: 'unknown' as const, requestedKeys: configurationKeys, services: [],
     } } : {}),
   };
-  await import('./providers.js');
   const capability = providerRegistry.get(provider)?.hostedObservation;
   if (!capability) {
     for (const row of resources) { row.status = 'unsupported'; row.reasonCode = 'provider_unsupported'; }

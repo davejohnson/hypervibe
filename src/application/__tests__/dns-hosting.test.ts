@@ -2,7 +2,8 @@ import { createHash } from 'node:crypto';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, beforeAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { registerImperativeFixtureProvider, unregisterImperativeFixtureProvider } from '../../test/imperative-fixture-provider.js';
 import { SqliteAdapter } from '../../adapters/db/sqlite.adapter.js';
 import { createCommandContext } from '../context.js';
 import { createCommandRegistry } from '../commands.js';
@@ -26,6 +27,9 @@ import type { PlanAction } from '../../domain/plan/plan.types.js';
 import { DOMAIN_RETARGET_OPERATION } from '../../domain/services/domain-attach-policy.js';
 import '../providers.js';
 
+beforeAll(() => { registerImperativeFixtureProvider('fixture-imperative'); });
+afterAll(() => { unregisterImperativeFixtureProvider('fixture-imperative'); });
+
 const dns = vi.hoisted(() => ({ prepare: vi.fn(), execute: vi.fn(), reconcile: vi.fn(), owned: vi.fn(() => false) }));
 const absence = vi.hoisted(() => vi.fn());
 vi.mock('../dns-absence.js', () => ({ verifyDnsTrafficAbsent: absence }));
@@ -44,15 +48,15 @@ afterEach(() => { vi.restoreAllMocks(); SqliteAdapter.resetInstance(); rmSync(di
 
 function fixture() {
   const ctx = createCommandContext();
-  const project = ctx.repos.projects.create({ name: 'dns-hosting', defaultPlatform: 'railway' });
+  const project = ctx.repos.projects.create({ name: 'dns-hosting', defaultPlatform: 'fixture-imperative' });
   const environment = ctx.repos.environments.create({ projectId: project.id, name: 'production', platformBindings: {
-    provider: 'railway', projectId: 'rp-1', environmentId: 're-1', services: { web: { serviceId: 'rs-1', customDomains: ['app.example.com'] } },
+    provider: 'fixture-imperative', projectId: 'rp-1', environmentId: 're-1', services: { web: { serviceId: 'rs-1', customDomains: ['app.example.com'] } },
     domainDns: { name: 'app.example.com', providerDomainId: 'rd-1', serviceName: 'web', serviceId: 'rs-1', environmentId: 're-1', records: [] },
   } });
-  const environmentSpec = environmentSpecSchema.parse({ hosting: { provider: 'railway' }, domain: 'app.example.com',
+  const environmentSpec = environmentSpecSchema.parse({ hosting: { provider: 'fixture-imperative' }, domain: 'app.example.com',
     services: { web: {} }, dns: { provider: 'cloudflare', zone: { id: 'zone-1', name: 'example.com', accountId: 'account-1' } } });
   const spec = projectSpecSchema.parse({ version: 1, project: 'dns-hosting', environments: { production: environmentSpec } });
-  const observed = { provider: 'railway', projectId: 'rp-1', environmentId: 're-1', projectExists: true,
+  const observed = { provider: 'fixture-imperative', projectId: 'rp-1', environmentId: 're-1', projectExists: true,
     completeness: { project: 'complete', environment: 'complete', services: 'complete' },
     services: [{ name: 'web', externalId: 'rs-1', workloadKind: 'web', status: 'running', config: {}, envVarKeys: [], envVarHashes: {}, customDomains: ['app.example.com'],
       customDomainStatus: { 'app.example.com': { providerDomainId: 'rd-1', providerVerified: false,
@@ -68,7 +72,7 @@ function fixture() {
     verified: true, reason: 'Create reviewed DNS', metadata: { operation: 'dnsEngine', engineSegment: { ...segment, addresses: ['cloudflare_dns_record.app'] } } }];
   dns.prepare.mockResolvedValue({ descriptor, actions, ready: false });
   dns.execute.mockResolvedValue({ outcomes: { 'cloudflare_dns_record.app': 'succeeded' }, diagnostics: [] });
-  const adapter = { name: 'railway', observe: vi.fn(async () => observed) } as unknown as IProviderLifecycleAdapter;
+  const adapter = { name: 'fixture-imperative', observe: vi.fn(async () => observed) } as unknown as IProviderLifecycleAdapter;
   vi.spyOn(ctx.adapterFactory, 'getProviderAdapter').mockResolvedValue({ success: true, adapter });
   return { ctx, project, environment, spec, observed, descriptor, actions };
 }
@@ -139,14 +143,14 @@ it('completes a requirement the host names relative to the zone, and no other na
 describe('hosting DNS saved-plan boundary', () => {
   it.each([false, true])('keeps a 0.1.53 DNS review tied to its original settings (sibling edit=%s)', async changed => {
     const f = fixture();
-    f.spec.environments.staging = environmentSpecSchema.parse({ hosting: { provider: 'railway' }, services: { web: {} } });
+    f.spec.environments.staging = environmentSpecSchema.parse({ hosting: { provider: 'fixture-imperative' }, services: { web: {} } });
     const store = new SpecStore();
     const initial = store.replace(f.project, f.spec);
     // The 0.1.53 envelope did not attest to verification of the serving attachment.
     const run = f.ctx.repos.runs.create({ projectId: f.project.id, environmentId: f.environment.id, type: 'plan', plan: {
       kind: 'hv_plan', scope: 'dns-engine', environmentName: 'production', specRevision: 1, observedFingerprint: null,
       actions: f.actions.map(action => ({ ...action, requiresConfirm: true })),
-      dns: { descriptor: f.descriptor, source: { kind: 'hosting-domain', provider: 'railway', projectId: 'rp-1',
+      dns: { descriptor: f.descriptor, source: { kind: 'hosting-domain', provider: 'fixture-imperative', projectId: 'rp-1',
         environmentId: 're-1', serviceName: 'web', serviceId: 'rs-1', providerDomainId: 'rd-1', domain: 'app.example.com',
         dnsRequirementsFingerprint: 'f76b019b7112baccc6eedd3154d51de2da7681c7e6cdb9d682baa457c55423d0', remove: false } },
     } });
@@ -164,7 +168,7 @@ describe('hosting DNS saved-plan boundary', () => {
       const f = fixture();
       const commands = createCommandRegistry(f.ctx);
       const store = new SpecStore();
-      f.spec.environments.staging = environmentSpecSchema.parse({ hosting: { provider: 'railway' }, services: { web: {} } });
+      f.spec.environments.staging = environmentSpecSchema.parse({ hosting: { provider: 'fixture-imperative' }, services: { web: {} } });
       const initial = store.replace(f.project, f.spec);
       const status = f.observed.services[0]!.customDomainStatus!['app.example.com']!;
       status.providerVerified = true;
@@ -188,7 +192,7 @@ describe('hosting DNS saved-plan boundary', () => {
       if (change === 'missing revision') SqliteAdapter.getInstance().getDb().prepare(
         'DELETE FROM project_specs WHERE project_id = ? AND revision = ?').run(f.project.id, initial.revision);
       if (change === 'concurrent edit' || change === 'first edit during observation') {
-        const provider = await f.ctx.adapterFactory.getProviderAdapter('railway', f.project);
+        const provider = await f.ctx.adapterFactory.getProviderAdapter('fixture-imperative', f.project);
         vi.mocked(provider.adapter!.observe!).mockImplementationOnce(async () => {
           store.merge(f.project, { environments: { production: { dns: { ttl: 900 } } } });
           return f.observed;
@@ -264,7 +268,7 @@ describe('hosting DNS saved-plan boundary', () => {
 
   it('preserves an unrelated blocked domain action instead of treating old DNS readiness as authorization', async () => {
     const f = fixture();
-    const actions: PlanAction[] = [{ id: 'domain:app.example.com', type: 'update', resource: { kind: 'domain', name: 'app.example.com', provider: 'railway' },
+    const actions: PlanAction[] = [{ id: 'domain:app.example.com', type: 'update', resource: { kind: 'domain', name: 'app.example.com', provider: 'fixture-imperative' },
       reason: 'Unknown destination', verified: false, metadata: { blockedReason: 'domain_target_identity_unknown' } }];
     dns.prepare.mockResolvedValue({ descriptor: f.descriptor, actions: [], ready: true });
     expect(await planHostedDns(f.ctx, { ...f, actions, environmentName: 'production', specRevision: 1 })).toBeNull();
@@ -390,7 +394,7 @@ describe('hosting DNS saved-plan boundary', () => {
       return { success: true, message: 'New attachment awaits DNS', data: { customDomainId: 'rd-2', providerVerified: false, dnsRecords: newRecords } };
     });
     vi.mocked(f.ctx.adapterFactory.getProviderAdapter).mockResolvedValue({ success: true,
-      adapter: { name: 'railway', capabilities: { supportsObserve: true }, observe: async () => f.observed,
+      adapter: { name: 'fixture-imperative', capabilities: { supportsObserve: true }, observe: async () => f.observed,
         detachCustomDomain: detach, attachCustomDomain: attach } as unknown as IProviderLifecycleAdapter });
     const removal = await planHostedDns(f.ctx, { ...f, actions: domainActions(), environmentName: 'production', specRevision: 1 });
     if (!removal || 'blocked' in removal) throw Error('Expected saved old DNS removal');
@@ -496,7 +500,7 @@ describe('hosting DNS saved-plan boundary', () => {
   it('preserves readiness uncertainty without reattaching an already owned domain', async () => {
     const f = fixture();
     dns.prepare.mockResolvedValue({ descriptor: f.descriptor, actions: [], ready: true });
-    const actions = [{ id: 'domain:app.example.com', type: 'update' as const, resource: { kind: 'domain' as const, name: 'app.example.com', provider: 'railway' }, reason: 'pending', verified: true }];
+    const actions = [{ id: 'domain:app.example.com', type: 'update' as const, resource: { kind: 'domain' as const, name: 'app.example.com', provider: 'fixture-imperative' }, reason: 'pending', verified: true }];
     expect(await planHostedDns(f.ctx, { ...f, actions, environmentName: 'production', specRevision: 1 })).toBeNull();
     expect(actions[0]).toMatchObject({ type: 'update', metadata: { operation: 'domainDnsReady', dnsEngineReady: true } });
     expect(dns.execute).not.toHaveBeenCalled();
@@ -537,7 +541,7 @@ describe('hosting DNS saved-plan boundary', () => {
     const f = cancelFixture();
     const detachCustomDomain = vi.fn(async () => ({ success: true, message: 'Exact native domain removed' }));
     vi.mocked(f.ctx.adapterFactory.getProviderAdapter).mockResolvedValue({ success: true,
-      adapter: { name: 'railway', observe: async () => f.observed, detachCustomDomain } as unknown as IProviderLifecycleAdapter });
+      adapter: { name: 'fixture-imperative', observe: async () => f.observed, detachCustomDomain } as unknown as IProviderLifecycleAdapter });
     expect(await planHostedDns(f.ctx, { ...f, environmentName: 'production', specRevision: 1 })).toBeNull();
     absence.mockClear();
     absence.mockResolvedValue(ready ? { ready: true, zoneFingerprint: 'exact-zone-fingerprint', connectionId: 'cf-1' }
@@ -565,9 +569,9 @@ describe('hosting DNS saved-plan boundary', () => {
     const attachCustomDomain = vi.fn(async () => ({ success: true, message: 'Native attachment created',
       data: { customDomainId: 'rd-new', providerVerified: false, dnsRecords: [] } }));
     vi.mocked(f.ctx.adapterFactory.getProviderAdapter).mockResolvedValue({ success: true,
-      adapter: { name: 'railway', capabilities: { supportsObserve: true }, observe: async () => f.observed, attachCustomDomain } as unknown as IProviderLifecycleAdapter });
+      adapter: { name: 'fixture-imperative', capabilities: { supportsObserve: true }, observe: async () => f.observed, attachCustomDomain } as unknown as IProviderLifecycleAdapter });
     await applyOrdinaryPlan(f, [{ id: 'domain:app.example.com', type: 'create', verified: true,
-      resource: { kind: 'domain', name: 'app.example.com', provider: 'railway' }, reason: 'Attach the requested domain',
+      resource: { kind: 'domain', name: 'app.example.com', provider: 'fixture-imperative' }, reason: 'Attach the requested domain',
       metadata: { projectId: 'rp-1', environmentId: 're-1', serviceName: 'web', serviceId: 'rs-1' } }]);
     expect(attachCustomDomain).toHaveBeenCalledOnce();
     expect(parseHostingBindings(f.ctx.repos.environments.findById(f.environment.id)).domainDns).toMatchObject({
@@ -679,13 +683,13 @@ describe('hosting DNS saved-plan boundary', () => {
   it('preserves an already-verified legacy Railway domain without environment.dns when the domain action is noop', async () => {
     const f = fixture();
     const legacySpec = environmentSpecSchema.parse({
-      hosting: { provider: 'railway' },
+      hosting: { provider: 'fixture-imperative' },
       domain: 'app.example.com',
       services: { web: {} },
     });
     const spec = projectSpecSchema.parse({ version: 1, project: 'dns-hosting', environments: { production: legacySpec } });
     f.ctx.repos.environments.updatePlatformBindings(f.environment.id, {
-      provider: 'railway', projectId: 'rp-1', environmentId: 're-1',
+      provider: 'fixture-imperative', projectId: 'rp-1', environmentId: 're-1',
       services: { web: { serviceId: 'rs-1', customDomains: ['app.example.com'] } },
       domainDns: { name: 'app.example.com', proxied: true, providerDomainId: 'rd-1', serviceName: 'web', serviceId: 'rs-1', environmentId: 're-1' },
     });

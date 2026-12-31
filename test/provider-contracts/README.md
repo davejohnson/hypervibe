@@ -2,9 +2,7 @@
 
 Run `npm run test:providers:api-contracts`. These tests also run in the ordinary
 `npm test` acceptance gate. No credentials, schema downloads, or provider
-resources are used. The existing `test:providers:upstream-contracts` command
-and `scripts/check-railway-upstream-contract.mjs` remain offline compatibility
-entrypoints for already-reviewed managed workflows, not upstream drift checks.
+resources are used.
 
 ## Sources and coverage
 

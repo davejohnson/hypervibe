@@ -1,7 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { EnvironmentSpec } from '../../domain/spec/spec.schema.js';
 import { mergeServiceSettings, proposeTargetEnvironment } from '../migrate.js';
-import { failedTaskIsOver } from '../../adapters/providers/railway/railway.adapter.js';
 
 // #547: a declared setting that points at the source's own database must not follow the app to the target.
 describe('declared settings carried to the target', () => {
@@ -35,19 +34,5 @@ describe('settings read from each source service', () => {
     const merged = mergeServiceSettings([{ service: 'web', variables: { TOKEN: '${{shared.TOKEN}}', OK: '1' }, unresolvedKeys: ['TOKEN'] }, { service: 'worker', variables: { TOKEN: 'real' } }]);
     expect(merged.values).toEqual({ OK: '1' });
     expect(merged.unresolved).toEqual(['TOKEN']);
-  });
-});
-
-// #558: a failed Railway task with no exit marker in its logs will never produce one.
-describe('a failed Railway task', () => {
-  const log = (message: string) => ({ message });
-  it('is over when its latest logs carry no exit marker, however many lines were seen before', () => {
-    expect(failedTaskIsOver('FAILED', [log('starting'), log('pg_dump: error')])).toBe(true);
-    expect(failedTaskIsOver('CRASHED', [])).toBe(true);
-  });
-  it('is not over while the exit marker can still be read, or the task has not failed', () => {
-    expect(failedTaskIsOver('FAILED', [log('__HYPERVIBE_TASK_EXIT:3__')])).toBe(false);
-    expect(failedTaskIsOver('DEPLOYING', [log('starting')])).toBe(false);
-    expect(failedTaskIsOver('SUCCESS', [])).toBe(false);
   });
 });

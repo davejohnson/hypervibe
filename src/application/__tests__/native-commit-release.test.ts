@@ -1,4 +1,5 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, beforeAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { registerImperativeFixtureProvider, unregisterImperativeFixtureProvider } from '../../test/imperative-fixture-provider.js';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -12,6 +13,9 @@ import { adapterFactory } from '../../domain/services/adapter.factory.js';
 import { SpecStore } from '../../domain/spec/spec.store.js';
 import { PlanService } from '../../domain/plan/plan.service.js';
 import type { IHostingAdapter } from '../../domain/ports/hosting.port.js';
+
+beforeAll(() => { registerImperativeFixtureProvider('fixture-imperative'); });
+afterAll(() => { unregisterImperativeFixtureProvider('fixture-imperative'); });
 
 const source = { repo: 'example/planner', branch: 'main' };
 const previous = 'a'.repeat(40);
@@ -33,15 +37,15 @@ afterEach(() => {
 
 function fixture(names = ['web']) {
   const ctx = createCommandContext();
-  const project = ctx.repos.projects.create({ name: 'native-release', defaultPlatform: 'railway',
+  const project = ctx.repos.projects.create({ name: 'native-release', defaultPlatform: 'fixture-imperative',
     gitRemoteUrl: 'https://github.com/' + source.repo, policies: { protectedEnvironments: ['live'] } });
   const env = ctx.repos.environments.create({ projectId: project.id, name: 'live', platformBindings: {
-    provider: 'railway', projectId: 'project-1', environmentId: 'env-1',
+    provider: 'fixture-imperative', projectId: 'project-1', environmentId: 'env-1',
     services: Object.fromEntries(names.map((name, index) => [name, { serviceId: `service-${index + 1}`, source }])),
   } });
   // This stored app predates explicit production roles. The project server has no local checkout.
   const spec = { version: 1, project: project.name, gitRemoteUrl: project.gitRemoteUrl, environments: {
-    live: { hosting: { provider: 'railway' }, services: Object.fromEntries(names.map(name => [name, { workloadKind: 'web' }])),
+    live: { hosting: { provider: 'fixture-imperative' }, services: Object.fromEntries(names.map(name => [name, { workloadKind: 'web' }])),
       deploy: { strategy: 'branch', trigger: 'native', branch: source.branch, autoDeploy: false } },
   } };
   new SpecStore().replace(project, spec);
@@ -62,7 +66,7 @@ function fixture(names = ['web']) {
   const restart = vi.fn(async () => ({ status: 'deployed', commitSha: previous }));
   const verifyTarget = vi.fn(async (_request: { serviceId: string }): Promise<string | undefined> => undefined);
   vi.spyOn(adapterFactory, 'getHostingAdapterByName').mockResolvedValue({ success: true, adapter: {
-    name: 'railway', verifyNativeCommitTarget: verifyTarget, releaseNativeCommit: release, observeNativeCommitRelease: observe, deploy: restart,
+    name: 'fixture-imperative', verifyNativeCommitTarget: verifyTarget, releaseNativeCommit: release, observeNativeCommitRelease: observe, deploy: restart,
   } as never });
   const plan = vi.spyOn(PlanService.prototype, 'plan').mockResolvedValue({ planRunId: 'settings-plan', scope: 'full', actions: [] } as never);
   const settings = vi.spyOn(apply, 'executePlanApply').mockResolvedValue({ kind: 'executed', envName: 'live',
@@ -84,7 +88,7 @@ describe('manual release from a connected Railway repository', () => {
     expect(verified.ok).toBe(true);
     vi.mocked(adapterFactory.getHostingAdapterByName).mockRestore();
     expect(await deploy()).toMatchObject({ error: { code: 'MISSING_CONNECTION', details: {
-      connectionSetup: { provider: 'railway', recommendedSetupUrl: 'https://railway.com/account/tokens' },
+      connectionSetup: { provider: 'fixture-imperative', recommendedSetupUrl: 'https://fixture.example.test/tokens' },
     } } });
     ctx.repos.connections.delete(connection.id);
     expect(await deploy()).toMatchObject({ error: { code: 'MISSING_CONNECTION', details: {

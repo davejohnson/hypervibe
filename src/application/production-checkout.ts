@@ -105,7 +105,7 @@ export async function checkedProductionSource(ctx: CommandContext, command: stri
   } = {}): Promise<ProductionSource | null | undefined> {
   if (!sourceCommands.has(command) || input.scope === 'spend'
     || (command === 'hv_plan' && input.scope === 'shared-database' && input.intent === 'remove')
-    || (command === 'hv_migrate' && (input.verifyOnly || input.retirementStatus))
+    || (command === 'hv_migrate' && Boolean(input.verifyOnly))
     || (command === 'hv_rollback' && input.action === 'preview')
     || (command === 'hv_secrets' && input.action !== 'collect')) return;
   const saved = typeof input.planId === 'string' ? ctx.repos.runs.findById(input.planId) : null;

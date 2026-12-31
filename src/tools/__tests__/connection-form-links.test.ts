@@ -40,7 +40,6 @@ async function withClient(run: (tools: Awaited<ReturnType<typeof connectToolClie
 describe('contextual credential forms through MCP', () => {
   it.each([
     ['cloudflare', 'dash.cloudflare.com'],
-    ['railway', 'railway.com'],
     ['sendgrid', 'app.sendgrid.com'],
   ])('hands the %s form to the person on both discovery and a missing connection', async (provider, host) => {
     await withClient(async ({ call }) => {
@@ -144,7 +143,7 @@ describe('contextual credential forms through MCP', () => {
       const form = new URL(link);
       expect(form.searchParams.get('description')).toBe('storefront: HYPERVIBE_GITHUB_PACKAGES_TOKEN (read:packages)');
       expect(form.searchParams.get('scopes')).toBe('read:packages');
-      expect(message).toContain('Railway needs one pasted GitHub key (read:packages) to pull the app\'s private image.');
+      expect(message).toContain('needs one pasted GitHub key (read:packages) to pull the app\'s private image.');
       expect(message).toContain('https://docs.github.com/en/packages/');
       // The key goes on the sign-in, which has no scope.
       expect(message).toContain('hv_connections project="storefront" provider="github" action="connect" role="packageReadToken"');

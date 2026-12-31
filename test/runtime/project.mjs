@@ -153,14 +153,13 @@ try {
     write(bindingsPath, bad);
     await check(input);
   }
-  const old = new URL('../../src/application/__tests__/fixtures/legacy-railway-app-v0.1.50/', import.meta.url);
-  for (const name of ['spec.json', 'bindings.json']) writeFileSync(path.join(dir, name), readFileSync(new URL(name, old)));
+  write(bindingsPath, bindings);
   await compare();
   const original = path.join(dir, 'original.json');
   writeFileSync(original, readFileSync(bindingsPath));
   rmSync(bindingsPath);
   symlinkSync(original, bindingsPath);
-  await check({ project: 'legacy-railway-app' });
+  await check(input);
 } finally {
   await client.close();
   rmSync(root, { recursive: true, force: true });

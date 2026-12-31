@@ -1,4 +1,5 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, beforeAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { registerImperativeFixtureProvider, unregisterImperativeFixtureProvider } from '../../test/imperative-fixture-provider.js';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -10,6 +11,9 @@ import { PlanService } from '../../domain/plan/plan.service.js';
 import * as apply from '../../application/apply-plan.js';
 import { registerHvDeployTools } from '../hv-deploy.tools.js';
 import '../../application/providers.js';
+
+beforeAll(() => { registerImperativeFixtureProvider('fixture-imperative'); });
+afterAll(() => { unregisterImperativeFixtureProvider('fixture-imperative'); });
 
 describe('deployment prerequisite phase reporting', () => {
   let directory: string;
@@ -28,10 +32,10 @@ describe('deployment prerequisite phase reporting', () => {
     'service-volumes', 'managed-ci-publication', 'managed-ci-credentials', 'api-policy', 'retained-cleanup'] as const)(
     'reports successful %s work as pending, with no completed deployment claim', async scope => {
       const ctx = createCommandContext();
-      const project = ctx.repos.projects.create({ name: 'prerequisite-app', defaultPlatform: 'railway' });
+      const project = ctx.repos.projects.create({ name: 'prerequisite-app', defaultPlatform: 'fixture-imperative' });
       ctx.repos.environments.create({ projectId: project.id, name: 'staging' });
       new SpecStore().replace(project, { version: 1, project: project.name,
-        environments: { staging: { hosting: { provider: 'railway' }, services: { web: {} } } } });
+        environments: { staging: { hosting: { provider: 'fixture-imperative' }, services: { web: {} } } } });
       // The command consumes an independently specified prerequisite outcome.
       // Executor/provider semantics have their own real lifecycle tests.
       vi.spyOn(PlanService.prototype, 'plan').mockResolvedValue({ planRunId: 'reviewed-plan', scope, actions: [] } as never);

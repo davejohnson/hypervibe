@@ -11,9 +11,7 @@ import type { CommandContext } from './context.js';
 
 export type RecaptchaDeliveryTarget = { project: Project; spec: ProjectSpec; environmentName: string; specRevision: number };
 type Blocked = { kind: 'blocked'; message: string };
-type DeliveryReview = Blocked | { kind: 'engine'; evidence: string; changedSlots: string[] }
-  | { kind: 'railway'; planId: string; changedSlots: string[];
-      confirmActions: string[]; actions: { id: string; type: string; change: string }[] };
+type DeliveryReview = Blocked | { kind: 'engine'; evidence: string; changedSlots: string[] };
 
 function destinations({ spec, environmentName }: RecaptchaDeliveryTarget, slots: RecaptchaSlots, values: RecaptchaValues, source: IssuedPairSource) {
   const env = spec.environments[environmentName];
@@ -42,8 +40,9 @@ const unknown = 'The selected runtime secret destinations or their current value
 
 async function engineDelivery(ctx: CommandContext, target: RecaptchaDeliveryTarget, desired: Record<string, string>) {
   const { project, environmentName, spec, specRevision } = target;
+  if (!isEngineManaged(spec.environments[environmentName])) return blocked('Select an existing Google Cloud, AWS or Azure app environment.');
   const environment = ctx.repos.environments.findByProjectAndName(project.id, environmentName);
-  if (!environment || !isEngineManaged(spec.environments[environmentName])) return blocked('Select an existing Google Cloud, AWS or Azure app environment.');
+  if (!environment) return blocked('Select an existing Google Cloud, AWS or Azure app environment.');
   const store = await engineSecretStore(ctx, project, spec, environmentName);
   if ('blocked' in store || !store.nativeSecretId || !store.inspectValueHash) return blocked(unknown);
   const nativeId = store.nativeSecretId;
@@ -71,19 +70,6 @@ export async function previewRecaptchaDelivery(ctx: CommandContext, target: Reca
   try {
     const result = destinations(target, slots, values, source);
     if ('kind' in result) return result;
-    if (target.spec.environments[target.environmentName]!.hosting.provider === 'railway') {
-      if (source !== 'recaptcha') return blocked(`Private ${issuedPairLabel[source]} installation is available for Google Cloud, AWS and Azure environments, not Railway.`);
-      const { PlanService } = await import('../domain/plan/plan.service.js');
-      const plan = await new PlanService().planRecaptchaSecrets(target.project, target.environmentName, target.specRevision, slots, values);
-      if ('error' in plan) {
-        if (target.spec.environments[target.environmentName]!.deploy?.trigger !== 'ci') return blocked('Private Railway installation requires an existing app deployed through managed CI.');
-        return blocked('The Railway runtime settings could not be verified. Check the Railway connection and hosting bindings.');
-      }
-      const changed = plan.actions.filter(action => action.type !== 'noop');
-      return { kind: 'railway', planId: plan.planRunId, changedSlots: changed.map(action => action.resource.name),
-        confirmActions: changed.map(action => action.id),
-        actions: plan.actions.map(({ id, type, reason }) => ({ id, type, change: reason })) };
-    }
     const review = await engineDelivery(ctx, target, result.desired);
     if (review.kind === 'blocked') return review;
     return { kind: 'engine', evidence: review.evidence, changedSlots: review.selected.filter(slot => slot.previous !== slot.desired).map(slot => slot.key) };

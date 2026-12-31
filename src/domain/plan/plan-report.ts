@@ -79,7 +79,7 @@ export interface PlanReport {
   planId: string;
   project: string;
   environment?: string;
-  hostingProvider?: 'cloudrun' | 'aws' | 'azure' | 'railway';
+  hostingProvider?: 'cloudrun' | 'aws' | 'azure';
   siteHostname?: string;
   scope: string;
   setupPurpose?: 'google-project-rename';

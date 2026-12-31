@@ -1,13 +1,13 @@
 import '../../../application/providers.js';
 import { providerRegistry } from '../../../domain/registry/provider.registry.js';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { registerImperativeFixtureProvider, unregisterImperativeFixtureProvider } from '../../../test/imperative-fixture-provider.js';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { runInNewContext } from 'node:vm';
 import { parseDocument } from 'yaml';
 import { initializeDatabase, SqliteAdapter } from '../../../adapters/db/sqlite.adapter.js';
-import '../../../adapters/providers/railway/railway.adapter.js';
 import '../../../adapters/providers/gcp/cloudrun.adapter.js';
 import { ProjectRepository } from '../../../adapters/db/repositories/project.repository.js';
 import { EnvironmentRepository } from '../../../adapters/db/repositories/environment.repository.js';
@@ -22,8 +22,12 @@ import {
 import { environmentDeploymentContractHash } from '../deployment-contract.service.js';
 import { extractGitHubScript } from './managed-ci-workflow.test-utils.js';
 
+registerImperativeFixtureProvider('fixture-imperative');
+beforeAll(() => { registerImperativeFixtureProvider('fixture-imperative'); });
+afterAll(() => { unregisterImperativeFixtureProvider('fixture-imperative'); });
+
 // Synthetic hosting isolates orchestration safety from removed cloud resource CRUD.
-const fixtureHostingMetadata = providerRegistry.getMetadata('railway')!;
+const fixtureHostingMetadata = providerRegistry.getMetadata('fixture-imperative')!;
 providerRegistry.register({
   metadata: {
     ...fixtureHostingMetadata, name: 'fixture-hosting', displayName: 'Fixture hosting',
@@ -61,7 +65,7 @@ function desiredState(tests = true, packageReadToken?: boolean) {
     runtime: { kind: 'node', version: '24', installCommand: 'npm ci' },
     devops: { code: { provider: 'github', scope: 'acme/promotion-tests' }, ci: { provider: 'github-actions' } },
     environments: {
-      staging: { hosting: { provider: 'railway' }, services, deploy: { strategy: 'branch', trigger: 'ci' } },
+      staging: { hosting: { provider: 'fixture-imperative' }, services, deploy: { strategy: 'branch', trigger: 'ci' } },
       production: {
         hosting: { provider: "fixture-hosting", region: 'us-central1' }, services,
         deploy: { strategy: 'branch', trigger: 'ci', promoteFrom: 'staging',
@@ -90,10 +94,10 @@ describe('production promotion full-test gate', () => {
   });
 
   function compile(tests = true, packageReadToken?: boolean) {
-    const project = new ProjectRepository().create({ name: 'promotion-tests', defaultPlatform: 'railway' });
+    const project = new ProjectRepository().create({ name: 'promotion-tests', defaultPlatform: 'fixture-imperative' });
     const environments = new EnvironmentRepository();
     environments.create({ projectId: project.id, name: 'staging', platformBindings: {
-      provider: 'railway', projectId: 'rail-project', environmentId: 'rail-staging',
+      provider: 'fixture-imperative', projectId: 'rail-project', environmentId: 'rail-staging',
       services: { web: { serviceId: 'rail-web' }, worker: { serviceId: 'rail-worker' } },
     } });
     environments.create({ projectId: project.id, name: 'production', platformBindings: {

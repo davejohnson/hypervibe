@@ -67,8 +67,8 @@ $25 a month and stays on. Show these shared costs once before provisioning.
 
 - **Currently blocked/unavailable on Azure:** Redis (`cache`), managed queues,
   `releaseCommand` migrations, `workerPaused`, per-container `autoTiering`,
-  Cloudflare domain purchase, manual releases without a local checkout, and
-  guided Railway migration. Cron schedules are UTC only.
+  Cloudflare domain purchase, and manual releases without a local checkout. Cron
+  schedules are UTC only.
 - **Live verification status:** OpenTofu generation, private VNet wake
   doorbells, Key Vault scoping, CI workflows, storage, domains, and cost
   estimates are verified offline against the pinned `hashicorp/azurerm`

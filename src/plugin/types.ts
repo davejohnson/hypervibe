@@ -245,7 +245,7 @@ export interface HypervibePluginLogSource {
   ) => Promise<PluginLogSourceOutcome>;
 }
 
-export type PluginHostingProvider = 'cloudrun' | 'aws' | 'azure' | 'railway';
+export type PluginHostingProvider = 'cloudrun' | 'aws' | 'azure';
 
 export interface PluginServiceExtensionValidationContext {
   environmentName: string;

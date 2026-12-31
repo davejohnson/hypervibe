@@ -43,15 +43,15 @@ struct CurrentCoreStatusContractTests {
     @Test
     func lifecycleAndPlannedProviderResponsesKeepTheirOwnContracts() throws {
         let observation = try HypervibeResponseMapper.decodeObservation(
-            fixture("railway"), attemptedAt: Date(timeIntervalSince1970: 500), previous: nil
+            fixture("lifecycle"), attemptedAt: Date(timeIntervalSince1970: 500), previous: nil
         )
         #expect(observation.verified)
         #expect(observation.engine == nil)
         // The dashboard lists each waiting change with Hypervibe's reason for it.
         #expect(observation.driftedResources == [
             DriftedResource(
-                kind: "service", name: "web", actionType: "create", provider: "railway",
-                reason: "Service \"web\" is not deployed on railway"
+                kind: "service", name: "web", actionType: "create", provider: "fixture-lifecycle-hosting",
+                reason: "Service \"web\" is not deployed on fixture-lifecycle-hosting"
             ),
         ])
         #expect(throws: HypervibeClientError.self) {
@@ -106,7 +106,7 @@ struct CurrentCoreStatusContractTests {
 
     @Test
     func malformedLifecycleEvidenceStillFailsInsteadOfDefaultingToSuccess() throws {
-        var envelope = try #require(JSONSerialization.jsonObject(with: fixture("railway")) as? [String: Any])
+        var envelope = try #require(JSONSerialization.jsonObject(with: fixture("lifecycle")) as? [String: Any])
         var data = try #require(envelope["data"] as? [String: Any])
         data.removeValue(forKey: "verified"); envelope["data"] = data
         let malformed = try JSONSerialization.data(withJSONObject: envelope)
@@ -155,7 +155,7 @@ struct CurrentCoreStatusContractTests {
         #expect(signIns.azure == .noAccount)
         #expect(signIns.state(forCloud: "AWS")?.login == "aws")
         #expect(signIns.state(forCloud: "Google Cloud")?.login == "cloudrun")
-        #expect(signIns.state(forCloud: "Railway") == nil)
+        #expect(signIns.state(forCloud: "Unknown") == nil)
     }
 
     @Test

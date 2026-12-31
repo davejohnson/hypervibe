@@ -205,8 +205,6 @@ private struct ProviderVisual {
     init(provider rawProvider: String) {
         let provider = rawProvider.lowercased()
         switch provider {
-        case "railway":
-            self.init("Railway", background: Color(red: 0.16, green: 0.17, blue: 0.22), foreground: .white, mark: .letters("R"))
         case "cloudflare":
             self.init("Cloudflare", background: .orange, foreground: .white, mark: .symbol("cloud.sun.fill"))
         case "github", "github-actions":

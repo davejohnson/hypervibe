@@ -12,7 +12,7 @@ import type { PlanAction, PlanFieldDiff } from '../plan/plan.types.js';
  * Planner + apply handlers for the `queues` spec section, following the
  * two-function contract of appstore-plan.service.ts. The backend follows
  * the hosting provider: Cloud Run environments converge real Pub/Sub
- * topics + subscriptions (observed, verified); Railway environments are
+ * topics + subscriptions (observed, verified); non-engine environments are
  * postgres-backed (pg-boss model) — hypervibe wires env vars and records
  * bindings, apps own the tables, so nothing is provisioned or destroyed.
  */

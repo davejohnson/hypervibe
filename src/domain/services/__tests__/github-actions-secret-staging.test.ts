@@ -1,7 +1,8 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, beforeAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { registerImperativeFixtureProvider, unregisterImperativeFixtureProvider } from '../../../test/imperative-fixture-provider.js';
 import '../../../application/providers.js';
 import { initializeDatabase, SqliteAdapter } from '../../../adapters/db/sqlite.adapter.js';
 import { ConnectionRepository } from '../../../adapters/db/repositories/connection.repository.js';
@@ -17,6 +18,9 @@ import { hashEnvValue } from '../../ports/observe.port.js';
 import { projectSpecSchema } from '../../spec/spec.schema.js';
 import { SpecStore } from '../../spec/spec.store.js';
 import { GITHUB_INFRASTRUCTURE_ACTION_ID, GITHUB_INFRASTRUCTURE_BRANCH } from '../github-infrastructure.service.js';
+
+beforeAll(() => { registerImperativeFixtureProvider('fixture-imperative'); });
+afterAll(() => { unregisterImperativeFixtureProvider('fixture-imperative'); });
 
 const SECRET_VALUE = 'synthetic-workflow-key';
 
@@ -44,9 +48,9 @@ describe('GitHub Actions secret publication prerequisites', () => {
 
   function fixture(key: string, options: { accepted?: boolean; retire?: boolean; environment?: boolean } = {}) {
     const project = new ProjectRepository().create({
-      name: 'example', defaultPlatform: 'railway', gitRemoteUrl: 'https://github.com/owner/example.git',
+      name: 'example', defaultPlatform: 'fixture-imperative', gitRemoteUrl: 'https://github.com/owner/example.git',
     });
-    for (const provider of ['github', 'railway']) {
+    for (const provider of ['github', 'fixture-imperative']) {
       const connection = new ConnectionRepository().create({
         provider,
         ...(provider === 'github' ? { scope: 'owner/example' } : {}),
@@ -69,9 +73,9 @@ describe('GitHub Actions secret publication prerequisites', () => {
         [key]: { principal: 'github:owner', githubActions: options.environment ? { environments: ['staging'] } : { repository: true } },
       },
       environments: {
-        production: { hosting: { provider: 'railway' }, services: {} },
+        production: { hosting: { provider: 'fixture-imperative' }, services: {} },
         staging: {
-          hosting: { provider: 'railway' }, deploy: { strategy: 'branch', trigger: 'ci', branch: 'main' }, services: { web: {} },
+          hosting: { provider: 'fixture-imperative' }, deploy: { strategy: 'branch', trigger: 'ci', branch: 'main' }, services: { web: {} },
         },
       },
     });
@@ -82,7 +86,7 @@ describe('GitHub Actions secret publication prerequisites', () => {
     environments.create({
       projectId: project.id, name: 'production',
       platformBindings: {
-        provider: 'railway', projectId: 'rp', environmentId: 'production-env',
+        provider: 'fixture-imperative', projectId: 'rp', environmentId: 'production-env',
         ...(options.accepted || options.retire ? { github: { delegatedActionsBindings: [{
           name: key, target, principal: 'github:owner', valueHash: hashEnvValue(SECRET_VALUE), actionId,
           syncedAt: '2026-11-03T00:00:00Z',
@@ -92,14 +96,14 @@ describe('GitHub Actions secret publication prerequisites', () => {
     environments.create({
       projectId: project.id, name: 'staging',
       platformBindings: {
-        provider: 'railway', projectId: 'rp', environmentId: 'staging-env',
+        provider: 'fixture-imperative', projectId: 'rp', environmentId: 'staging-env',
         services: { web: { serviceId: 'staging-web', workloadKind: 'web' } },
-        ci: { deployBranch: { '.github/workflows/deploy-railway-staging.yml': { contentHash: 'a'.repeat(64), inputHash: 'b'.repeat(64) } } },
+        ci: { deployBranch: { '.github/workflows/deploy-fixture-imperative-staging.yml': { contentHash: 'a'.repeat(64), inputHash: 'b'.repeat(64) } } },
       },
     });
     vi.spyOn(PlanService.prototype, 'observeEnvironment').mockResolvedValue({
       observed: {
-        provider: 'railway', projectExists: true, observedAt: '2026-11-03T00:00:00Z', partial: false, warnings: [],
+        provider: 'fixture-imperative', projectExists: true, observedAt: '2026-11-03T00:00:00Z', partial: false, warnings: [],
         projectId: 'rp', environmentId: 'production-env', services: [], databases: [],
         completeness: { project: 'complete', environment: 'complete', services: 'complete' },
       }, warnings: [],
@@ -110,7 +114,7 @@ describe('GitHub Actions secret publication prerequisites', () => {
     const secrets = new Set(options.accepted || options.retire ? [key] : []);
     vi.spyOn(GitHubAdapter.prototype, 'listRepositorySecrets').mockImplementation(async () => [...secrets]);
     vi.spyOn(GitHubAdapter.prototype, 'listEnvironmentSecrets')
-      .mockImplementation(async () => ['RAILWAY_API_TOKEN', 'IMAGE_REGISTRY_USERNAME', 'IMAGE_REGISTRY_TOKEN', ...secrets]);
+      .mockImplementation(async () => ['FIXTURE_API_TOKEN', 'IMAGE_REGISTRY_USERNAME', 'IMAGE_REGISTRY_TOKEN', ...secrets]);
     const setSecret = vi.spyOn(GitHubAdapter.prototype, 'setRepositorySecret')
       .mockImplementation(async (_owner, _repo, name) => { secrets.add(name); });
     const setEnvironmentSecret = vi.spyOn(GitHubAdapter.prototype, 'setEnvironmentSecret')

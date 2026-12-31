@@ -1,7 +1,7 @@
 # Migrations, consolidation, and zero-downtime cutovers
 
 Use this guide when changing an already-running app's topology, consolidating
-environments, moving traffic or data ownership, or migrating off Railway.
+environments, or moving traffic or data ownership between environments.
 
 ## 1. Identify what is actually serving
 
@@ -77,7 +77,7 @@ certificate before switching traffic:
 ## 5. Execute and retire cleanly through Hypervibe
 
 - Use Hypervibe's operating skill (`skills/hypervibe`) and reviewed
-  `hv_spec` → `hv_plan` → `hv_apply` (or `hv_migrate` for Railway-to-GCP)
+  `hv_spec` → `hv_plan` → `hv_apply` (or `hv_migrate` for supported cloud moves)
   workflow.
 - Put app-specific consequences alongside the relevant actions in the review
   using the facilities available in that version. Identify any material

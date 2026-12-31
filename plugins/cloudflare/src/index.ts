@@ -193,7 +193,7 @@ export function createCloudflarePlugin(sdk: HypervibePluginSdk): HypervibePlugin
             'For DNS/custom domains with either token type: grant Zone -> DNS -> Edit.',
             'For maintenance pages and traffic changes during migrations, the template includes Zone -> Workers Routes -> Edit and Account -> Workers Scripts -> Edit.',
             'For canonical hostname redirects (such as www to apex): grant Zone -> Single Redirect -> Edit (included in the pre-filled Hypervibe token template).',
-            'For Railway/custom-domain verification and some zone lookups: grant Zone -> Zone Settings -> Read or Edit.',
+            'For custom-domain verification and some zone lookups: grant Zone -> Zone Settings -> Read or Edit.',
             'For DNS/custom domains with either token type: Zone Resources must be Include -> Specific zone -> the target domain, for example hlspropertycare.com.',
             'For account-scoped permissions: Account Resources must be Include -> Specific account -> the target account. If the template selects all accounts or zones, narrow both selectors before creating the token.',
             'For email routing only: grant Zone -> Zone Settings -> Edit (to enable Email Routing DNS), Zone -> Email Routing Rules -> Edit, and Account -> Email Routing Addresses -> Edit.',

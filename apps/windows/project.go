@@ -80,7 +80,7 @@ func (p projectSpec) selectEnvironment(selected string) string {
 
 func (p projectSpec) hosting(name string) string {
 	provider := p.Spec.Environments[name].Hosting.Provider
-	brand := map[string]string{"cloudrun": "Google Cloud", "gcp": "Google Cloud", "aws": "AWS", "azure": "Azure", "railway": "Railway"}
+	brand := map[string]string{"cloudrun": "Google Cloud", "gcp": "Google Cloud", "aws": "AWS", "azure": "Azure"}
 	state := "Not checked"
 	for _, c := range p.Connections.Required {
 		if c.Provider != provider || !slices.Contains(c.Environments, name) {

@@ -373,12 +373,6 @@ export async function connectAiOidcForProject(params: {
         error: `Environment "${params.environment}" is not declared in ${params.project.name}'s spec.`,
       };
     }
-    if (envSpec.hosting.provider === 'railway') {
-      return {
-        ok: false,
-        error: `Environment "${params.environment}" uses Railway, which has no workload identity. Omit environment to set up GitHub Actions OIDC, or use a delegated static key for Railway.`,
-      };
-    }
     if (envSpec.hosting.provider !== 'cloudrun') {
       return {
         ok: false,

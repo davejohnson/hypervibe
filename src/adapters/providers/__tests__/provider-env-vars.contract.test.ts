@@ -4,7 +4,6 @@ import type { Environment } from '../../../domain/entities/environment.entity.js
 import type { Service } from '../../../domain/entities/service.entity.js';
 import { isProviderEnvironmentVariablesAdapter } from '../../../domain/ports/provider-env-vars.port.js';
 import { CloudRunAdapter } from '../gcp/cloudrun.adapter.js';
-import { RailwayAdapter } from '../railway/railway.adapter.js';
 
 const now = new Date('2026-09-06T00:00:00.000Z');
 const service: Service = {
@@ -61,29 +60,5 @@ describe('provider environment-variable read port', () => {
     native.uid = 'different-lifetime-uid';
     await expect(adapter.readProviderEnvironmentVariables({ environment: target, service })).resolves.toMatchObject({ success: false });
     expect(read).toHaveBeenCalledTimes(2);
-  });
-
-  it('normalizes Railway durable binding reads without broadening service identity', async () => {
-    const adapter = new RailwayAdapter();
-    const target = environment('railway');
-    const read = vi.spyOn(adapter, 'getServiceVariables').mockResolvedValue({ KEY: 'railway-value' });
-
-    expect(isProviderEnvironmentVariablesAdapter(adapter)).toBe(true);
-    await expect(adapter.readProviderEnvironmentVariables({ environment: target, service }))
-      .resolves.toEqual({ success: true, variables: { KEY: 'railway-value' } });
-    expect(read).toHaveBeenCalledWith(
-      'railway-project',
-      'railway-worker',
-      'railway-environment'
-    );
-
-    await expect(adapter.readProviderEnvironmentVariables({
-      environment: target,
-      service: { ...service, name: 'typo' },
-    })).resolves.toEqual({
-      success: false,
-      error: 'Service typo is missing Railway bindings in staging',
-    });
-    expect(read).toHaveBeenCalledTimes(1);
   });
 });

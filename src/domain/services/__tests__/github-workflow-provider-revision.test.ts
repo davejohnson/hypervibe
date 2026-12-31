@@ -1,4 +1,5 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, beforeAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { registerImperativeFixtureProvider, unregisterImperativeFixtureProvider } from '../../../test/imperative-fixture-provider.js';
 import '../../../application/providers.js';
 import { SqliteAdapter } from '../../../adapters/db/sqlite.adapter.js';
 import { canonicalJsonSha256 } from '../../../lib/canonical-json.js';
@@ -8,6 +9,9 @@ import {
   githubActionsServerProgramFingerprint,
   githubActionsWorkflowInputHash
 } from '../github-ops.service.js';
+
+beforeAll(() => { registerImperativeFixtureProvider('fixture-imperative'); });
+afterAll(() => { unregisterImperativeFixtureProvider('fixture-imperative'); });
 
 // Published input contract before provider-scoped renderer migrations. Keep the
 // literal revision and omission of provider metadata independent of production.
@@ -44,7 +48,7 @@ describe('provider-scoped managed workflow migrations', () => {
   it('requires reviewed credential evidence producer migrations for every hosting provider', () => {
     // Shared revision 7 adds operation-bound activation evidence to every native
     // deploy producer. Each existing revision 6 workflow must be reviewed again.
-    const changed = ['railway'];
+    const changed = ['fixture-imperative'];
     expect(providerRegistry.all().filter(provider => provider.metadata.orchestration?.ci).map(provider => provider.metadata.name).sort()).toEqual(changed.sort());
     for (const provider of changed) {
       expect(githubActionsWorkflowInputHash({ provider, target, migration }), provider)
@@ -53,7 +57,7 @@ describe('provider-scoped managed workflow migrations', () => {
   });
 
   it('uses declared provider revisions generically without changing the server program', () => {
-    const provider = 'railway';
+    const provider = 'fixture-imperative';
     const inputBefore = githubActionsWorkflowInputHash({ provider, target, migration });
     const programBefore = githubActionsServerProgramFingerprint({ provider, target, migration });
     const lookup = providerRegistry.getMetadata.bind(providerRegistry);

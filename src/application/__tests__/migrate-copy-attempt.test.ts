@@ -8,6 +8,11 @@ import {
   registerCloudflarePluginForTest,
   unregisterCloudflarePluginForTest,
 } from '../../test/cloudflare-plugin-fixture.js';
+import {
+  registerImperativeFixtureProvider,
+  unregisterImperativeFixtureProvider,
+} from '../../test/imperative-fixture-provider.js';
+import { acquireMigrationTargetLease } from '../../adapters/db/migration-target-lease.js';
 import { SqliteAdapter } from '../../adapters/db/sqlite.adapter.js';
 import { PlanService } from '../../domain/plan/plan.service.js';
 import { SpecStore } from '../../domain/spec/spec.store.js';
@@ -33,6 +38,7 @@ beforeEach(async () => {
   directory = mkdtempSync(path.join(tmpdir(), 'hv-copy-attempt-'));
   SqliteAdapter.resetInstance();
   SqliteAdapter.getInstance(path.join(directory, 'state.db')).migrate();
+  registerImperativeFixtureProvider('fixture-imperative');
   await registerCloudflarePluginForTest();
   vi.spyOn(pg, 'Client').mockImplementation(function () {
     return {
@@ -55,6 +61,7 @@ beforeEach(async () => {
   vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('Unexpected external request'));
 });
 afterEach(() => {
+  unregisterImperativeFixtureProvider('fixture-imperative');
   unregisterCloudflarePluginForTest();
   vi.useRealTimers();
   vi.restoreAllMocks();
@@ -71,16 +78,16 @@ function fixture(kind: 'database' | 'files' | 'both') {
   const database = { tables: 1, rows: '1', match: true, differences: [], restoreWarnings: 0 };
   const storage = hasFiles ? [{ name: 'files', files: 2, bytes: 40, match: true }] : [];
   ctx.repos.environments.create({ projectId: project.id, name: 'source', platformBindings: {
-    ...(hasFiles ? { storage: { files: { provider: 's3', externalId: 'source-files', instanceScope: { accountId: 'fixture', region: 'us-east-1' } } } } : {}),
+    ...(hasFiles ? { storage: { files: { provider: 'fixture-imperative', externalId: 'source-files', instanceScope: { projectId: 'fixture', environmentId: 'source' } } } } : {}),
   } });
   const target = ctx.repos.environments.create({ projectId: project.id, name: 'target', platformBindings: { engine: {
     kind: 'opentofu', importedSecrets: [], database: { instanceName: 'target-db' }, storage: hasFiles ? ['files'] : [],
     migration: { from: 'source', sourceMajor: 16, copiedAt: oldCopiedAt, release: { status: 'pending', commit: 'a'.repeat(40), specRevision: 1 }, ...(hasDatabase ? { database } : {}), storage },
   } } });
   new SpecStore().replace(project, { version: 1, project: project.name, environments: {
-    source: { hosting: { provider: 'cloudrun' }, domain: 'source.example.com', services: {},
-      ...(hasDatabase ? { database: { provider: 'cloudsql', version: 16 } } : {}),
-      ...(hasFiles ? { storage: { files: { provider: 's3', type: 'bucket', region: 'us-east-1', injectInto: [] } } } : {}),
+    source: { hosting: { provider: 'fixture-imperative' }, domain: 'source.example.com', services: {},
+      ...(hasDatabase ? { database: { provider: 'fixture-imperative', version: 16 } } : {}),
+      ...(hasFiles ? { storage: { files: { provider: 'fixture-imperative', type: 'bucket', region: 'us-east-1', injectInto: [] } } } : {}),
     },
     target: { hosting: { provider: 'cloudrun', engine: 'opentofu' }, services: {},
       ...(hasDatabase ? { database: { provider: 'cloudsql', version: 16 } } : {}),
@@ -125,11 +132,11 @@ describe('cutover under a verified pause', () => {
     const route = { pending: false, forwarded: false };
     let paused = false;
     const action = (id: string, operation: string, name: string, metadata: Record<string, string> = {}) => ({
-      id: `maintenance:source:${id}`, type: 'noop', verified: true, resource: { kind: 'maintenance', name, provider: 'cloudrun' },
+      id: `maintenance:source:${id}`, type: 'noop', verified: true, resource: { kind: 'maintenance', name, provider: 'fixture-imperative' },
       metadata: { operation, ...metadata },
     });
     vi.spyOn(PlanService.prototype, 'plan').mockImplementation(async () => ({ blocked: [], actions: [
-      { id: 'domain:source', type: 'noop', verified: true, resource: { kind: 'domain', name: hostname, provider: 'cloudrun' } },
+      { id: 'domain:source', type: 'noop', verified: true, resource: { kind: 'domain', name: hostname, provider: 'fixture-imperative' } },
       ...(paused ? [action('edge', 'maintenanceEdgeEnable', hostname, { hostname }),
         action('workload:web', 'maintenanceWorkloadSuspend', 'web', { serviceId: 'web-id', workloadKind: 'web' })] : []),
       ...(sourceSpec().domainTarget ? [{ ...action('traffic', 'maintenanceEdgeRoute', hostname, { targetEnvironment: 'target', targetService: 'web' }),
@@ -289,12 +296,12 @@ describe('cutover under a verified pause', () => {
         } });
       } else {
         new SpecStore().merge(f.project, { environments: {
-          source: { storage: { uploads: { provider: 's3', type: 'bucket', region: 'us-east-1', injectInto: [] } } },
+          source: { storage: { uploads: { provider: 'fixture-imperative', type: 'bucket', region: 'us-east-1', injectInto: [] } } },
           target: { storage: { uploads: { provider: 'gcs', type: 'bucket', region: 'us-central1', injectInto: [] } } },
         } });
         const source = f.ctx.repos.environments.findByProjectAndName(f.project.id, 'source')!;
         f.ctx.repos.environments.updatePlatformBindings(source.id, { storage: { uploads: {
-          provider: 's3', externalId: 'source-files', instanceScope: { accountId: 'fixture', region: 'us-east-1' },
+          provider: 'fixture-imperative', externalId: 'source-files', instanceScope: { projectId: 'fixture', environmentId: 'source' },
         } } });
         const target = f.ctx.repos.environments.findById(f.target.id)!;
         f.ctx.repos.environments.updatePlatformBindings(target.id, { engine: { ...target.platformBindings.engine as engine.EngineBinding, storage: ['uploads'] } });
@@ -363,12 +370,12 @@ describe('cutover under a verified pause', () => {
     const receipt = f.current().finalCopy;
     const applies = f.apply.mock.calls.length;
     new SpecStore().merge(f.project, { environments: {
-      source: { storage: { uploads: { provider: 's3', type: 'bucket', region: 'us-east-1', injectInto: [] } } },
+      source: { storage: { uploads: { provider: 'fixture-imperative', type: 'bucket', region: 'us-east-1', injectInto: [] } } },
       target: { storage: { uploads: { provider: 'gcs', type: 'bucket', region: 'us-central1', injectInto: [] } } },
     } });
     const source = f.ctx.repos.environments.findByProjectAndName(f.project.id, 'source')!;
     f.ctx.repos.environments.updatePlatformBindings(source.id, { storage: { uploads: {
-      provider: 's3', externalId: 'app-uploads', instanceScope: { accountId: 'fixture', region: 'us-east-1' },
+      provider: 'fixture-imperative', externalId: 'app-uploads', instanceScope: { projectId: 'fixture', environmentId: 'source' },
     } } });
     const destination = f.ctx.repos.environments.findById(f.target.id)!;
     const binding = destination.platformBindings.engine as engine.EngineBinding;
@@ -562,7 +569,7 @@ describe('data-only rehearsals', () => {
     const source = f.ctx.repos.environments.findByProjectAndName(f.project.id, 'source');
     if (!source) throw new Error('Missing source fixture');
     f.ctx.repos.environments.updatePlatformBindings(source.id, { storage: {
-      files: { provider: 's3', externalId: 'other-files', instanceScope: { accountId: 'fixture', region: 'us-east-1' } },
+      files: { provider: 'fixture-imperative', externalId: 'other-files', instanceScope: { projectId: 'fixture', environmentId: 'source' } },
     } });
     expect(await f.run(approval)).toMatchObject({ ok: false, error: { message: expect.stringContaining('copyOnly="preview"') } });
     expect(transfer.runTransferJob).not.toHaveBeenCalled();
@@ -945,7 +952,7 @@ describe('all declared application buckets are required', () => {
     await expect(f.migrate({ copyData: true, refreshData: true })).resolves.toMatchObject({ status: 'migrated' });
     const source = f.ctx.repos.environments.findByProjectAndName(f.project.id, 'source')!;
     f.ctx.repos.environments.updatePlatformBindings(source.id, { storage: { files: {
-      provider: 's3', externalId: 'different-bucket', instanceScope: { accountId: 'fixture', region: 'us-east-1' },
+      provider: 'fixture-imperative', externalId: 'different-bucket', instanceScope: { projectId: 'fixture', environmentId: 'source' },
     } } });
     await expect(f.migrate()).resolves.toMatchObject({ status: 'blocked' });
     expect(f.releaseCalls()).toHaveLength(1);
@@ -978,5 +985,88 @@ it('blocks Railway source environments fail-closed before setup, verifyOnly, cop
   expect(transfer.runTransferJob).not.toHaveBeenCalled();
   expect(launch.launchEnvironment).not.toHaveBeenCalled();
   expect(dbAccess).not.toHaveBeenCalled();
+});
+
+it('still finishes pending GCP cleanup for an interrupted Railway transfer so the target lease unblocks', async () => {
+  const f = fixture('database');
+  new SpecStore().merge(f.project, { environments: {
+    source: { hosting: { provider: 'railway' }, database: { provider: 'railway' } },
+  } });
+  const pending = {
+    gcpProjectId: 'fixture-project',
+    region: 'us-central1',
+    jobId: 'hv-migrate-database-interrupted',
+    jobUid: 'uid-1',
+    ownershipToken: 'owner-1',
+    secretIds: ['hv-migrate-database-interrupted-source-database-url'],
+    dump: { bucket: 'hv-staging-bucket', object: 'interrupted.dump', generation: '42' },
+    recordedAt: Date.now() - 60 * 60 * 1000,
+  };
+  const lease = acquireMigrationTargetLease(f.project.id, 'target')!;
+  lease.record(pending);
+  lease.close();
+  vi.spyOn(transfer, 'verifyTransferResourcesAbsent').mockResolvedValueOnce(false);
+  const recover = vi.spyOn(transfer, 'recoverTerminalTransferResources').mockResolvedValueOnce(true);
+
+  const result = await f.migrate({});
+  expect(result).toMatchObject({
+    status: 'blocked',
+    message: expect.stringMatching(/Cleaned up the interrupted transfer resources.*Railway.*no longer supported/i),
+  });
+  expect(recover).toHaveBeenCalledWith(expect.objectContaining({ gcpProjectId: 'fixture-project' }), pending);
+  const afterLease = acquireMigrationTargetLease(f.project.id, 'target')!;
+  expect(afterLease.pending()).toBeUndefined();
+  afterLease.close();
+  expect(transfer.runTransferJob).not.toHaveBeenCalled();
+  expect(launch.launchEnvironment).not.toHaveBeenCalled();
+});
+
+it('fails closed before target provisioning for OpenTofu-managed cutover', async () => {
+  const cutoverFixture = fixture('database');
+  new SpecStore().merge(cutoverFixture.project, { environments: {
+    source: { hosting: { provider: 'cloudrun' } },
+  } });
+  expect(await cutoverFixture.migrate({ cutover: true })).toMatchObject({
+    status: 'blocked',
+    message: expect.stringMatching(/Guided cutover is not available.*OpenTofu engine/i),
+  });
+  expect(launch.launchEnvironment).not.toHaveBeenCalled();
+});
+
+it('fails closed before target provisioning for unsupported OpenTofu-managed bucket storage', async () => {
+  const bucketFixture = fixture('files');
+  new SpecStore().merge(bucketFixture.project, { environments: {
+    source: { storage: { files: { provider: 's3', type: 'bucket', region: 'us-east-1', injectInto: [] } } },
+  } });
+  expect(await bucketFixture.migrate({ copyData: true, refreshData: true })).toMatchObject({
+    status: 'blocked',
+    message: expect.stringMatching(/Guided bucket migration from s3 storage/i),
+  });
+  expect(launch.launchEnvironment).not.toHaveBeenCalled();
+});
+
+it('fails closed before remote transfer for Cloud SQL sources and local Unix socket database URLs', async () => {
+  const sqlFixture = fixture('database');
+  new SpecStore().merge(sqlFixture.project, { environments: {
+    source: { database: { provider: 'cloudsql', version: 16 } },
+  } });
+  expect(await sqlFixture.migrate({ copyData: true, refreshData: true })).toMatchObject({
+    status: 'blocked',
+    message: expect.stringMatching(/Cloud SQL.*local Unix socket proxy/i),
+  });
+  expect(transfer.runTransferJob).not.toHaveBeenCalled();
+});
+
+it('rejects a local Unix socket URL before invoking a remote Cloud Run transfer job', async () => {
+  const socketFixture = fixture('database');
+  vi.spyOn(access, 'acquireManagedDatabaseAccess').mockResolvedValue({ ok: true, lease: {
+    withConnection: async (operation: (url: string) => unknown) => operation('postgresql://user:pw@localhost/app?host=%2Ftmp%2Fhv-cloudsql-123'),
+    release: async () => ({ status: 'no_op' }),
+  } } as any);
+  expect(await socketFixture.migrate({ copyData: true, refreshData: true })).toMatchObject({
+    status: 'blocked',
+    message: expect.stringMatching(/local address or Unix socket/i),
+  });
+  expect(transfer.runTransferJob).not.toHaveBeenCalled();
 });
 
