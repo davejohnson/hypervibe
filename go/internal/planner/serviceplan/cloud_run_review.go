@@ -143,7 +143,7 @@ func (c *configuration) bindServices(t CloudRunTarget) bool {
 	}
 	seen := make(map[string]bool)
 	for key, svc := range services {
-		name := c.Resources[service+"."+key].Name
+		name := c.Resources[cloudRun+"."+key].Name
 		if seen[name] || svc.Name == "" || svc.Name != t.ServiceIDs[name] || svc.Project != t.GCPProjectID || svc.Location != t.Region {
 			return false
 		}
@@ -267,7 +267,7 @@ func CheckCloudRunReview(ctx context.Context, t CloudRunTarget, raw, file, confi
 	if err != nil {
 		return errors.New("saved Cloud Run inspection failed")
 	}
-	p, err := parsed.Preview(saved.Resources)
+	p, err := parsed.Preview("gcp", saved.Resources)
 	if err != nil || len(p.Blockers) != 0 || len(p.UnmanagedDeletes) != 0 || len(r.Actions) != len(p.Actions) {
 		return errors.New("incomplete or blocked Cloud Run plan")
 	}

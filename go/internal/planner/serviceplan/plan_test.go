@@ -20,7 +20,7 @@ func recordedPlan(t *testing.T) []byte {
 }
 
 func TestRecordedDecisions(t *testing.T) {
-	p, err := serviceplan.Preview(recordedPlan(t))
+	p, err := serviceplan.Preview("gcp", recordedPlan(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -79,13 +79,13 @@ func TestRejectIncompleteRecordings(t *testing.T) {
 			if bytes.Equal(raw, recorded) {
 				t.Fatal("recording no longer contains the intended field")
 			}
-			p, err := serviceplan.Preview(raw)
+			p, err := serviceplan.Preview("gcp", raw)
 			if err == nil || len(p.Actions) != 0 || strings.Contains(err.Error(), "private-marker") {
 				t.Fatal("invalid observation was accepted or reflected")
 			}
 		})
 	}
-	if _, err := serviceplan.Preview(append(recorded, '{', '}')); err == nil {
+	if _, err := serviceplan.Preview("gcp", append(recorded, '{', '}')); err == nil {
 		t.Fatal("accepted a trailing document")
 	}
 }
@@ -100,8 +100,70 @@ func TestRejectInvalidInspectionPaths(t *testing.T) {
 			Address: address, Type: "google_cloud_run_v2_service", Action: "update", Sensitive: new(false),
 			Attributes: []string{"template"}, Paths: [][]serviceplan.Step{{{Name: "template"}, step}},
 		}}}
-		if p, err := inspection.Preview(resources); err == nil || len(p.Actions) != 0 {
+		if p, err := inspection.Preview("gcp", resources); err == nil || len(p.Actions) != 0 {
 			t.Errorf("accepted invalid path step %+v", step)
 		}
+	}
+}
+
+func TestServiceScaling(t *testing.T) {
+	for _, tc := range []struct {
+		provider, kind, block, min, max string
+		access                          []serviceplan.Access
+	}{
+		{"aws", "aws_ecs_express_gateway_service", "scaling_target", "min_task_count", "max_task_count", nil},
+		{"azure", "azurerm_container_app", "template", "min_replicas", "max_replicas",
+			[]serviceplan.Access{{Field: "ingress.0.external_enabled", From: "internal ingress only", To: "internal ingress only"}}},
+	} {
+		t.Run(tc.provider, func(t *testing.T) {
+			m := serviceplan.Resource{Kind: "service", Name: "web", ID: "service:web", Billable: true,
+				CostAttributes: []string{tc.block + ".*." + tc.min, tc.block + ".*." + tc.max}}
+			root, index, leaf := serviceplan.Step{Name: tc.block}, serviceplan.Step{Name: "0", Index: true}, serviceplan.Step{Name: tc.min}
+			c := serviceplan.Change{Address: tc.kind + ".web", Type: tc.kind, Action: "update", Sensitive: new(false),
+				Access: tc.access, Attributes: []string{tc.block}, Paths: [][]serviceplan.Step{{root, index, leaf}}}
+			preview := func(c serviceplan.Change, m serviceplan.Resource) (serviceplan.Plan, error) {
+				in := serviceplan.Inspection{Changes: []serviceplan.Change{c}, Unsupported: []string{}}
+				return in.Preview(tc.provider, map[string]serviceplan.Resource{c.Address: m})
+			}
+			p, err := preview(c, m)
+			if err != nil || len(p.Actions) != 1 || !p.Actions[0].Billable || !p.Actions[0].RequiresConfirm ||
+				!slices.Equal(p.Confirmations(), []string{"service:web"}) {
+				t.Fatalf("expected cost confirmation for resize, got %+v, %v", p, err)
+			}
+			reject := func(reason string, change serviceplan.Change, mapping serviceplan.Resource) {
+				t.Helper()
+				if p, err := preview(change, mapping); err == nil || len(p.Actions) != 0 {
+					t.Errorf("accepted %s", reason)
+				}
+			}
+			missing := m
+			missing.CostAttributes = m.CostAttributes[1:]
+			reject("missing minimum cost", c, missing)
+			for reason, paths := range map[string][][]serviceplan.Step{
+				"numeric map key": {{root, {Name: "0"}, leaf}},
+				"second block":    {{root, {Name: "1", Index: true}, leaf}},
+				"unknown parent":  {{root}},
+				"mixed update":    {c.Paths[0], {root, index, {Name: "other"}}},
+			} {
+				bad := c
+				bad.Paths = paths
+				reject(reason, bad, m)
+			}
+			bad := c
+			bad.Action = "replace"
+			reject("replacement", bad, m)
+			bad = c
+			bad.ConfirmAccess = true
+			reject("access approval", bad, m)
+			bad = c
+			bad.Access = []serviceplan.Access{{Field: "ingress.0.external_enabled", From: "internal ingress only", To: "internet ingress enabled"}}
+			reject("changed ingress", bad, m)
+			bad.Access = []serviceplan.Access{{Field: "ingress.0.external_enabled", From: "private-marker", To: "private-marker"}}
+			reject("unknown ingress", bad, m)
+			if tc.provider == "azure" {
+				bad.Access = nil
+				reject("missing ingress", bad, m)
+			}
+		})
 	}
 }
