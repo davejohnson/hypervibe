@@ -1,7 +1,9 @@
 #!/usr/bin/env node
 
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 import process from 'node:process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -57,7 +59,14 @@ export function parseNpmViewStatus(result, expectedVersion) {
     const gitHead = typeof entry?.gitHead === 'string' && /^[0-9a-f]{40}$/i.test(entry.gitHead)
       ? entry.gitHead
       : undefined;
-    return { status: 'published', ...(gitHead ? { gitHead } : {}) };
+    const tarball = typeof entry?.dist?.tarball === 'string' ? entry.dist.tarball : undefined;
+    const integrity = typeof entry?.dist?.integrity === 'string' ? entry.dist.integrity : undefined;
+    return {
+      status: 'published',
+      ...(gitHead ? { gitHead } : {}),
+      ...(tarball ? { tarball } : {}),
+      ...(integrity ? { integrity } : {}),
+    };
   }
 
   let jsonErrorCode;
@@ -120,6 +129,62 @@ function collectFiles(dir, out = []) {
   return out;
 }
 
+export function compareDirectoriesByteForByte(localDir, packedPaths, extractedPackageDir, spec, pluginDirName) {
+  const expected = [...packedPaths].sort();
+  const actual = collectFiles(extractedPackageDir)
+    .map((file) => path.relative(extractedPackageDir, file).split(path.sep).join('/'))
+    .sort();
+  if (JSON.stringify(actual) !== JSON.stringify(expected)) {
+    throw new Error(
+      `plugins/${pluginDirName} file list changed since ${spec} was published; bump plugins/${pluginDirName}/package.json version before releasing.`
+    );
+  }
+  for (const rel of expected) {
+    const localBytes = readFileSync(path.join(localDir, rel));
+    const publishedBytes = readFileSync(path.join(extractedPackageDir, rel));
+    if (Buffer.compare(localBytes, publishedBytes) !== 0) {
+      throw new Error(
+        `plugins/${pluginDirName}/${rel} changed since ${spec} was published; bump plugins/${pluginDirName}/package.json version before releasing.`
+      );
+    }
+  }
+}
+
+export async function assertPublishedTarballMatches(pluginDirName, pluginDir, packedPaths, spec, tarballUrl, integrity) {
+  if (!tarballUrl || !integrity || !/^sha512-[A-Za-z0-9+/=]+$/.test(integrity)) {
+    throw new Error(
+      `${spec} is already published on npm without verifiable tarball integrity metadata; bump plugins/${pluginDirName}/package.json before releasing.`
+    );
+  }
+  const parsedUrl = new URL(tarballUrl);
+  if (parsedUrl.origin !== 'https://registry.npmjs.org') {
+    throw new Error(`Refusing to fetch ${spec} tarball from unexpected origin ${parsedUrl.origin}.`);
+  }
+  const response = await fetch(tarballUrl, { signal: AbortSignal.timeout(30_000) });
+  if (!response.ok) {
+    throw new Error(`Could not fetch published tarball for ${spec} (HTTP ${response.status}).`);
+  }
+  const bytes = Buffer.from(await response.arrayBuffer());
+  const actualIntegrity = `sha512-${createHash('sha512').update(bytes).digest('base64')}`;
+  if (actualIntegrity !== integrity) {
+    throw new Error(`Published tarball integrity mismatch for ${spec}.`);
+  }
+
+  const scratch = mkdtempSync(path.join(tmpdir(), 'hv-plugin-tarball-'));
+  try {
+    const tgzPath = path.join(scratch, 'pkg.tgz');
+    writeFileSync(tgzPath, bytes);
+    execFileSync('tar', ['-xzf', tgzPath, '-C', scratch], { stdio: 'pipe' });
+    const packageDir = path.join(scratch, 'package');
+    if (!existsSync(packageDir)) {
+      throw new Error(`Published tarball for ${spec} did not contain a package/ directory.`);
+    }
+    compareDirectoriesByteForByte(pluginDir, packedPaths, packageDir, spec, pluginDirName);
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
+}
+
 function buildAndCheckPlugin(pluginDirName, repoRoot = REPO_ROOT) {
   const pluginDir = path.join(repoRoot, 'plugins', pluginDirName);
   const manifest = JSON.parse(readFileSync(path.join(pluginDir, 'package.json'), 'utf8'));
@@ -163,10 +228,10 @@ function buildAndCheckPlugin(pluginDirName, repoRoot = REPO_ROOT) {
     throw new Error(`plugins/${pluginDirName}: sensitive files would be packed: ${sensitive.join(', ')}`);
   }
 
-  return { pluginDir, manifest, fileCount: packedPaths.length };
+  return { pluginDir, manifest, packedPaths };
 }
 
-export function runPluginsRelease(mode, repoRoot = REPO_ROOT) {
+export async function runPluginsRelease(mode, repoRoot = REPO_ROOT) {
   if (mode !== '--check' && mode !== '--publish') {
     throw new Error('Usage: node scripts/plugins-release.mjs <--check|--publish>');
   }
@@ -180,10 +245,10 @@ export function runPluginsRelease(mode, repoRoot = REPO_ROOT) {
   }
 
   for (const pluginDirName of FIRST_PARTY_PLUGINS) {
-    const { pluginDir, manifest, fileCount } = buildAndCheckPlugin(pluginDirName, repoRoot);
+    const { pluginDir, manifest, packedPaths } = buildAndCheckPlugin(pluginDirName, repoRoot);
     const spec = `${manifest.name}@${manifest.version}`;
     if (mode === '--check') {
-      console.log(`OK: ${spec} (${fileCount} packed files)`);
+      console.log(`OK: ${spec} (${packedPaths.length} packed files)`);
       continue;
     }
 
@@ -194,8 +259,13 @@ export function runPluginsRelease(mode, repoRoot = REPO_ROOT) {
     if (view.error) throw view.error;
     const state = parseNpmViewStatus(view, manifest.version);
     if (state.status === 'published') {
-      assertPublishedPluginUnchanged(pluginDirName, spec, state.gitHead, repoRoot);
-      console.log(`Skipping ${spec} (already published and unchanged since ${state.gitHead.slice(0, 8)}).`);
+      if (state.gitHead) {
+        assertPublishedPluginUnchanged(pluginDirName, spec, state.gitHead, repoRoot);
+        console.log(`Skipping ${spec} (already published and unchanged since ${state.gitHead.slice(0, 8)}).`);
+      } else {
+        await assertPublishedTarballMatches(pluginDirName, pluginDir, packedPaths, spec, state.tarball, state.integrity);
+        console.log(`Skipping ${spec} (already published and verified byte-identical to npm tarball).`);
+      }
       continue;
     }
 
@@ -208,5 +278,5 @@ export function runPluginsRelease(mode, repoRoot = REPO_ROOT) {
 }
 
 if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
-  runPluginsRelease(process.argv[2]);
+  await runPluginsRelease(process.argv[2]);
 }

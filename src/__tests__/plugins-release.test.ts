@@ -14,12 +14,19 @@ interface PluginsReleaseModule {
   parseNpmViewStatus: (
     result: { status: number | null; signal?: string | null; stdout?: string; stderr?: string },
     expectedVersion: string
-  ) => { status: 'published'; gitHead?: string } | { status: 'unpublished' };
+  ) => { status: 'published'; gitHead?: string; tarball?: string; integrity?: string } | { status: 'unpublished' };
   assertPublishedPluginUnchanged: (
     pluginDirName: string,
     spec: string,
     publishedGitHead: string | undefined,
     repoRoot?: string
+  ) => void;
+  compareDirectoriesByteForByte: (
+    localDir: string,
+    packedPaths: string[],
+    extractedPackageDir: string,
+    spec: string,
+    pluginDirName: string
   ) => void;
 }
 
@@ -118,5 +125,48 @@ describe('first-party plugin release pipeline', () => {
     const workflow = readFileSync(releaseWorkflowPath, 'utf8');
     expect(workflow).toMatch(/^\s{2}publish-plugins:\n[\s\S]*?needs:\s*\[publish-package\]/m);
     expect(workflow).toMatch(/needs:\s*\[release-mode,\s*publish-package,\s*publish-plugins,/);
+  });
+
+  it('compares extracted published tarball files byte-for-byte when gitHead is omitted on subdirectory publishes', async () => {
+    const { compareDirectoriesByteForByte, parseNpmViewStatus } = (await import(pluginsReleaseUrl)) as PluginsReleaseModule;
+    const tarball = 'https://registry.npmjs.org/@hypervibe/plugin-stripe/-/plugin-stripe-0.1.0.tgz';
+    const integrity = 'sha512-abc123==';
+    expect(parseNpmViewStatus({
+      status: 0,
+      stdout: JSON.stringify({ version: '0.1.0', dist: { tarball, integrity } }),
+      stderr: '',
+    }, '0.1.0')).toEqual({ status: 'published', tarball, integrity });
+
+    const scratch = mkdtempSync(path.join(tmpdir(), 'hv-tarball-parity-'));
+    try {
+      const localDir = path.join(scratch, 'local');
+      const extractedDir = path.join(scratch, 'extracted');
+      mkdirSync(path.join(localDir, 'dist'), { recursive: true });
+      mkdirSync(path.join(extractedDir, 'dist'), { recursive: true });
+      writeFileSync(path.join(localDir, 'package.json'), '{"name":"@hypervibe/plugin-stripe"}\n');
+      writeFileSync(path.join(extractedDir, 'package.json'), '{"name":"@hypervibe/plugin-stripe"}\n');
+      writeFileSync(path.join(localDir, 'dist/index.js'), 'export const ok = true;\n');
+      writeFileSync(path.join(extractedDir, 'dist/index.js'), 'export const ok = true;\n');
+
+      expect(() => compareDirectoriesByteForByte(
+        localDir,
+        ['package.json', 'dist/index.js'],
+        extractedDir,
+        '@hypervibe/plugin-stripe@0.1.0',
+        'stripe'
+      )).not.toThrow();
+
+      // Changed built output fails closed with version-bump guidance.
+      writeFileSync(path.join(localDir, 'dist/index.js'), 'export const ok = false;\n');
+      expect(() => compareDirectoriesByteForByte(
+        localDir,
+        ['package.json', 'dist/index.js'],
+        extractedDir,
+        '@hypervibe/plugin-stripe@0.1.0',
+        'stripe'
+      )).toThrow(/dist\/index\.js changed.*bump plugins\/stripe\/package\.json version/);
+    } finally {
+      rmSync(scratch, { recursive: true, force: true });
+    }
   });
 });
