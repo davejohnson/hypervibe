@@ -97,8 +97,9 @@ On every request the candidate checks `HYPERVIBE_DATA_DIR` or the default
 `~/.hypervibe`. In a missing or empty directory, supply `provider` and optionally
 `scope` and `resource: "connection"` to exercise the missing-access handoff.
 Scope accepts a Google project ID, AWS account ID or Azure subscription ID.
-With an existing database, a provider check stops without requesting new
-credentials. Keep installations and agent registrations on TypeScript for
+With existing files, a provider check stops without opening them or requesting
+new credentials. Only discovery reads saved connection statuses.
+Keep installations and agent registrations on TypeScript for
 live checks, plugins, sign-in, planning and writes.
 
 ### Reading saved connections

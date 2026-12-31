@@ -1,10 +1,21 @@
 package state
 
 import (
+	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
 )
+
+func TestCancelledProfileCheckCannotAllowSetup(t *testing.T) {
+	t.Setenv("HYPERVIBE_DATA_DIR", t.TempDir())
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := RequireEmptyProfile(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected cancellation, got %v", err)
+	}
+}
 
 func TestReplacedEmptyDirectoryIsNotFresh(t *testing.T) {
 	dir := t.TempDir()
