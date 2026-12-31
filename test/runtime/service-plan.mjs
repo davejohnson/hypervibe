@@ -4,8 +4,10 @@ import './offline.mjs';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { parseEnginePlan, translateEnginePlan } from '../../.build/runtime-source/adapters/engine/opentofu/plan-mapping.js';
+import { declarationOutputName, previousProjectMappings, projectDeclarationOutput } from '../../.build/runtime-source/adapters/engine/opentofu/project-declarations.js';
 import { buildAwsConfiguration } from '../../.build/runtime-source/adapters/providers/aws/tofu/aws-engine.config.js';
 import { buildAzureEnvironmentConfiguration } from '../../.build/runtime-source/adapters/providers/azure/tofu/azure-engine.config.js';
+import { buildCloudRunConfiguration } from '../../.build/runtime-source/adapters/providers/gcp/tofu/gcp-engine.backend.js';
 import { storedAccess } from '../../.build/runtime-source/domain/plan/access-review.js';
 import { structuredEngineOperations } from '../../.build/runtime-source/domain/plan/engine-operations.js';
 import { requiresActionConfirmation } from '../../.build/runtime-source/domain/plan/plan.types.js';
@@ -77,6 +79,15 @@ function sample(provider, configuration, name, ...rows) {
   return compare(provider, 'synthetic ' + provider + ' ' + name, { parsed, resources });
 }
 
+function checkDestroy(result, id, ...addresses) {
+  const { Actions, Blockers, UnmanagedDeletes } = result.expected;
+  assert.deepEqual(Actions.map(a => [a.ID, a.Type, a.Billable, a.RequiresConfirm]), [[id, 'destroy', false, true]]);
+  assert.deepEqual(Actions[0].Operations, addresses.map(address => ({ address, operation: 'delete' })));
+  assert.deepEqual(result.confirmations, [id]);
+  assert.deepEqual(Blockers, []);
+  assert.deepEqual(UnmanagedDeletes, []);
+}
+
 const aws = (minInstances, maxInstances) => buildAwsConfiguration({
   accountId: '111122223333', region: 'us-west-2', prefix: 'hv-app-aws', environmentId: 'ENV1', parameterPath: '/hypervibe/env1/',
   services: [{ logicalName: 'web', resourceName: 'hv-app-aws-web', initialImageUri: 'example.invalid/web:1', minInstances, maxInstances,
@@ -103,6 +114,9 @@ for (const [provider, config, address, scale] of [
   const created = sample(provider, config, 'create', row(address, ['create'], { before: null, after: before }));
   assert.deepEqual(created.expected.Actions.map(a => [a.Type, a.Billable, a.RequiresConfirm]), [['create', true, provider === 'azure']]);
   assert.deepEqual(created.confirmations, [id]);
+  const staleCreate = structuredClone(created.observation);
+  staleCreate.resources[address].requiresConfirm = true;
+  created.invalid['creation using a retirement mapping'] = staleCreate;
   const old = { ...before, [provider === 'aws' ? 'service_name' : 'name']: 'previous-web' };
   for (const [name, order, change] of [
     ['create then delete', ['create', 'delete'], { before: old, after: before }],
@@ -123,10 +137,40 @@ for (const [provider, config, address, scale] of [
     assert.deepEqual(larger.confirmations, [id]);
   }
   const orphan = address.split('.')[0] + '.orphan';
+  const managed = row(address, ['delete'], { before, after: null });
+  const teardown = sample(provider, config, 'managed delete', managed);
+  checkDestroy(teardown, id, address);
+  const wrong = structuredClone(teardown.observation);
+  Object.assign(wrong.resources[address], { actionId: 'service:other', name: 'other' });
+  teardown.invalid['delete attributed to another service'] = wrong;
+  const foreign = structuredClone(teardown.observation);
+  foreign.resources[address].costAttributes = provider === 'aws'
+    ? azure(1, 3).resources['azurerm_container_app.web'].costAttributes
+    : aws(1, 3).resources['aws_ecs_express_gateway_service.web'].costAttributes;
+  teardown.invalid['active mapping with foreign pricing'] = structuredClone(foreign);
+  foreign.resources[address].requiresConfirm = true;
+  teardown.invalid['retirement with foreign pricing'] = foreign;
+  const partial = structuredClone(teardown.observation);
+  delete partial.resources[address].billable;
+  teardown.invalid['pricing without billable service'] = partial;
+  const incomplete = structuredClone(teardown.observation);
+  const [change] = incomplete.parsed.changes;
+  const nameField = provider === 'aws' ? 'service_name' : 'name';
+  change.changedAttributes = change.changedAttributes.filter(field => field !== nameField);
+  change.changedAttributePaths = change.changedAttributePaths.filter(path => path[0] !== nameField);
+  teardown.invalid['deletion without a service name'] = incomplete;
   const deletion = sample(provider, config, 'unmanaged delete', row(orphan, ['delete'], { before, after: null }));
   assert.deepEqual(deletion.expected.Actions, []);
   assert.equal(deletion.expected.Blockers.length, 1);
   assert.deepEqual(deletion.expected.UnmanagedDeletes, [orphan]);
+  const mixed = sample(provider, config, 'managed and unmanaged deletes', managed, row(orphan, ['delete'], { before, after: null }));
+  assert.deepEqual(mixed.expected.Actions, teardown.expected.Actions);
+  assert.deepEqual(mixed.expected.Blockers, deletion.expected.Blockers);
+  assert.deepEqual(mixed.expected.UnmanagedDeletes, [orphan]);
+  assert.deepEqual(mixed.confirmations, [id]);
+  const missing = structuredClone(mixed.observation);
+  missing.parsed.changes.shift();
+  mixed.invalid['missing observed service'] = missing;
 }
 
 const internal = azure(1, 3, false);
@@ -147,6 +191,62 @@ const gateway = express.files['tasks.tf.json'].resource.aws_ecs_express_gateway_
 sample('aws', express, 'replace with changed network', row('aws_ecs_express_gateway_service.web', ['create', 'delete'], {
   before: { ...gateway, network_configuration: [{ subnets: ['previous'] }] }, after: gateway,
 }));
+
+// Resolve a removed service through the shipping project-state reader. The
+// stored ID and the plan agree even in the wrong-account counterexample.
+for (const [scope, config, address, service, nativeId] of [
+  [{ provider: 'aws', accountId: '111122223333', region: 'us-west-2', prefix: 'hv-app-aws' },
+    express, 'aws_ecs_express_gateway_service.web', { ...gateway, cluster: 'hv-app-aws' },
+    'arn:aws:ecs:us-west-2:111122223333:service/hv-app-aws/hv-app-aws-web'],
+  [{ provider: 'azure', subscriptionId, resourceGroup: 'hv-app' },
+    internal, 'azurerm_container_app.web', privateWeb, group + '/Microsoft.App/containerApps/hv-app-web'],
+]) {
+  const { provider } = scope;
+  const state = { partition: 'environment', provider, environmentId: 'ENV1' };
+  const before = { ...service, id: nativeId, tags: { 'managed-by': 'hypervibe', 'hv-environment': 'env1' } };
+  const change = row(address, ['delete'], { before, after: null });
+  const prior = projectDeclarationOutput(config).output[declarationOutputName].value;
+  prior.managed[address].id = nativeId;
+  const shown = JSON.stringify({ resource_changes: [change], output_changes: { [declarationOutputName]: { before: prior } } });
+  const resources = previousProjectMappings(shown, state, scope);
+  checkDestroy(sample(provider, { resources }, 'removed service', change), 'service:web', address);
+  // Recovery from an applied declaration retains identity and mandatory
+  // confirmation, without the old configuration's pricing attributes.
+  const { actionId, kind, name, requiresConfirm } = resources[address];
+  const recovered = { resources: { [address]: { actionId, kind, name, requiresConfirm } } };
+  const removal = sample(provider, recovered, 'applied declaration', change);
+  checkDestroy(removal, 'service:web', address);
+  const unverified = structuredClone(removal.observation);
+  delete unverified.resources[address].requiresConfirm;
+  removal.invalid['incomplete retirement mapping'] = unverified;
+  if (provider === 'azure') {
+    const stale = structuredClone(removal.observation);
+    stale.parsed.changes[0].access[0].to = 'internal ingress only';
+    removal.invalid['ingress retained after deletion'] = stale;
+  }
+  const foreign = previousProjectMappings(shown, state, { ...scope, accountId: '444455556666', subscriptionId: 'different' });
+  const blocked = sample(provider, { resources: foreign }, 'wrong account', change);
+  assert.deepEqual(blocked.expected.Actions, []);
+  assert.equal(blocked.expected.Blockers.length, 1);
+  assert.deepEqual(blocked.expected.UnmanagedDeletes, [address]);
+}
+
+const retired = buildCloudRunConfiguration({
+  projectId: 'synthetic-project', region: 'us-central1', services: [], retiredServices: ['Web-Api'],
+});
+const retiredService = 'google_cloud_run_v2_service.web_api';
+const retiredGrant = 'google_cloud_run_v2_service_iam_member.web_api_public';
+const removal = sample('gcp', retired, 'retired public service',
+  row(retiredGrant, ['delete'], { before: { member: 'allUsers', role: 'roles/run.invoker' }, after: null }),
+  row(retiredService, ['delete'], { before: { name: 'web-api' }, after: null }),
+);
+checkDestroy(removal, 'service:Web-Api', retiredGrant, retiredService);
+const retainedGrant = structuredClone(removal.observation);
+retainedGrant.parsed.changes[0].access[0].to = 'anyone on the internet';
+removal.invalid['grant retained after deletion'] = retainedGrant;
+const foreignRetirement = structuredClone(removal.observation);
+foreignRetirement.resources[retiredService].requiresConfirm = true;
+removal.invalid['non-GCP retirement mapping'] = foreignRetirement;
 
 const synthetic = sample.bind(null, 'gcp', recording);
 synthetic('unchanged without values', row(web, ['no-op']));
@@ -169,7 +269,7 @@ synthetic('create with public grant', row(web, ['create']), row(grant, ['create'
 synthetic('replace', row(web, ['create', 'delete'], { before: { name: 'old' }, after: { name: 'new' } }));
 synthetic('replace and remove public grant', row(web, ['delete','create'], { before: { name: 'old' }, after: { name: 'new' } }),
   row(grant, ['delete'], { before: { member: 'allUsers', role: 'roles/run.invoker' }, after: null }));
-synthetic('destroy', row(web, ['delete']));
+synthetic('destroy', row(web, ['delete'], { before: { name: 'invoker' }, after: null }));
 synthetic('adopt', row(web, ['no-op'], { importing: { id: 'fixture' } }));
 synthetic('adopt and resize', row(web, ['update'], {
   importing: { id: 'fixture' }, after_unknown: { template: [{ containers: [{ resources: [{ limits: { memory: true } }] }] }] },
