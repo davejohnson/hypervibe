@@ -240,7 +240,8 @@ async function runLaunch(ctx: CommandContext, params: {
 
   const routes = environmentHttpsRoutes(environmentSpec);
   const registrationDomain = environmentSpec.domainRegistration?.register && routes[0]?.domain;
-  const missingDns = routes.filter(route => !route.dns && route.domain !== registrationDomain);
+  const external = environmentSpec.googleHttpsLoadBalancer?.externalHostnames;
+  const missingDns = routes.filter(route => !route.dns && route.domain !== registrationDomain && !external?.includes(route.domain));
   if (missingDns.length) {
     const repository = parseGitHubRepoFromRemote(params.project.gitRemoteUrl ?? params.spec.gitRemoteUrl);
     const discovered: Array<{ hostname: string; dns: DnsSpec }> = [];
@@ -470,7 +471,8 @@ async function runLaunch(ctx: CommandContext, params: {
   const primary = environmentSpec.domain ? domains[0] : undefined;
   const publicService = desiredDomainServiceName(environmentSpec);
   const serviceUrl = publicService && urls[publicService];
-  const preferred = primary ?? (publicService && routes.length === 1 && routes[0]?.service === publicService ? domains[0] : undefined);
+  const preferred = primary ?? (publicService && routes.length === 1 + (external?.length ?? 0)
+    && routes[0]?.service === publicService ? domains[0] : undefined);
   const customUrl = preferred?.status === 'serving' ? `https://${preferred.name}` : undefined;
   if (customUrl && !Object.hasOwn(environmentSpec.services, 'custom')) urls.custom = customUrl;
   const edge = environmentSpec.edgeDomain ? await publicEdgeStatus(ctx, params) : undefined;

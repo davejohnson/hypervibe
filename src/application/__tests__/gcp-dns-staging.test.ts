@@ -190,6 +190,65 @@ it.each(['changed-proof', 'certificate', 'listener', 'lost-authorization', 'reta
     expect(f.engine).not.toHaveBeenCalled();
   });
 
+it.each(['verified', 'mismatch', 'changed-before-apply'] as const)('extends a prior private authorization with two independently managed names (%s)', async scenario => {
+  const f = privateFrontend();
+  const route = f.spec.environments.staging?.googleHttpsLoadBalancer;
+  if (!route) throw new Error('missing frontend');
+  // Receipt written by the single-host release. The original authorization must remain untouched.
+  f.ctx.repos.environments.updatePlatformBindings(f.environment.id, { engine: { kind: 'opentofu', httpsFrontend: {
+    hostname: 'app.example.com', service: 'web', dnsPublication: 'unstarted', redirectHttpAttempted: false,
+    zone: { provider: 'aws', zoneId: 'Z123456', zoneName: 'example.com', scope: { accountId: '123456789012' } },
+  } } });
+  route.externalHostnames = ['client.other.example', 'planner.other.example'];
+  const extra = route.externalHostnames.map((domain, index) => {
+    const name = googleFrontendName(f.environment.id, domain);
+    const id = 'projects/demo-project/locations/global/dnsAuthorizations/' + name;
+    const proof = { name: '_acme-challenge_a123.' + domain + '.', type: 'CNAME', data: 'proof' + index + '.authorize.certificatemanager.goog.' };
+    return { domain, name, id, proof, address: 'google_certificate_manager_dns_authorization.https_' + name.slice(-24) };
+  });
+  const previous = fetch;
+  let applied = false;
+  vi.stubGlobal('fetch', async (input: string | URL | Request, init?: RequestInit) => {
+    const host = extra.find(h => String(input).endsWith('/dnsAuthorizations/' + h.name));
+    if (!host) return previous(input, init);
+    if (!applied) return new Response(null, { status: 404 });
+    return Response.json({ name: host.id, domain: host.domain, type: 'PER_PROJECT_RECORD',
+      dnsResourceRecord: scenario === 'mismatch' && host === extra[1] ? f.proof : host.proof });
+  });
+  const prepare = f.engine.getMockImplementation();
+  if (!prepare) throw new Error('missing engine fixture');
+  f.engine.mockImplementationOnce(async input => {
+    const plan = await prepare(input);
+    if (!plan.ok) return plan;
+    const action = plan.actions.find(a => a.id.startsWith('google-https:'));
+    if (!action) throw new Error('missing authorization action');
+    const addresses = extra.map(h => h.address);
+    expect(Object.keys(input.configuration.resources).filter(k => k.startsWith('google_certificate_manager_'))).toEqual([frontend.authorizationAddress, ...addresses]);
+    return { ...plan, actions: [{ ...action, metadata: { engineSegment: { ...plan.segment, addresses } } }] };
+  });
+  const plan = await f.plan();
+  if ('blocked' in plan) throw new Error(plan.blocked.join(' '));
+  if (scenario === 'changed-before-apply') f.proof.data = 'wrong.authorize.certificatemanager.goog.';
+  const apply = vi.spyOn(OpenTofuEngine.prototype, 'apply').mockImplementation(async () => {
+    applied = true;
+    for (const h of extra) f.resources.push({ address: h.address, mode: 'managed', values: { id: h.id, dns_resource_record: [h.proof] } });
+    return { outcomes: Object.fromEntries(extra.map(h => [h.address, 'succeeded'])), diagnostics: [] };
+  });
+  const result = await applyInfrastructureEngine(f.ctx, { ...f, specRevision: 1, planId: plan.planRunId, confirmActions: plan.confirmActions });
+  expect(f.prepare).not.toHaveBeenCalled();
+  expect(apply).toHaveBeenCalledTimes(scenario === 'changed-before-apply' ? 0 : 1);
+  if (scenario === 'changed-before-apply') return;
+  expect(result).toMatchObject({ kind: 'executed', result: { success: true } });
+  const expected = [f.proof, ...extra.map(h => h.proof)].map((p, i) => ({
+    name: i ? route.externalHostnames?.[i - 1] : route.hostname, status: 'pending',
+    ...(scenario === 'verified' && { verificationRecord: { name: p.name.slice(0, -1), type: 'CNAME', value: p.data.slice(0, -1) } }),
+  }));
+  expect(result).toHaveProperty('customDomains', expected);
+  expect(f.ctx.repos.environments.findById(f.environment.id)?.platformBindings.engine).toMatchObject({
+    httpsFrontend: { externalHostnames: route.externalHostnames, dnsPublication: 'unstarted' },
+  });
+});
+
 it.each(['verified', 'absent', 'mismatch'] as const)('reports only verified Google DNS instructions in the apply response (%s)', async state => {
   const f = privateFrontend();
   f.resources.length = 0;
@@ -384,6 +443,21 @@ it('verifies the original DNS zone before releasing an address from a fresh chec
   await expect(release()).rejects.toThrow(/public DNS record still sends traffic/);
   held.delete(hostname);
   await expect(release()).resolves.toBeUndefined();
+  const external = 'client.studio.example.com';
+  const externalRelease = () => frontend.verifyFrontendRelease(f.ctx, { ...f, environmentName: 'staging', specRevision: 1 }, ctx,
+    { ...prior, externalHostnames: [external] }, false);
+  // Unknown public DNS and an external A record still on this address must both prevent release.
+  await expect(externalRelease()).rejects.toThrow(/client.studio.example.com/);
+  let live = true;
+  vi.stubGlobal('fetch', async (url: URL) => {
+    if (url.pathname.includes('/addresses/')) return Response.json({ address: '192.0.2.1' });
+    if (url.hostname === 'dns.google') return Response.json({ Status: 0, TC: false, AD: false, CD: false,
+      Question: [{ name: external, type: 1 }], Answer: live ? [{ name: external, type: 1, data: '192.0.2.1' }] : [] });
+    return new Response(null, { status: 404 });
+  });
+  await expect(externalRelease()).rejects.toThrow(/client.studio.example.com/);
+  live = false;
+  await expect(externalRelease()).resolves.toBeUndefined();
 });
 
 function registrarFixture() {

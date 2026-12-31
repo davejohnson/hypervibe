@@ -1,5 +1,7 @@
+import { z } from 'zod';
 import { googleFrontendName } from '../../adapters/providers/gcp/tofu/gcp-https-load-balancer.js';
-import { observeGoogleHttps } from '../google-https-route.js';
+import { observeGoogleHttps, verifyFrontendPrerequisites } from '../google-https-route.js';
+import { PublicDnsClient } from '../../adapters/dns/public-dns.client.js';
 import type { EngineContext } from '../infrastructure-engine.js';
 import type { OpenTofuEngine } from '../../adapters/engine/opentofu/engine.js';
 import { expect, it, vi } from 'vitest';
@@ -16,6 +18,52 @@ function spec(budget?: number) {
   return projectSpecSchema.safeParse({ version: 1, project: 'sample', googleRoutingBudgetUsd: budget, environments: { staging: { hosting: { provider: 'cloudrun', region: 'us-central1' },
     services: { web: {} }, ...(budget !== undefined && { googleHttpsLoadBalancer: { hostname, service: 'web', dns: { provider: 'cloudflare', zone: { id: 'zone', accountId: 'account', name: 'example.com' } } } }) } } });
 }
+const others = ['client.studio.example', 'planner.studio.example'];
+function withNames(externalHostnames: string[]) {
+  const base = spec(30);
+  if (!base.success) throw base.error;
+  const staging = base.data.environments.staging;
+  return projectSpecSchema.safeParse({ ...base.data, environments: { staging: { ...staging,
+    googleHttpsLoadBalancer: { ...staging?.googleHttpsLoadBalancer, externalHostnames } } } });
+}
+
+it('keeps one route with a separate verification record and certificate entry per external hostname', () => {
+  const selected = withNames(others);
+  if (!selected.success) throw selected.error;
+  const env = selected.data.environments.staging;
+  if (!env?.googleHttpsLoadBalancer) throw new Error('missing route');
+  expect(environmentHttpsRoutes(env).map(r => r.domain)).toEqual([hostname, ...others]);
+  const input = buildEngineInput(selected.data, 'staging', { resourceNameFor: (name: string) => name, gcpProjectId: 'demo-project', region: 'us-central1', runtimeServiceAccountEmail: 'web@demo-project.iam.gserviceaccount.com' });
+  const build = (phase: 'authorize' | 'certificate' | 'serve') => {
+    const config = buildCloudRunConfiguration({ ...input, environmentId: 'ENV1',
+      httpsLoadBalancer: { ...env.googleHttpsLoadBalancer, hostname, service: 'web', phase, redirectHttp: true } });
+    return z.object({ resource: z.record(z.string(), z.record(z.string(), z.unknown())) })
+      .parse(config.files['https-load-balancer.tf.json']).resource;
+  };
+  const names = [hostname, ...others];
+  const proof = build('authorize');
+  expect(Object.keys(proof)).toEqual(['google_certificate_manager_dns_authorization']);
+  expect(proof.google_certificate_manager_dns_authorization?.https).toMatchObject({ domain: hostname });
+  expect(Object.values(proof.google_certificate_manager_dns_authorization ?? {}))
+    .toEqual(names.map(domain => expect.objectContaining({ domain, type: 'PER_PROJECT_RECORD' })));
+  const issuance = build('certificate');
+  expect(issuance.google_certificate_manager_certificate?.https).toMatchObject({ managed: [{ domains: names }] });
+  expect(issuance.google_compute_global_forwarding_rule).toBeUndefined();
+  const live = build('serve');
+  expect(Object.keys(live.google_compute_global_address ?? {})).toEqual(['https']);
+  expect(Object.values(live.google_certificate_manager_certificate_map_entry ?? {})).toEqual(names.map(h => expect.objectContaining({ hostname: h })));
+  expect(live.google_compute_url_map?.http_redirect).toMatchObject({
+    host_rule: others.map(h => ({ hosts: [h] })),
+    path_matcher: others.map(h => ({ default_url_redirect: [{ host_redirect: h, https_redirect: true, strip_query: false }] })),
+  });
+});
+
+it('refuses duplicate or unscoped hostnames', () => {
+  for (const names of [[hostname.toUpperCase()], ['a.example.com.', 'A.example.com'], ['*.example.com'], ['bad'], []]) {
+    expect(withNames(names).success).toBe(false);
+  }
+});
+
 it('honors a configured routing budget when opting into a Google frontend', () => {
   const selected = spec(30);
   if (!selected.success) throw new Error('invalid frontend fixture');
@@ -106,11 +154,16 @@ it('uses the HTTPS address for an optional HTTP redirect only when opening the l
   }
 });
 
-it('reads the owned DNS authorization before issuing traffic and verifies the managed frontend all the way to the Cloud Run backend', async () => {
+function graph(external: string[] = []) {
   const selected = spec(30);
   expect(selected.success).toBe(true);
-  if (!selected.success) return;
+  if (!selected.success) throw selected.error;
   const desired = selected.data.environments.staging!.googleHttpsLoadBalancer!;
+  const extras = external.map((domain, i) => ({
+    domain, id: googleFrontendName('env-id', domain),
+    record: { name: '_acme-challenge_b123.' + domain + '.', type: 'CNAME', data: 'alt' + i + '.authorize.certificatemanager.goog.' },
+  }));
+  if (external.length) desired.externalHostnames = external;
   const project = 'demo-project', projectNumber = '123456789012', short = googleFrontendName('env-id', hostname);
   const prefix = 'projects/' + project + '/locations/global/';
   const authId = prefix + 'dnsAuthorizations/' + short;
@@ -120,45 +173,125 @@ it('reads the owned DNS authorization before issuing traffic and verifies the ma
     adapter: { engineAccessToken: async () => 'fake-token' }, auth: {}, state: {} } as unknown as EngineContext;
   const state = { values: { root_module: { resources: [
     { mode: 'managed', address: 'google_certificate_manager_dns_authorization.https', values: { id: authId, dns_resource_record: [cname] } },
+    ...extras.map(h => ({ mode: 'managed', address: 'google_certificate_manager_dns_authorization.https_' + h.id.slice(-24),
+      values: { id: prefix + 'dnsAuthorizations/' + h.id, dns_resource_record: [h.record] } })),
     { mode: 'managed', address: 'google_compute_global_forwarding_rule.https', values: { id: 'projects/' + project + '/global/forwardingRules/' + short, forwarding_rule_id: '123' } },
   ] } }, format_version: '1.0' };
   const engine = { inspectState: async (input: { project: (value: unknown) => unknown }) => ({ ok: true, present: true, value: input.project(state) }) } as Pick<OpenTofuEngine, 'inspectState'>;
-  const fixture = { projectStatus: 200, authorize: false, certificate: false, forward: false, backend: 'web-staging', ipv6: false, redirect: false, redirectHost: hostname, referenceProject: project };
+  const fixture = { wrongMap: false, wrongRedirect: false, moved: false, unknown: false, cname: false, broken: false,
+    projectStatus: 200, authorize: false, certificate: false, forward: false, backend: 'web-staging', ipv6: false, redirect: false, redirectHost: hostname, referenceProject: project };
   const read = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
     const url = new URL(String(input));
     expect(init?.method ?? 'GET').toBe('GET');
     const json = (body: unknown) => Response.json(body);
+    const extra = extras.find(h => url.pathname.endsWith('/' + h.id));
+    if (extra && url.pathname.includes('/dnsAuthorizations/')) return json({ name: prefix + 'dnsAuthorizations/' + extra.id,
+      domain: extra.domain, type: 'PER_PROJECT_RECORD', dnsResourceRecord: extra.record });
     if (url.pathname.includes('/dnsAuthorizations/')) return fixture.authorize
       ? json({ name: authId, domain: hostname, type: 'PER_PROJECT_RECORD', dnsResourceRecord: cname }) : new Response(null, { status: 404 });
     if (url.hostname === 'cloudresourcemanager.googleapis.com' && url.pathname === '/v3/projects/' + project) {
       if (fixture.projectStatus !== 200) return new Response(null, { status: fixture.projectStatus });
       return json({ name: 'projects/' + projectNumber, projectId: project, state: 'ACTIVE' });
     }
-    if (url.pathname.includes('/certificates/')) return json({ managed: { state: fixture.certificate ? 'ACTIVE' : 'PROVISIONING', domains: [hostname], dnsAuthorizations: [authId.replace('projects/' + project + '/', 'projects/' + fixture.referenceProject + '/')] } });
+    if (url.pathname.includes('/certificates/')) return json({ managed: { state: fixture.certificate ? 'ACTIVE' : 'PROVISIONING', domains: [...external, hostname], dnsAuthorizations: [...extras.map(h => prefix + 'dnsAuthorizations/' + h.id), authId.replace('projects/' + project + '/', 'projects/' + fixture.referenceProject + '/')] } });
     if (url.pathname.endsWith('-http')) {
       const redirectLink = (path: string) => link(path) + '-http';
       if (!fixture.redirect) return new Response(null, { status: 404 });
       if (url.pathname.includes('/forwardingRules/')) return json({ id: '456', IPAddress: '192.0.2.1', IPProtocol: 'TCP', portRange: '80', target: redirectLink('global/targetHttpProxies') });
       if (url.pathname.includes('/targetHttpProxies/')) return json({ urlMap: redirectLink('global/urlMaps') });
-      if (url.pathname.includes('/urlMaps/')) return json({ defaultUrlRedirect: { hostRedirect: fixture.redirectHost, httpsRedirect: true, redirectResponseCode: 'PERMANENT_REDIRECT' } });
+      if (url.pathname.includes('/urlMaps/')) return json({
+        defaultUrlRedirect: { hostRedirect: fixture.redirectHost, httpsRedirect: true, redirectResponseCode: 'PERMANENT_REDIRECT' },
+        hostRules: extras.map(h => ({ hosts: [h.domain], pathMatcher: h.id })),
+        pathMatchers: extras.map(h => ({ name: h.id, defaultUrlRedirect: { hostRedirect: fixture.wrongRedirect ? hostname : h.domain,
+          httpsRedirect: true, redirectResponseCode: 'PERMANENT_REDIRECT' } })),
+      });
     }
     if (url.pathname.includes('/forwardingRules/')) return !fixture.forward ? new Response(null, { status: 404 }) : json({ id: '123', IPAddress: '192.0.2.1', IPProtocol: 'TCP', portRange: '443-443', target: link('global/targetHttpsProxies') });
     if (url.pathname.includes('/targetHttpsProxies/')) return json({ urlMap: link('global/urlMaps'), certificateMap: '//certificatemanager.googleapis.com/' + prefix + 'certificateMaps/' + short });
     if (url.pathname.includes('/urlMaps/')) return json({ defaultService: link('global/backendServices') });
     if (url.pathname.includes('/backendServices/')) return json({ loadBalancingScheme: 'EXTERNAL_MANAGED', backends: [{ group: link('regions/us-central1/networkEndpointGroups') }] });
     if (url.pathname.includes('/networkEndpointGroups/')) return json({ networkEndpointType: 'SERVERLESS', cloudRun: { service: fixture.backend } });
-    if (url.pathname.includes('/certificateMapEntries/')) return json({ hostname, certificates: [prefix + 'certificates/' + short] });
+    if (url.pathname.includes('/certificateMapEntries/')) {
+      expect(url.pathname).toContain('/certificateMaps/' + short + '/');
+      return json({ hostname: fixture.wrongMap ? hostname : extra?.domain ?? hostname, certificates: [prefix + 'certificates/' + short] });
+    }
     if (url.hostname === 'dns.google') {
       const type = Number(url.searchParams.get('type'));
+      const query = url.searchParams.get('name')?.replace(/\.$/, '');
+      if (query && external.includes(query)) {
+        return json({ Status: fixture.unknown ? 2 : 0, TC: false, AD: false, CD: false, Question: [{ type, name: query }],
+          Answer: fixture.cname ? [{ type: 5, name: query, data: 'old.host.example.' }]
+            : type === 1 ? [{ type, name: query, data: fixture.moved ? '192.0.2.1' : '192.0.2.2' }] : [] });
+      }
       return json({ Status: 0, TC: false, AD: false, CD: false, Question: [{ type, name: hostname }], Answer: type === 1 || fixture.ipv6
         ? [{ type, name: hostname, data: type === 1 ? '192.0.2.1' : '2001:db8::1' }, { type: 46, name: hostname, data: 'RRSIG fixture' }] : [] });
     }
-    if (url.hostname === hostname && url.pathname === '/health') return new Response('healthy');
+    if ((url.hostname === hostname || external.includes(url.hostname)) && url.pathname === '/health') return new Response('healthy', { status: fixture.broken ? 503 : 200 });
     throw new Error('Unexpected test endpoint ' + url.pathname);
   });
   vi.stubGlobal('fetch', read);
   const probe = vi.fn(async () => true);
   const observe = () => observeGoogleHttps(ctx, desired, '/health', engine, probe);
+  return { observe, fixture, ctx, state, engine, desired, probe, projectNumber, link, project, short };
+}
+
+it('requires consistent public proof for all names before issuing a shared certificate', async () => {
+  const { fixture, desired, observe } = graph(['client.studio.example.com', 'planner.studio.example.com']);
+  fixture.authorize = true;
+  const query = vi.spyOn(PublicDnsClient.prototype, 'query');
+  try {
+    const observation = await observe();
+    expect(observation.phase).toBe('certificate');
+    const proofs = [observation.records[0], ...observation.external?.map(h => h.proof) ?? []];
+    let bad = true;
+    query.mockImplementation(async (name, type) => {
+      const proof = proofs.find(p => p?.name === name);
+      const target = bad && name.includes('.planner.') ? 'wrong.example.com' : proof?.values[0];
+      return { status: 'known', code: 0, authenticated: true, answers: type === 5 && target ? [{ type, name, data: target }] : [] };
+    });
+    await expect(verifyFrontendPrerequisites(desired, observation)).rejects.toThrow(/planner.studio.example.com/);
+    bad = false;
+    await expect(verifyFrontendPrerequisites(desired, observation)).resolves.toBeUndefined();
+    await expect(verifyFrontendPrerequisites(desired, { ...observation, external: [] })).rejects.toThrow();
+  } finally { query.mockRestore(); vi.unstubAllGlobals(); }
+});
+
+it('checks each hostname and the shared address before telling an external owner where to send traffic', async () => {
+  const { fixture, ctx, desired, probe, state, engine, project, short } = graph(others);
+  fixture.authorize = fixture.certificate = fixture.forward = true;
+  const observe = () => observeGoogleHttps(ctx, { ...desired, redirectHttp: true }, '/health', engine, probe);
+  try {
+    expect((await observe()).external?.some(h => h.address)).toBe(false);
+    fixture.redirect = true;
+    state.values.root_module.resources.push({ mode: 'managed', address: 'google_compute_global_forwarding_rule.http_redirect',
+      values: { id: 'projects/' + project + '/global/forwardingRules/' + short + '-http', forwarding_rule_id: '456' } });
+    const ready = await observe();
+    expect(ready.records.map(r => r.name)).toEqual(['_acme-challenge_a123.' + hostname, hostname]);
+    expect(ready.external).toMatchObject(others.map(name => ({ name, address: '192.0.2.1', serving: false })));
+    for (const name of others) expect(probe).toHaveBeenCalledWith(name, '/health', '192.0.2.1');
+    fixture.unknown = true;
+    expect((await observe()).external?.some(h => h.address)).toBe(false);
+    fixture.unknown = false;
+    fixture.cname = true;
+    expect((await observe()).external).toMatchObject(others.map(name => ({ name, address: '192.0.2.1', replaceCname: 'old.host.example' })));
+    fixture.cname = false;
+    fixture.moved = fixture.broken = true;
+    expect((await observe()).external?.some(h => h.address)).toBe(false);
+    fixture.broken = false;
+    expect((await observe()).external).toMatchObject(others.map(name => ({ name, serving: true })));
+    fixture.wrongRedirect = true;
+    await expect(observe()).rejects.toThrow();
+    fixture.wrongRedirect = false;
+    fixture.wrongMap = true;
+    await expect(observe()).rejects.toThrow();
+    fixture.wrongMap = false;
+    probe.mockResolvedValueOnce(true).mockResolvedValueOnce(false);
+    await expect(observe()).rejects.toThrow();
+  } finally { vi.unstubAllGlobals(); }
+});
+
+it('reads the owned DNS authorization before issuing traffic and verifies the managed frontend all the way to the Cloud Run backend', async () => {
+  const { fixture, observe, probe, projectNumber, ctx, desired, engine, state, project, short } = graph();
   try {
     expect(await observe()).toMatchObject({ phase: 'authorize', records: [], publicReady: false });
     fixture.authorize = true;

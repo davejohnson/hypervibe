@@ -343,7 +343,7 @@ export function buildEnvironmentDiagramModel(
     const domain = label(route.domain);
     const isPrimary = Boolean(primaryDomain && route.domain === primaryDomain);
     const isEdge = Boolean(edge && route.domain === edge.hostname);
-    const isLb = Boolean(lb && route.domain === lb.hostname);
+    const isLb = Boolean(lb && (route.domain === lb.hostname || lb.externalHostnames?.includes(route.domain)));
     const routeDns = route.dns ?? (isPrimary ? env.dns : undefined);
     const crossEnvTarget = isPrimary ? forwardingTarget : undefined;
     const targetService = crossEnvTarget ? undefined : route.service ? label(route.service) : undefined;

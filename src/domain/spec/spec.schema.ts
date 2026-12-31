@@ -1960,7 +1960,10 @@ export const environmentSpecSchema = z.preprocess((environment) => withDefaultDa
   /** Public service for the primary hostname and the default for aliases. Inferred for a single public web service. */
   domainService: z.string().trim().min(1).optional(),
   /** Optional dedicated Google HTTPS frontend. Creating it needs a separate reviewed engine apply. */
-  googleHttpsLoadBalancer: z.object({ hostname: dnsHostnameSchema, service: z.string().min(1), dns: dnsSpecSchema, redirectHttp: z.boolean().optional() }).strict().optional(),
+  googleHttpsLoadBalancer: z.object({
+    hostname: dnsHostnameSchema, service: z.string().min(1), dns: dnsSpecSchema, redirectHttp: z.boolean().optional(),
+    externalHostnames: z.array(dnsHostnameSchema).min(1).max(4).transform(names => names.sort()).optional(),
+  }).strict().optional(),
   domains: z.array(z.object({ domain: dnsHostnameSchema, service: z.string().trim().min(1).optional(), dns: dnsSpecSchema.optional() }).strict()).optional(),
   /** An explicit list replaces the default Cloudflare www redirect. An empty list opts out. */
   domainRedirects: z.array(domainRedirectSpecSchema).max(20).optional(),
@@ -2795,7 +2798,16 @@ export const currentProjectSpecSchema = projectSpecFieldsSchema.superRefine((spe
       }
     }
     if (environment.googleHttpsLoadBalancer) {
-      const { hostname, service, dns } = environment.googleHttpsLoadBalancer;
+      const { hostname, service, dns, externalHostnames = [] } = environment.googleHttpsLoadBalancer;
+      if (new Set([hostname, ...externalHostnames]).size !== externalHostnames.length + 1
+        || externalHostnames.some(host => Object.entries(spec.environments).some(([key, other]) =>
+          other.domain?.toLowerCase().replace(/\.$/, '') === host || other.domains?.some(alias => alias.domain === host)
+          || other.edgeDomain?.hostname === host || other.googleHttpsLoadBalancer?.hostname === host
+          || (key !== environmentName && other.googleHttpsLoadBalancer?.externalHostnames?.includes(host))
+          || other.domainRedirects?.some(redirect => redirect.from === host)))) {
+        ctx.addIssue({ code: 'custom', path: ['environments', environmentName, 'googleHttpsLoadBalancer', 'externalHostnames'],
+          message: 'Each external hostname must be unique and have no other route in this project.' });
+      }
       const web = environment.services[service];
       const conflict = Object.entries(spec.environments).some(([name, other]) =>
         (name !== environmentName && (other.domain === hostname || other.domains?.some(alias => alias.domain === hostname)

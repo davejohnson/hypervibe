@@ -226,6 +226,9 @@ export function environmentHttpsRoutes(env: EnvironmentSpec) {
   if (frontend && !routes.some(route => route.domain === frontend.hostname)) {
     routes.push({ domain: frontend.hostname, service: frontend.service, dns: frontend.dns });
   }
+  for (const domain of frontend?.externalHostnames ?? []) {
+    routes.push({ domain, service: frontend?.service, dns: undefined });
+  }
   return routes;
 }
 

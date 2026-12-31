@@ -1108,7 +1108,8 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
         const costs = isProjectStateStage ? undefined : desired && engine?.costReview(desired, environmentName, specResult.spec);
         const domains = planned.customDomains ?? (planned.customDomain ? [planned.customDomain] : []);
         const waiting = domains.filter(item => item.status === 'pending').map(item => item.name);
-        const verification = !pending.length && domains.find(item => item.verificationRecord)?.verificationRecord;
+        const verification = !pending.length && domains.some(item => item.verificationRecord);
+        const handoff = !pending.length && domains.some(item => item.trafficRecord);
         const cloudflareDrift = scope !== 'teardown' && selected
           ? await observeCloudflareWebDomainDrift({
             environmentSpec: selected,
@@ -1157,8 +1158,10 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
           warnings: engineWarnings,
           agentInstruction: review?.agentInstruction,
           ...(engineResolutions ? { resolutions: engineResolutions } : {}),
-          hint: verification
-            ? 'Give the verification CNAME to the current DNS administrator. Keep the app private and leave traffic unchanged until cutover is approved.'
+          hint: handoff
+            ? 'Review the listed A records with the DNS administrator. Keep existing traffic until the switch is approved.'
+            : verification
+            ? 'Share the verification records with the DNS administrator. Keep the app private and leave traffic unchanged.'
             : waiting.length && !pending.length
             ? `HTTPS is still pending for ${waiting.join(', ')}. Use hv_launch to release the app, or hv_plan to check an existing release.`
             : pending.length === 0 ? review?.hint ?? 'No infrastructure changes are needed.'
@@ -1167,7 +1170,7 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
             : planned.confirmActions.length
               ? `Review the changes with the user, then hv_apply with planId and confirmActions exactly ${JSON.stringify(planned.confirmActions)}.`
               : 'Review the changes, then hv_apply with planId.',
-          next: verification ? ['hv_plan'] : review?.next ?? (waiting.length && !pending.length ? ['hv_plan', 'hv_launch'] : pending.length === 0 ? ['hv_deploy', 'hv_status'] : ['hv_apply']),
+          next: verification || handoff ? ['hv_plan'] : review?.next ?? (waiting.length && !pending.length ? ['hv_plan', 'hv_launch'] : pending.length === 0 ? ['hv_deploy', 'hv_status'] : ['hv_apply']),
         });
       }
       if (scope === 'retained-cleanup' || scope === 'backups') {
@@ -2281,7 +2284,7 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
           hint: verificationPending
             ? 'Keep DNS unchanged. Publish the ownership record and run hv_plan to check it again. Do not repeat the apply.'
             : outcome.customDomains?.some(domain => domain.verificationRecord)
-              ? 'Give the verified CNAME to the current DNS administrator. Keep traffic unchanged.'
+              ? 'Share the verified CNAME records with the DNS administrator. Keep traffic unchanged.'
             : skipped.length > 0
             ? `Skipped confirm-gated actions: ${skipped.map((r) => r.actionId).join(', ')}. Re-run ${reviewAgain}, then hv_apply with confirmActions to execute them.`
             : blockedReceipts.length > 0

@@ -24,8 +24,8 @@ export class GoogleHttpsFrontendReader {
     return project === number;
   }
 
-  async read(resource: FrontendResource): Promise<unknown> {
-    return this.get(resource, this.name);
+  async read(resource: FrontendResource, name = this.name): Promise<unknown> {
+    return this.get(resource, name);
   }
 
   async readRedirect(resource: RedirectResource): Promise<unknown> {
@@ -37,7 +37,7 @@ export class GoogleHttpsFrontendReader {
     const compute = 'https://compute.googleapis.com/compute/v1/projects/' + this.project + '/';
     let url: string;
     switch (resource) {
-      case 'certificateMapEntries': url = cert + 'certificateMaps/' + name + '/certificateMapEntries/' + name; break;
+      case 'certificateMapEntries': url = cert + 'certificateMaps/' + this.name + '/certificateMapEntries/' + name; break;
       case 'networkEndpointGroups': url = compute + 'regions/' + this.region + '/networkEndpointGroups/' + name; break;
       case 'dnsAuthorizations': case 'certificates': case 'certificateMaps': url = cert + resource + '/' + name; break;
       default: url = compute + 'global/' + resource + '/' + name;
