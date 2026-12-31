@@ -124,7 +124,8 @@ export interface GcpCloudRunServiceInput {
 }
 
 export interface GcpCloudRunEngineInput {
-  httpsLoadBalancer?: { hostname: string; service: string; phase: 'authorize' | 'certificate' | 'serve'; redirectHttp?: boolean };
+  httpsLoadBalancer?: { hostname: string; service: string; phase: 'authorize' | 'certificate' | 'serve'; redirectHttp?: boolean; externalHostnames?: string[] };
+  retiredExternalHostnames?: string[];
   retiredHttpsLoadBalancer?: string;
   recoveryCopy?: GoogleRecoverySource;
   spendWarning?: SpendWarning;
@@ -1330,7 +1331,8 @@ export function buildCloudRunConfiguration(given: GcpCloudRunEngineInput): Engin
     if (frontend && !service) throw new Error('A Google HTTPS frontend requires a public Cloud Run web service.');
     if (!input.environmentId) throw new Error('A Google HTTPS frontend requires a bound environment identity.');
     addGoogleHttpsLoadBalancer(configuration, input.environmentId, input.projectId, input.region,
-      frontend?.hostname ?? input.retiredHttpsLoadBalancer!, service && engineKey(service.logicalName), frontend?.phase, frontend?.redirectHttp);
+      frontend?.hostname ?? input.retiredHttpsLoadBalancer!, service && engineKey(service.logicalName), frontend?.phase, frontend?.redirectHttp,
+      frontend?.externalHostnames ?? input.retiredExternalHostnames);
   }
   addGoogleRecoveryCopy(configuration, input.recoveryCopy);
   return configuration;

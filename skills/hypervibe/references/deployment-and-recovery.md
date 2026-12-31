@@ -403,6 +403,23 @@ nameservers. This step does not issue a certificate, publish DNS, open a listene
 or grant public access. Keep existing public frontends in place during preparation.
 Changing the service to public requires a separate review and approval.
 
+When another administrator manages DNS for additional names on this same
+service, list them together in `googleHttpsLoadBalancer.externalHostnames`
+before issuing the certificate. Start with a private service. Use one to
+four exact hostnames, without wildcards. Keep the original hostname and its
+zone. Hypervibe manages only that zone's records. Send the administrator
+each external name's verified CNAME from `customDomains[].verificationRecord`
+and keep the existing traffic records. Keep these CNAMEs for renewal.
+
+After separate public access approval, Google must verify every name for the
+shared certificate. Check `hv_plan` for each `customDomains[].trafficRecord`
+after HTTPS and any HTTP redirect are working. Only after switch approval,
+give the administrator the exact A records. A `replaceCname` identifies the
+old CNAME to replace with that A record. Use DNS only. Recheck each address
+until serving. Never guess a missing address. Keep the list together for
+the life of the frontend. Move traffic away and remove the external proof
+records before retiring it. Multi-name coverage is offline only.
+
 For a public service, the saved DNS plan publishes the authorization and
 Hypervibe waits for public DNS and an issued certificate before preparing the paid
 listener. Traffic uses IPv4, HTTPS on port 443, and the declared regional Cloud

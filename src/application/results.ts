@@ -756,6 +756,12 @@ function formatArray(key: string, values: unknown[]): string[] {
         lines.push(`  ${record.name}  CNAME  ${record.value}`);
       }
     }
+    for (const record of values.filter(isRecord).map(entry => entry.trafficRecord).filter(isRecord)) {
+      if (record.type === 'A' && typeof record.name === 'string' && typeof record.value === 'string') {
+        const replaces = typeof record.replaceCname === 'string' ? '  (replaces CNAME ' + record.replaceCname + ')' : '';
+        lines.push(`  ${record.name}  A  ${record.value}${replaces}`);
+      }
+    }
   }
   if (key === 'keySetup') {
     for (const entry of values.filter(isRecord)) {

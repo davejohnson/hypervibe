@@ -34,6 +34,7 @@ export function servesHostname(env: EnvironmentSpec, hostname: string): boolean 
   return env.domain?.trim().toLowerCase().replace(/\.$/, '') === hostname
     || !!env.domains?.some(alias => alias.domain === hostname)
     || env.googleHttpsLoadBalancer?.hostname === hostname
+    || !!env.googleHttpsLoadBalancer?.externalHostnames?.includes(hostname)
     || env.edgeDomain?.hostname === hostname;
 }
 
