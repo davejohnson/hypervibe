@@ -29,7 +29,7 @@ func TestCompletedRunEvidence(t *testing.T) {
 				step, status, _ := strings.Cut(event, ".")
 				receipts = append(receipts, fmt.Sprintf(`{"step":"%s","status":"%s","timestamp":"%s"}`, step, status, start))
 			}
-			err := run.readEvidence([]byte("["+strings.Join(receipts, ",")+"]"), false)
+			err := run.readEvidence([]byte("["+strings.Join(receipts, ",")+"]"), false, nil)
 			if (err == nil) != tc.accept {
 				t.Fatalf("accepted=%t, expected %t (%v)", err == nil, tc.accept, err)
 			}
@@ -48,12 +48,12 @@ func TestInconsistentAttemptStops(t *testing.T) {
 		{Status: "succeeded", StartedAt: &start},
 		{Status: "succeeded", StartedAt: &end, CompletedAt: &start},
 	} {
-		if run.readEvidence([]byte("[]"), false) == nil {
+		if run.readEvidence([]byte("[]"), false, nil) == nil {
 			t.Errorf("accepted inconsistent %s attempt", run.Status)
 		}
 	}
 	run := Run{Status: "succeeded", StartedAt: &start, CompletedAt: &end}
-	if run.readEvidence([]byte("[]"), true) == nil {
+	if run.readEvidence([]byte("[]"), true, nil) == nil {
 		t.Fatal("succeeded despite a saved run error")
 	}
 	for _, invalid := range []string{
@@ -62,7 +62,7 @@ func TestInconsistentAttemptStops(t *testing.T) {
 		`[{"step":"step","status":"failure","status":"success","timestamp":"2026-01-02T03:04:05Z"}]`,
 		`[{"step":"step","status":"success","error":"failed","timestamp":"2026-01-02T03:04:05Z"}]`,
 	} {
-		if run.readEvidence([]byte(invalid), false) == nil {
+		if run.readEvidence([]byte(invalid), false, nil) == nil {
 			t.Errorf("accepted invalid receipts %s", invalid)
 		}
 	}

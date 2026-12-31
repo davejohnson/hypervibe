@@ -34,6 +34,7 @@ Check mistakes that span different boundaries.
 | A retry overwrites an edit to the bindings file | Check the bytes displaced by the atomic exchange | Disable that check and the concurrent edit test loses the user's save |
 | The executor sends a create before its intent reaches the checkout | Verify both stores before dispatch | Skip the intent export in a disposable build and the failed-export test catches the driver call |
 | A worker verifies the network before exporting its ID | Kill the worker as verification starts and inspect both stores | Skip the ID export and the crash test finds a pending marker |
+| A partial engine receipt looks successful | Match every action to its own saved segment and resource addresses | Omit a result or replace it with another success and both readers refuse to report success |
 | An old approval repeats a teammate's write | Compare the reviewed commit with the published head after saving intent | Skip the publication check and a stale clone dispatches a second create |
 | Two agents claim the same disk | Match the provider receipt to the account, native target and apply run | Disable that comparison and a replay gives both checkouts a success receipt |
 | An unknown scaling block hides a potential charge | Treat an unknown parent as a change to its cost settings | Ignore the parent in a disposable build and the Cloud Run comparison catches a missing charge flag and approval |
@@ -192,9 +193,12 @@ same number within an attempt. Step names, results, plans and raw errors stay
 private. A success for one step cannot resolve another step's pending receipt.
 For a successful run, receipt times must fall inside the attempt. Native
 release checkpoints must agree on the commit, target and acknowledged
-deployment. Every recorded infrastructure change in a successful engine
-segment must have succeeded. The reader stops on inconsistent evidence or
-a receipt array over 1 MiB or 4,096 entries.
+deployment. For a successful apply, Go and TypeScript compare the receipts
+with the saved plan in the same project and environment. Every engine action
+needs one success receipt with its own action ID, segment ID and exactly its
+planned resource addresses, all successful. Two actions can share a segment.
+One cannot supply the other's results. No-op actions need no engine receipt.
+The Go reader also stops on a receipt array over 1 MiB or 4,096 entries.
 
 Only the saved run can establish local success. A pending run with a completion
 time has ended with an unknown outcome. An apply marked interrupted remains
@@ -209,8 +213,9 @@ Only a saved success with every step settled can pass the success check.
 
 The [Lean model](../../go/internal/state/receipts.lean) proves that rejection
 survives any later events and that other steps cannot resolve a pending step.
-The [comparison test](../../go/internal/state/runs_lean_test.go) checks all
-15 Go transitions against it. This checks the rule, while the ordinary
+It also proves that accepting one action requires exactly its planned
+successes in any order. The [comparison test](../../go/internal/state/runs_lean_test.go)
+checks the 15 Go transitions and 108 resource outcome cases against it. The
 [CLI and MCP tests](../../test/runtime/runs.mjs) cover SQLite reads, scope
 and redaction. Lean is optional and runs separately from CI. With Lean
 4.37.1 on the path, run

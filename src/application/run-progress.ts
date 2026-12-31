@@ -1,6 +1,55 @@
+import { z } from 'zod';
 import type { Run } from '../domain/entities/run.entity.js';
 import type { CommandContext } from './context.js';
-import { commandError, commandSuccess, CORRECT_CALL } from './results.js';
+import { commandError, commandSuccess, CORRECT_CALL, HvError } from './results.js';
+
+// Read just the saved identities. Old plans need not satisfy today's apply schema.
+const identity = z.string().refine(value => value.trim().length > 0);
+const segment = z.object({ id: identity, addresses: z.array(identity).min(1) });
+const savedActions = z.object({
+  actions: z.array(z.object({ id: identity, metadata: z.object({ engineSegment: segment.optional() }).optional() })).optional(),
+});
+
+function incomplete(): never {
+  throw new HvError('UNSUPPORTED', 'The saved results do not confirm every planned infrastructure change. The outcome is unknown.', {
+    agentInstruction: { action: 'stop_and_report', message: 'Check the original operation. Do not retry automatically.' },
+  });
+}
+
+export function requireCompleteEngineReceipts(ctx: CommandContext, run: Run) {
+  if (run.type !== 'apply' || run.status !== 'succeeded') return;
+  const expected = new Map<string, z.infer<typeof segment>>();
+  if ('planRunId' in run.plan) {
+    if (typeof run.plan.planRunId !== 'string') incomplete();
+    const plan = ctx.repos.runs.findById(run.plan.planRunId);
+    if (!plan || plan.type !== 'plan' || plan.status !== 'succeeded' ||
+        plan.projectId !== run.projectId || plan.environmentId !== run.environmentId) incomplete();
+    const parsed = savedActions.safeParse(plan.plan);
+    if (!parsed.success) incomplete();
+    for (const action of parsed.data.actions ?? []) {
+      const part = action.metadata?.engineSegment;
+      if (!part) continue;
+      if (expected.has(action.id)) incomplete();
+      expected.set(action.id, part);
+    }
+  }
+  // Several actions can share a segment. Match each receipt to its own action.
+  for (const { step, status, result } of run.receipts) {
+    const part = expected.get(step);
+    if (!part && result?.engineSegment === undefined && result?.outcomes === undefined) continue;
+    if (!part || status !== 'success' || result?.engineSegment !== part.id) incomplete();
+    const outcomes = result.outcomes;
+    if (!outcomes || typeof outcomes !== 'object' || Array.isArray(outcomes)) incomplete();
+    const remaining = new Set(part.addresses);
+    if (remaining.size !== part.addresses.length) incomplete();
+    for (const [address, outcome] of Object.entries(outcomes)) {
+      if (outcome !== 'succeeded' || !remaining.delete(address)) incomplete();
+    }
+    if (remaining.size) incomplete();
+    expected.delete(step);
+  }
+  if (expected.size) incomplete();
+}
 
 function active(run: Run) {
   // A pending receipt can end an attempt. Only the original command can say how to resume.
@@ -51,6 +100,7 @@ export async function runProgress(ctx: CommandContext, input: {
   if (!run) return commandSuccess({ ...scope, status: 'no_apply_recorded' }, {
     hint: 'The outcome is unknown. The apply may have started elsewhere. Check the original command before considering a retry.',
   });
+  requireCompleteEngineReceipts(ctx, run);
   const last = run.receipts.at(-1);
   const snapshot = {
     ...scope, runId: run.id, type: run.type, status: run.status,

@@ -194,7 +194,14 @@ func (q *RunQuery) read(ctx context.Context, db *sql.DB) (*Run, error) {
 		return nil, err
 	}
 	run.Interrupted = marker && run.Type == "apply" && run.Status == "failed"
-	if err := run.readEvidence(raw, hasError); err != nil {
+	var expected map[string]engineSegment
+	if run.Type == "apply" && run.Status == "succeeded" {
+		expected, err = run.expectedSegments(ctx, db, projectID, environmentID)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if err := run.readEvidence(raw, hasError, expected); err != nil {
 		return nil, err
 	}
 	return &run, nil
@@ -207,7 +214,7 @@ func recordedTime(value string) (time.Time, error) {
 	return time.Parse(time.RFC3339Nano, value)
 }
 
-func (run *Run) readEvidence(raw []byte, hasError bool) error {
+func (run *Run) readEvidence(raw []byte, hasError bool, expected map[string]engineSegment) error {
 	var started, completed time.Time
 	if run.StartedAt != nil {
 		var err error
@@ -275,7 +282,7 @@ func (run *Run) readEvidence(raw []byte, hasError bool) error {
 		}
 		steps[record.Step] = step
 		if run.Status == "succeeded" {
-			if err := checkEngineOutcomes(record.Result); err != nil {
+			if err := checkEngineOutcomes(expected, record.Step, record.Status, record.Result); err != nil {
 				return err
 			}
 			if strings.HasPrefix(record.Step, "native-release:") {
@@ -287,6 +294,9 @@ func (run *Run) readEvidence(raw []byte, hasError bool) error {
 		run.Receipts = append(run.Receipts, Receipt{step.number, record.Status, record.Timestamp})
 	}
 	if run.Status == "succeeded" {
+		if len(expected) != 0 {
+			return errors.New("missing engine receipt")
+		}
 		for _, step := range steps {
 			if step.state != settled {
 				return errors.New("unresolved or unsuccessful receipt in completed run")
@@ -296,9 +306,64 @@ func (run *Run) readEvidence(raw []byte, hasError bool) error {
 	return nil
 }
 
-// A segment succeeds only if every recorded resource change succeeded.
-// Neither diagnostics nor resource addresses belong in the summary.
-func checkEngineOutcomes(raw jsontext.Value) error {
+type engineSegment struct {
+	ID        string   `json:"id"`
+	Addresses []string `json:"addresses"`
+}
+
+// Several actions can share a segment. Each owns only its own addresses.
+func (run *Run) expectedSegments(ctx context.Context, db *sql.DB, projectID, environmentID string) (map[string]engineSegment, error) {
+	var raw string
+	err := db.QueryRowContext(ctx, `
+		SELECT CASE WHEN json_type(a.plan, '$.planRunId') IS NULL THEN '{}'
+		            WHEN typeof(a.plan) = 'text' AND typeof(p.plan) = 'text'
+		             AND (SELECT count(*) FROM json_each(a.plan) WHERE key = 'planRunId') = 1
+		            THEN p.plan END
+		FROM runs a LEFT JOIN runs p ON p.id = json_extract(a.plan, '$.planRunId')
+		  AND p.project_id = a.project_id AND p.environment_id = a.environment_id
+		  AND p.type = 'plan' AND p.status = 'succeeded'
+		WHERE a.id = ? AND a.project_id = ? AND a.environment_id = ?`,
+		run.ID, projectID, environmentID).Scan(&raw)
+	if err != nil {
+		return nil, err
+	}
+	var plan struct {
+		Actions []struct {
+			ID       string `json:"id"`
+			Metadata struct {
+				Segment *engineSegment `json:"engineSegment"`
+			} `json:"metadata"`
+		} `json:"actions"`
+	}
+	if err := json.Unmarshal([]byte(raw), &plan); err != nil {
+		return nil, errors.New("invalid saved plan")
+	}
+	expected := make(map[string]engineSegment)
+	for _, a := range plan.Actions {
+		if s := a.Metadata.Segment; s != nil {
+			if _, duplicate := expected[a.ID]; duplicate || strings.TrimSpace(a.ID) == "" || strings.TrimSpace(s.ID) == "" {
+				return nil, errors.New("invalid engine action")
+			}
+			expected[a.ID] = *s
+		}
+	}
+	return expected, nil
+}
+
+func (s engineSegment) complete(outcomes map[string]string) bool {
+	if len(s.Addresses) == 0 || len(s.Addresses) != len(outcomes) {
+		return false
+	}
+	for _, address := range s.Addresses {
+		if strings.TrimSpace(address) == "" || outcomes[address] != "succeeded" {
+			return false
+		}
+		delete(outcomes, address)
+	}
+	return true
+}
+
+func checkEngineOutcomes(expected map[string]engineSegment, step, status string, raw jsontext.Value) error {
 	if len(raw) == 0 {
 		return nil
 	}
@@ -309,17 +374,14 @@ func checkEngineOutcomes(raw jsontext.Value) error {
 	if err := json.Unmarshal(raw, &result); err != nil {
 		return errors.New("invalid receipt result")
 	}
-	if result.Segment == "" && result.Outcomes == nil {
+	segment, planned := expected[step]
+	if !planned && result.Segment == "" && result.Outcomes == nil {
 		return nil
 	}
-	if strings.TrimSpace(result.Segment) == "" || len(result.Outcomes) == 0 {
+	if !planned || status != "success" || result.Segment != segment.ID || !segment.complete(result.Outcomes) {
 		return errors.New("incomplete engine receipt")
 	}
-	for address, outcome := range result.Outcomes {
-		if strings.TrimSpace(address) == "" || outcome != "succeeded" {
-			return errors.New("unconfirmed engine outcome")
-		}
-	}
+	delete(expected, step)
 	return nil
 }
 

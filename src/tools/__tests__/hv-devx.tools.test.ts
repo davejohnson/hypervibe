@@ -67,6 +67,59 @@ async function seedRuns() {
 }
 
 describe('hv_runs', () => {
+  it('reports a successful apply only for the exact resources of each saved action', async () => {
+    const { project, environment } = await seedRuns();
+    const runs = new RunRepository();
+    const scope = { projectId: project.id, environmentId: environment.id };
+    const engineSegment = 'opentofu:fixture';
+    const action = (id: string, addresses: string[]) => ({
+      id, type: 'update', metadata: { engineSegment: { id: engineSegment, engine: 'opentofu', planDigest: 'fixture', addresses } },
+    });
+    const plan = runs.create({ ...scope, type: 'plan', plan: { actions: [action('web', ['a', 'b']), action('worker', ['c'])] } });
+    runs.updateStatus(plan.id, 'succeeded');
+    const reserved = runs.reserveApply({ ...scope, planRunId: plan.id, environmentName: environment.name, specRevision: 1 });
+    if (!reserved.reserved) throw new Error('Expected an apply');
+    const runId = reserved.run.id;
+    const receipt = (step: string, outcomes: Record<string, string>) => ({
+      step, status: 'success', timestamp: new Date().toISOString(), result: { engineSegment, outcomes },
+    });
+    const web = receipt('web', { b: 'succeeded', a: 'succeeded' });
+    const worker = receipt('worker', { c: 'succeeded' });
+    runs.updateStatus(runId, 'succeeded');
+    const save = (records: unknown[]) => getDb().prepare('UPDATE runs SET receipts = ? WHERE id = ?').run(JSON.stringify(records), runId);
+    const client = await makeClient();
+    try {
+      const reads = [{ action: 'get', runId }, { action: 'progress', runId },
+        { action: 'progress', planId: plan.id }, { action: 'list', project: project.name }];
+      save([worker, web]);
+      for (const input of reads) expect(await client.call('hv_runs', input)).toMatchObject({ ok: true });
+      for (const records of [
+        [receipt('web', { a: 'succeeded' }), worker],
+        [receipt('web', { a: 'succeeded', 'private-marker': 'succeeded' }), worker],
+        [receipt('web', { a: 'succeeded', b: 'unknown' }), worker],
+        [receipt('web', { a: 'succeeded', b: 'succeeded', c: 'succeeded' }), worker],
+        [web], [], [web, worker, web], [web, { ...worker, status: 'skipped' }],
+        [web, { ...worker, result: { ...worker.result, engineSegment: 'other' } }],
+      ]) {
+        save(records);
+        for (const input of reads) {
+          const result = await client.call('hv_runs', input);
+          expect(result).toMatchObject({ ok: false, error: { code: 'UNSUPPORTED' }, agentInstruction: { action: 'stop_and_report' } });
+          expect(JSON.stringify(result)).not.toContain('private-marker');
+        }
+      }
+      save([web, worker]);
+      const foreign = new EnvironmentRepository().create({ projectId: project.id, name: 'another' });
+      getDb().prepare('UPDATE runs SET environment_id = ? WHERE id = ?').run(foreign.id, plan.id);
+      expect(await client.call('hv_runs', { action: 'progress', runId })).toMatchObject({ ok: false, error: { code: 'UNSUPPORTED' } });
+      getDb().prepare('UPDATE runs SET environment_id = ? WHERE id = ?').run(environment.id, plan.id);
+      runs.updatePlan(plan.id, { actions: [{ id: 'unchanged', type: 'noop' }] });
+      expect(await client.call('hv_runs', { action: 'get', runId })).toMatchObject({ ok: false, error: { code: 'UNSUPPORTED' } });
+      save([]);
+      expect(await client.call('hv_runs', { action: 'progress', runId })).toMatchObject({ ok: true, data: { status: 'succeeded' } });
+    } finally { await client.close(); }
+  });
+
   it('waits for recorded changes, returns promptly for missed steps and stops on a pending outcome', async () => {
     const { project, environment } = await seedRuns();
     const ctx = createToolContext();

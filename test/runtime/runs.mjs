@@ -177,11 +177,44 @@ export async function checkRuns(db, client, call) {
   }
   replaceReceipts(next, [history[0], { ...history[2], step: 'sibling' }]);
   await refused(progress(next), 'UNSUPPORTED');
-  for (const outcome of ['succeeded', 'failed', 'unknown', 'not_started']) {
-    replaceReceipts(next, [{ ...history[2], step: 'engine', result: { engineSegment: 'private', outcomes: { resource: outcome } } }]);
-    if (outcome === 'succeeded') await read(next, 'succeeded', [[1, 'success']]);
-    else await refused(get(next), 'UNSUPPORTED');
+  const engineSegment = 'opentofu:fixture-secret';
+  const engineStep = (step, outcomes) => ({ ...history[2], step, result: { engineSegment, outcomes } });
+  const engineAction = (id, addresses) => ({
+    id, type: 'update', metadata: { engineSegment: { engine: 'opentofu', id: engineSegment, planDigest: 'fixture', addresses } },
+  });
+  const sibling = engineStep('worker', { 'other.worker': 'succeeded' });
+  for (const [a, b] of [
+    ['aws_ecs_task_definition.web', 'aws_ecs_service.web'],
+    ['azurerm_container_app.worker', 'azurerm_container_app_job.worker_fallback'],
+    ['google_cloud_run_v2_service.web', 'google_cloud_run_v2_service_iam_member.web_public'],
+  ]) {
+    runs.updatePlan(plan.id, { actions: [engineAction('engine', [a, b]), engineAction('worker', ['other.worker'])] });
+    const web = engineStep('engine', { [b]: 'succeeded', [a]: 'succeeded' });
+    replaceReceipts(next, [sibling, web]);
+    await read(next, 'succeeded', [[1, 'success'], [2, 'success']]);
+    assert.equal((await call('runs', track)).result.data.status, 'succeeded');
+    for (const outcomes of [
+      { [a]: 'succeeded' }, { [a]: 'succeeded', 'untrusted-marker': 'succeeded' },
+      { [a]: 'succeeded', [b]: 'succeeded', extra: 'succeeded' },
+      ...['failed', 'unknown', 'not_started'].map(outcome => ({ [a]: 'succeeded', [b]: outcome })),
+    ]) {
+      replaceReceipts(next, [sibling, engineStep('engine', outcomes)]);
+      await refused(get(next), 'UNSUPPORTED');
+      await refused(progress(next), 'UNSUPPORTED');
+      await refused(track, 'UNSUPPORTED');
+    }
+    for (const records of [[], [web], [web, sibling, sibling], [web, { ...sibling, status: 'skipped' }],
+      [web, { ...sibling, result: { ...sibling.result, engineSegment: 'other' } }]]) {
+      replaceReceipts(next, records);
+      await refused(track, 'UNSUPPORTED');
+    }
   }
+  runs.updatePlan(plan.id, { actions: [{ id: 'unchanged', type: 'noop' }] });
+  replaceReceipts(next, [sibling]);
+  await refused(get(next), 'UNSUPPORTED');
+  replaceReceipts(next, []);
+  await read(next, 'succeeded', []);
+  runs.updatePlan(plan.id, plan.plan);
   replaceReceipts(next, history);
 
   for (const [status, step] of [['pending', 'pending'], ['cancelled', 'skipped'], ['blocked', 'blocked'], ['failed', 'failure']]) {
@@ -221,6 +254,7 @@ export async function checkRuns(db, client, call) {
   db.prepare('UPDATE runs SET environment_id = ? WHERE id = ?').run(environment.id, next);
   db.prepare('UPDATE runs SET project_id = ? WHERE id = ?').run(other.id, plan.id);
   assert.deepEqual(await refused(track, 'NOT_FOUND'), absent);
+  await refused(get(next), 'UNSUPPORTED');
   db.prepare('UPDATE runs SET project_id = ? WHERE id = ?').run(project.id, plan.id);
   db.prepare('UPDATE runs SET status = CAST(status AS BLOB) WHERE id = ?').run(next);
   await refused(input, 'UNSUPPORTED');
