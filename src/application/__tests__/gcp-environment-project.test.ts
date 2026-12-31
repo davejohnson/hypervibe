@@ -397,7 +397,7 @@ it('saves the chosen project when migration proposes a target and refuses a diff
   const project = ctx.repos.projects.create(projectInput);
   ctx.repos.environments.create({ projectId: project.id, name: 'source' });
   const spec = projectSpecSchema.parse({ version: 1, project: project.name, environments: {
-    source: { hosting: { provider: 'railway' }, services: { web: {} } },
+    source: { hosting: { provider: 'cloudrun' }, services: { web: {} } },
   } });
   const specs = new ProjectSpecRepository();
   specs.insert(project.id, 1, spec);
@@ -429,7 +429,7 @@ function boundMigration(declareTarget = true) {
   const target = ctx.repos.environments.create({ projectId: project.id, name: 'target', platformBindings: binding });
   const specs = new ProjectSpecRepository();
   specs.insert(project.id, 1, projectSpecSchema.parse({ version: 1, project: project.name, environments: {
-    source: { hosting: { provider: 'railway' }, services: { web: {} } },
+    source: { hosting: { provider: 'cloudrun' }, services: { web: {} } },
     ...(declareTarget && { target: { hosting: { provider: 'cloudrun', region: binding.environmentId }, services: { web: {} } } }),
   } }));
   const commands = new CommandRegistry();
@@ -528,7 +528,7 @@ it('directs both guided journeys to the scoped connection repair before any depl
   const project = ctx.repos.projects.create(projectInput);
   ctx.repos.environments.create({ projectId: project.id, name: 'source' });
   const spec = projectSpecSchema.parse({ version: 1, project: project.name, environments: {
-    source: { hosting: { provider: 'railway' }, services: { web: {} } },
+    source: { hosting: { provider: 'cloudrun' }, services: { web: {} } },
     production: { hosting: { provider: 'cloudrun', region: 'us-central1', gcpProjectId: production }, services: { web: {} } },
   } });
   new ProjectSpecRepository().insert(project.id, 1, spec);

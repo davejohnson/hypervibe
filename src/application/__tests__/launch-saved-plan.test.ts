@@ -816,7 +816,7 @@ describe('launch exact saved-plan approval', () => {
       kind: 'opentofu', importedSecrets: [], migration: { from: 'staging', copiedAt: '2026-01-01T00:00:00Z' },
     } } });
     const spec = projectSpecSchema.parse({ version: 1, project: f.project.name, environments: {
-      staging: { hosting: { provider: 'railway' }, services: { web: {} }, domain: 'app.example.com',
+      staging: { hosting: { provider: 'aws' }, services: { web: {} }, domain: 'app.example.com',
         domainTarget: { environment: 'gcp', service: 'web' }, maintenance: { enabled: true, mode: 'application', page: 'off' } },
       gcp: { hosting: { provider: 'cloudrun' }, services: { web: {} } },
     } });
@@ -837,7 +837,7 @@ describe('launch exact saved-plan approval', () => {
     vi.spyOn(PlanService.prototype, 'plan').mockImplementation(async () => ({ blocked: [], actions: [
       { id: 'maintenance:staging:edge', type: 'noop', verified: true, resource: { kind: 'maintenance', name: domain, provider: 'cloudflare' },
         metadata: { operation: 'maintenanceEdgeEnable', hostname: domain } },
-      { id: 'maintenance:staging:workload:web', type: 'noop', verified: true, resource: { kind: 'maintenance', name: 'web', provider: 'railway' },
+      { id: 'maintenance:staging:workload:web', type: 'noop', verified: true, resource: { kind: 'maintenance', name: 'web', provider: 'aws' },
         metadata: { operation: 'maintenanceWorkloadSuspend', serviceId: 'web-id', workloadKind: 'web' } }, { ...action, type: routed ? 'noop' : 'update' },
     ] } as never));
     const saved = f.ctx.repos.runs.create({ projectId: f.project.id, environmentId: source.id, type: 'plan', plan: {

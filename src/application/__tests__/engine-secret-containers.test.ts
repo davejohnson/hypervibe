@@ -763,7 +763,7 @@ describe('engine-owned Secret Manager containers', () => {
       ...(legacyAlias ? { platformBindings: { engine: { pendingImportedSecrets: ['APP_DB'], retainedDatabaseAliasImports: ['OLD_DB'] } } } : {}) });
     ctx.repos.services.create({ projectId: project.id, name: 'web' });
     const spec = projectSpecSchema.parse({ version: 1, project: project.name, environments: {
-      staging: { hosting: { provider: 'railway' }, services: { web: {} } },
+      staging: { hosting: { provider: 'cloudrun' }, services: { web: {} } },
       gcp: { hosting: { provider: 'cloudrun' }, ...(legacyAlias ? { database: { provider: 'cloudsql' } } : {}),
         services: { web: legacyAlias ? { databaseEnvAliases: { APP_DB: 'DATABASE_URL' } } : {} } },
     } });
@@ -772,7 +772,7 @@ describe('engine-owned Secret Manager containers', () => {
     const engineContext = { environment: target, gcpProjectId: 'demo-project', region: 'us-central1',
       adapter: { engineAccessToken: async () => 'test-token' } } as unknown as infrastructure.EngineContext;
     vi.spyOn(infrastructure, 'resolveEngineContext').mockResolvedValue(engineContext);
-    vi.spyOn(hosting, 'readHostingEnvVars').mockResolvedValue({ success: true, provider: 'railway',
+    vi.spyOn(hosting, 'readHostingEnvVars').mockResolvedValue({ success: true, provider: 'cloudrun',
       variables: { API_KEY: 'private-value', ...(legacyAlias ? { OLD_DB: 'service=legacy', old__db: 'service=renamed' } : {}) } });
     const write = vi.spyOn(infrastructure, 'writeSecretVersion').mockImplementation(async () => { events.push('copy-value'); return undefined; });
     let authorized = false;

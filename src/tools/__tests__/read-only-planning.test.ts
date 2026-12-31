@@ -32,11 +32,11 @@ afterEach(() => {
   rmSync(temp, { recursive: true, force: true });
 });
 
-function fixture() {
+function fixture(provider: 'railway' | 'cloudrun' = 'railway') {
   const ctx = createCommandContext();
   const project = ctx.repos.projects.create({ name: 'checkout' });
   const spec = projectSpecSchema.parse({ version: 1, project: project.name, environments: {
-    staging: { hosting: { provider: 'railway' }, production: false, services: { web: { public: true } } },
+    staging: { hosting: { provider }, production: false, services: { web: { public: true } } },
   } });
   const specs = new ProjectSpecRepository();
   specs.insert(project.id, 1, spec);
@@ -77,7 +77,7 @@ it.each(previews.flatMap(([label, command, input]) => ['settings', 'bindings'].m
 });
 
 it('keeps a new migration target out of the saved setup and checkout pending approval', async () => {
-  const f = fixture();
+  const f = fixture('cloudrun');
   vi.spyOn(launch, 'launchEnvironment').mockResolvedValue({ status: 'blocked', message: 'No cloud connected' });
   const before = f.state();
   const input = { from: 'staging', to: 'candidate' };
@@ -115,13 +115,15 @@ it('preflights a spec write without editing .gitignore', () => {
 });
 
 it('records a reviewed teammate checkout and continues with its setup and provider identities', async () => {
-  const spec = { version: 1, project: 'checkout', environments: { staging: {
-    production: false, hosting: { provider: 'railway' }, services: { web: { public: true } },
-  } } };
+  const spec = { version: 1, project: 'checkout', environments: {
+    staging: { production: false, hosting: { provider: 'railway' }, services: { web: { public: true } } },
+    source: { production: false, hosting: { provider: 'cloudrun' }, services: { web: { public: true } } },
+  } };
   const bindings = { provider: 'railway', projectId: 'shared-project', environmentId: 'shared-stage' };
+  const sourceBindings = { provider: 'cloudrun', projectId: 'shared-gcp-project', environmentId: 'us-central1' };
   writeFileSync(path.join(root, '.hypervibe/spec.json'), JSON.stringify(spec));
   writeFileSync(path.join(root, '.hypervibe/bindings.json'), JSON.stringify({ version: 1, project: spec.project,
-    environments: { staging: { platformBindings: bindings } } }));
+    environments: { staging: { platformBindings: bindings }, source: { platformBindings: sourceBindings } } }));
   writeFileSync(path.join(root, 'Dockerfile'), 'FROM scratch\n');
   execFileSync('git', ['add', '.'], { cwd: root });
   execFileSync('git', ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', 'Reviewed setup'], { cwd: root });
@@ -144,11 +146,11 @@ it('records a reviewed teammate checkout and continues with its setup and provid
   const plan = await run('hv_plan', { env: 'staging', includeEnvFile: false });
   expect(plan.ok, plan.error?.message).toBe(true);
   expect(plan.data).toMatchObject({ environment: 'staging', specRevision: before.revision });
-  const preview = await run('hv_migrate', { from: 'staging', to: 'candidate' });
+  const preview = await run('hv_migrate', { from: 'source', to: 'candidate' });
   expect(preview).toMatchObject({ ok: true, data: { status: 'needs_setup_approval' } });
   expect(journal.findLatest(project.id)).toEqual(before);
   const { confirmSetup } = preview.data as { confirmSetup: string };
-  expect(await run('hv_migrate', { from: 'staging', to: 'candidate', confirmSetup }))
+  expect(await run('hv_migrate', { from: 'source', to: 'candidate', confirmSetup }))
     .toMatchObject({ ok: true, data: { status: 'setup_saved' } });
   expect(ctx.repos.environments.findByProjectAndName(project.id, 'staging')?.platformBindings).toMatchObject(bindings);
 });
