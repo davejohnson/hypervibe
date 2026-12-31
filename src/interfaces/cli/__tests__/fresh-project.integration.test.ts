@@ -93,10 +93,10 @@ describe('fresh-project CLI workflow', () => {
     const write = captureIo(JSON.stringify({
       project: 'cli-resource-parity',
       spec: { project: 'cli-resource-parity', environments: {
-        production: { hosting: { provider: 'railway' }, services: {
+        production: { hosting: { provider: 'cloudrun' }, services: {
           web: { startCommand: 'npm start' }, jobs: { workloadKind: 'worker', startCommand: 'npm run jobs' },
         } },
-        staging: { hosting: { provider: 'railway' }, services: { web: { startCommand: 'npm start' } } },
+        staging: { hosting: { provider: 'cloudrun' }, services: { web: { startCommand: 'npm start' } } },
       } },
     }));
     expect(await runCli(['spec', '--input', '-', '--json'], { registry, io: write.io, initialize: false })).toBe(0);
@@ -111,7 +111,7 @@ describe('fresh-project CLI workflow', () => {
     expect(await runCli(['connections', '--project', 'cli-resource-parity', '--view', 'requirements',
       '--environment', 'staging', '--json'], { registry, io: required.io, initialize: false })).toBe(0);
     expect(JSON.parse(required.stdout()).data.connections).toEqual([expect.objectContaining({
-      provider: 'railway', environments: ['staging'], status: 'missing',
+      provider: 'cloudrun', environments: ['staging'], status: 'missing',
     })]);
     const human = captureIo();
     expect(await runCli(['spec', '--project', 'cli-resource-parity'], { registry, io: human.io, initialize: false })).toBe(0);
@@ -173,7 +173,7 @@ describe('fresh-project CLI workflow', () => {
           project: 'fresh-cli-app',
           environments: {
             staging: {
-              hosting: { provider: 'railway' },
+              hosting: { provider: 'cloudrun' },
               services: { web: { startCommand: 'npm start' } },
             },
           },
