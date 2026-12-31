@@ -287,9 +287,11 @@ for that input.
 The synthetic resize examples use the shipping TypeScript parser and all
 three configuration builders. Each example supplies only the observed
 addresses. Go rejects missing mapped addresses and mappings for another
-provider. AWS and Azure in-place updates must identify the exact CPU,
-memory or replica fields. Unknown parent blocks, unrelated changes and
-unknown Azure ingress stop the preview. Go receives mappings
+provider. Changing an existing environment variable's value alone needs no
+cost confirmation. A simultaneous resize still needs one, and adoption still
+requires approval. AWS and Azure in-place updates must identify the exact
+value, CPU, memory or replica fields. Unknown parent blocks, other changes
+and unknown Azure ingress stop the preview. Go receives mappings
 after the TypeScript ownership checks. It cannot independently establish
 native ownership or approve saved AWS or Azure plans.
 
