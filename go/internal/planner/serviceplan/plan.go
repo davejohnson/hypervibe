@@ -226,10 +226,12 @@ func (m Resource) supports(provider string, c Change, resources map[string]Resou
 	switch provider {
 	case "aws":
 		return c.Type == "aws_ecs_express_gateway_service" && c.reviewedAWSNetwork() &&
-			m.serviceChange(c, "scaling_target.*.min_task_count", "scaling_target.*.max_task_count", "cpu", "memory")
+			m.serviceChange(c, "primary_container.*.environment.*.value",
+				"scaling_target.*.min_task_count", "scaling_target.*.max_task_count", "cpu", "memory")
 	case "azure":
 		return c.Type == "azurerm_container_app" && c.reviewedAzureIngress() &&
-			m.serviceChange(c, "template.*.min_replicas", "template.*.max_replicas",
+			m.serviceChange(c, "template.*.container.*.env.*.value",
+				"template.*.min_replicas", "template.*.max_replicas",
 				"template.*.container.*.cpu", "template.*.container.*.memory")
 	case "gcp":
 		if !c.reviewedCloudRun() {
@@ -302,7 +304,7 @@ func (m Resource) priced(costs ...string) bool {
 	return m.Billable
 }
 
-func (m Resource) serviceChange(c Change, costs ...string) bool {
+func (m Resource) serviceChange(c Change, envValue string, costs ...string) bool {
 	// A recovered declaration can omit pricing entirely. If pricing is
 	// present, it still has to belong to this provider.
 	if c.Action == "delete" && !m.Billable && m.CostAttributes == nil {
@@ -314,14 +316,14 @@ func (m Resource) serviceChange(c Change, costs ...string) bool {
 	if c.Action != "update" && !c.UpdateOnImport {
 		return !slices.Contains(c.Attributes, "*")
 	}
-	// Only exact leaves in the single scaling target or template are
-	// supported. An unknown parent could also hide unrelated changes.
+	// An unknown parent could also hide unrelated changes.
+	fields := append(costs, envValue)
 	for _, path := range c.Paths {
 		if len(path) > 1 && path[1].Name != "0" {
 			return false
 		}
-		if !slices.ContainsFunc(costs, func(cost string) bool {
-			return len(path) == strings.Count(cost, ".")+1 && overlaps(path, cost)
+		if !slices.ContainsFunc(fields, func(field string) bool {
+			return len(path) == strings.Count(field, ".")+1 && overlaps(path, field)
 		}) {
 			return false
 		}

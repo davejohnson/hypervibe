@@ -144,6 +144,25 @@ for (const [provider, build, file, address, cpu, memory] of [
   assert.deepEqual(same.expected.Actions.map(a => [a.Type, a.Billable]), [['noop', false]]);
   assert.deepEqual(same.confirmations, []);
   const importing = { id: 'private-import-id' };
+  const previous = scale(1, 3, { env: { APP_MODE: 'fixture-before' } });
+  const env = { APP_MODE: 'fixture-after' };
+  const updated = scale(1, 3, { env });
+  for (const [name, change, billable, confirm] of [
+    ['environment value', { after: updated }, false, false],
+    ['environment value and CPU', { after: scale(1, 3, { env, cpu }) }, true, true],
+    ['environment value on import', { after: updated, importing }, false, true],
+  ]) {
+    const result = sample(provider, config, name, row(address, ['update'], { before: previous, ...change }));
+    assert.deepEqual(result.expected.Actions.map(a => [a.Type, a.Billable, a.RequiresConfirm]), [['update', billable, confirm]]);
+    assert.deepEqual(result.confirmations, confirm ? [id] : []);
+    assert.doesNotMatch(JSON.stringify(result), /APP_MODE|fixture-before|fixture-after/);
+    if (!confirm && provider !== 'gcp') {
+      const rename = structuredClone(result.observation);
+      const [path] = rename.parsed.changes[0].changedAttributePaths;
+      path[path.length - 1] = 'name';
+      result.invalid['environment variable rename'] = rename;
+    }
+  }
   for (const [name, after] of [
     ['no-op', before], ['update', scale(2, 3)], ['compute resize', scale(1, 3, { cpu, memory })],
   ]) {
