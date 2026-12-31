@@ -26,11 +26,12 @@ func TestPlansMatchTypeScript(t *testing.T) {
 		t.Fatalf("TypeScript service plans: %v\n%s", err, output)
 	}
 	var cases []struct {
-		Name          string         `json:"name"`
-		Provider      string         `json:"provider"`
-		Observation   jsontext.Value `json:"observation"`
-		Expected      jsontext.Value `json:"expected"`
-		Confirmations []string       `json:"confirmations"`
+		Name          string                    `json:"name"`
+		Provider      string                    `json:"provider"`
+		Observation   jsontext.Value            `json:"observation"`
+		Invalid       map[string]jsontext.Value `json:"invalid"`
+		Expected      jsontext.Value            `json:"expected"`
+		Confirmations []string                  `json:"confirmations"`
 	}
 	if err := json.Unmarshal(output, &cases, json.RejectUnknownMembers(true)); err != nil {
 		t.Fatal(err)
@@ -60,6 +61,11 @@ func TestPlansMatchTypeScript(t *testing.T) {
 			}
 			if ids := plan.Confirmations(); !slices.Equal(ids, c.Confirmations) {
 				t.Fatalf("Go confirmations %v, TypeScript %v", ids, c.Confirmations)
+			}
+			for problem, invalid := range c.Invalid {
+				if p, err := serviceplan.Preview(c.Provider, invalid); err == nil || len(p.Actions) != 0 {
+					t.Errorf("accepted %s", problem)
+				}
 			}
 			for _, other := range []string{"aws", "azure", "gcp", ""} {
 				if other == c.Provider || len(plan.Actions) == 0 && other != "" {

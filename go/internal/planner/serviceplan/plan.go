@@ -205,33 +205,71 @@ func (m Resource) supports(provider string, c Change) bool {
 	}
 	switch provider {
 	case "aws":
-		return c.Type == "aws_ecs_express_gateway_service" && len(c.Access) == 0 &&
-			m.scalingOnly(c, "scaling_target.*.min_task_count", "scaling_target.*.max_task_count")
+		return c.Type == "aws_ecs_express_gateway_service" && c.reviewedAWSNetwork() &&
+			m.serviceChange(c, "scaling_target.*.min_task_count", "scaling_target.*.max_task_count")
 	case "azure":
-		return c.Type == "azurerm_container_app" && c.unchangedAzureIngress() &&
-			m.scalingOnly(c, "template.*.min_replicas", "template.*.max_replicas")
+		return c.Type == "azurerm_container_app" && c.reviewedAzureIngress() &&
+			m.serviceChange(c, "template.*.min_replicas", "template.*.max_replicas")
 	case "gcp":
 		return c.reviewedCloudRun()
 	}
 	return false
 }
 
-// The parser includes the current Container App ingress even for a no-op.
-func (c Change) unchangedAzureIngress() bool {
-	if len(c.Access) != 1 {
+// The parser reports network changes on existing gateways only.
+func (c Change) reviewedAWSNetwork() bool {
+	if c.Action == "create" && (!slices.Contains(c.Attributes, "service_name") || !slices.Contains(c.Attributes, "network_configuration")) {
+		return false
+	}
+	if c.Action == "replace" && slices.Contains(c.Attributes, "network_configuration") {
+		return c.ConfirmAccess && len(c.Access) == 1 && c.Access[0] == (Access{
+			Field: "network_configuration", From: "existing access rule", To: "access rule changed, details not reviewed",
+		})
+	}
+	return !c.ConfirmAccess && len(c.Access) == 0
+}
+
+// Container Apps include the current ingress even for a no-op.
+func (c Change) reviewedAzureIngress() bool {
+	const public = "internet ingress enabled"
+	const internal = "internal ingress only"
+	if len(c.Access) != 1 || c.Access[0].Field != "ingress.0.external_enabled" {
 		return false
 	}
 	f := c.Access[0]
-	return f.Field == "ingress.0.external_enabled" && f.From == f.To &&
-		(f.To == "internet ingress enabled" || f.To == "internal ingress only")
+	if f.To != public && f.To != internal {
+		return false
+	}
+	changed := false
+	for _, path := range c.Paths {
+		if len(path) == 0 || path[0].Name != "ingress" {
+			continue
+		}
+		// An unknown ingress block cannot prove that access stayed the same.
+		if len(path) < 3 || path[1] != (Step{Name: "0", Index: true}) {
+			return false
+		}
+		if path[2].Name == "external_enabled" {
+			if len(path) != 3 || changed {
+				return false
+			}
+			changed = true
+		}
+	}
+	if c.Action == "create" {
+		return slices.Contains(c.Attributes, "name") && changed && f.From == "resource absent" && c.ConfirmAccess == (f.To == public)
+	}
+	return (f.From == public || f.From == internal) && changed == (f.From != f.To) && c.ConfirmAccess == changed
 }
 
-// AWS and Azure samples cover only the service's single scaling block.
-// A parent change could also alter access or other unreviewed settings.
-func (m Resource) scalingOnly(c Change, minCost, maxCost string) bool {
-	if c.ConfirmAccess || c.Action != "noop" && c.Action != "update" ||
-		!slices.Contains(m.CostAttributes, minCost) || !slices.Contains(m.CostAttributes, maxCost) {
+func (m Resource) serviceChange(c Change, minCost, maxCost string) bool {
+	if !slices.Contains(m.CostAttributes, minCost) || !slices.Contains(m.CostAttributes, maxCost) {
 		return false
+	}
+	// The engine decides replacement, even if only a scaling field changed.
+	// In-place updates still require explicit capacity leaves.
+	if c.Action != "update" {
+		return (c.Action == "noop" || c.Action == "create" || c.Action == "replace") && !slices.Contains(c.Attributes, "*")
 	}
 	for _, path := range c.Paths {
 		if len(path) != 3 || path[1].Name != "0" || !overlaps(path, minCost) && !overlaps(path, maxCost) {

@@ -41,7 +41,18 @@ function compare(provider, name, observation) {
       Billable: action.billable === true, RequiresConfirm: action.requiresConfirm === true,
     };
   });
-  const result = { provider, name, observation, expected: { Actions: decisions, Blockers: blockers, UnmanagedDeletes: unmanagedDeletes },
+  // A replacement already needs confirmation. It must still be rejected
+  // if the separate evidence of an access change is lost.
+  const invalid = {};
+  for (const [i, change] of observation.parsed.changes.entries()) {
+    if (!change.accessNeedsApproval) continue;
+    for (const field of ['accessNeedsApproval', 'access']) {
+      const copy = structuredClone(observation);
+      delete copy.parsed.changes[i][field];
+      invalid[change.address + ' missing ' + field] = copy;
+    }
+  }
+  const result = { provider, name, observation, invalid, expected: { Actions: decisions, Blockers: blockers, UnmanagedDeletes: unmanagedDeletes },
     confirmations: actions.filter(requiresActionConfirmation).map(action => action.id) };
   cases.push(result);
   return result;
@@ -73,22 +84,36 @@ const aws = (minInstances, maxInstances) => buildAwsConfiguration({
 });
 const subscriptionId = '66666666-7777-8888-9999-000000000000';
 const group = `/subscriptions/${subscriptionId}/resourceGroups/hv-app/providers`;
-const azure = (minInstances, maxReplicas) => buildAzureEnvironmentConfiguration({
+const azure = (minInstances, maxReplicas, external = true) => buildAzureEnvironmentConfiguration({
   tenantId: '11111111-2222-3333-4444-555555555555', subscriptionId, resourceGroup: 'hv-app', location: 'eastus2',
   prefix: 'hv-app-test', environmentId: 'ENV1', environmentName: 'test',
   shared: { registryId: group + '/Microsoft.ContainerRegistry/registries/hvapp', registryLoginServer: 'hvapp.azurecr.io',
     appsEnvironmentId: group + '/Microsoft.App/managedEnvironments/hv-app-shared-apps' },
   vault: { id: group + '/Microsoft.KeyVault/vaults/hv-app', uri: 'https://hv-app.vault.azure.net/' },
   services: [{ logicalName: 'web', resourceName: 'hv-app-web', initialImage: 'hvapp.azurecr.io/web:1', minInstances, maxReplicas,
-    public: true, targetPort: 3000 }],
+    public: external, targetPort: 3000 }],
 });
 for (const [provider, config, address, scale] of [
   ['aws', aws(1, 3), 'aws_ecs_express_gateway_service.web', (min, max) => aws(min, max).files['tasks.tf.json'].resource.aws_ecs_express_gateway_service.web],
   ['azure', azure(1, 3), 'azurerm_container_app.web', (min, max) => azure(min, max).files['apps.tf.json'].resource.azurerm_container_app.web],
-  ['gcp', recording, web, (min, max) => ({ template: [{ scaling: [{ min_instance_count: min, max_instance_count: max }] }] })],
+  ['gcp', recording, web, (min, max) => ({ name: 'invoker', template: [{ scaling: [{ min_instance_count: min, max_instance_count: max }] }] })],
 ]) {
   const id = config.resources[address].actionId;
   const before = scale(1, 3);
+  const created = sample(provider, config, 'create', row(address, ['create'], { before: null, after: before }));
+  assert.deepEqual(created.expected.Actions.map(a => [a.Type, a.Billable, a.RequiresConfirm]), [['create', true, provider === 'azure']]);
+  assert.deepEqual(created.confirmations, [id]);
+  const old = { ...before, [provider === 'aws' ? 'service_name' : 'name']: 'previous-web' };
+  for (const [name, order, change] of [
+    ['create then delete', ['create', 'delete'], { before: old, after: before }],
+    ['delete then create', ['delete', 'create'], { before: old, after: before }],
+    ['replace while resizing', ['delete', 'create'], { before, after: scale(2, 3) }],
+    ['forced replacement', ['delete', 'create'], { before, after: before }],
+  ]) {
+    const replaced = sample(provider, config, name, row(address, order, change));
+    assert.deepEqual(replaced.expected.Actions.map(a => [a.Type, a.Billable, a.RequiresConfirm]), [['replace', true, true]]);
+    assert.deepEqual(replaced.confirmations, [id]);
+  }
   const same = sample(provider, config, 'unchanged', row(address, ['no-op'], { before, after: before }));
   assert.deepEqual(same.expected.Actions.map(a => [a.Type, a.Billable]), [['noop', false]]);
   assert.deepEqual(same.confirmations, []);
@@ -103,6 +128,25 @@ for (const [provider, config, address, scale] of [
   assert.equal(deletion.expected.Blockers.length, 1);
   assert.deepEqual(deletion.expected.UnmanagedDeletes, [orphan]);
 }
+
+const internal = azure(1, 3, false);
+const privateWeb = internal.files['apps.tf.json'].resource.azurerm_container_app.web;
+const external = azure(1, 3);
+const publicWeb = external.files['apps.tf.json'].resource.azurerm_container_app.web;
+const closed = sample('azure', internal, 'create internal service', row('azurerm_container_app.web', ['create'], { before: null, after: privateWeb }));
+assert.equal(closed.expected.Actions[0].RequiresConfirm, false);
+assert.deepEqual(closed.confirmations, ['service:web']);
+sample('azure', external, 'replace and open ingress', row('azurerm_container_app.web', ['create', 'delete'], {
+  before: privateWeb, after: publicWeb,
+}));
+sample('azure', internal, 'replace and restrict ingress', row('azurerm_container_app.web', ['delete', 'create'], {
+  before: publicWeb, after: privateWeb,
+}));
+const express = aws(1, 3);
+const gateway = express.files['tasks.tf.json'].resource.aws_ecs_express_gateway_service.web;
+sample('aws', express, 'replace with changed network', row('aws_ecs_express_gateway_service.web', ['create', 'delete'], {
+  before: { ...gateway, network_configuration: [{ subnets: ['previous'] }] }, after: gateway,
+}));
 
 const synthetic = sample.bind(null, 'gcp', recording);
 synthetic('unchanged without values', row(web, ['no-op']));

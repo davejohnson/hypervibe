@@ -255,13 +255,20 @@ and GCP Cloud Run. An unchanged service has no operations. Raising either
 capacity limit requires cost confirmation. Deleting an unmanaged service
 produces a blocker and no operation.
 
+Creating a service requires confirmation for its cost. Both replacement
+orders produce one billable replacement that requires explicit confirmation,
+even when the only difference is capacity or no fields changed. A replacement
+that changes AWS networking or Azure public access also needs the matching
+access review. Creating a public Azure service needs that review too.
+An internal Azure service still needs cost confirmation.
+
 These examples use synthetic changes, the shipping TypeScript parser and
 the service mappings from the AWS and Azure builders or the Cloud Run
 recording. Each example supplies only the observed addresses. Go rejects
 missing mapped addresses and mappings for another service provider. For AWS
-and Azure it accepts only unchanged services and explicit minimum or maximum
-capacity changes. An Azure web service must retain its known public or
-internal ingress setting. Go cannot inspect or approve saved AWS or Azure plans.
+and Azure, in-place updates are limited to minimum and maximum capacity.
+Unknown Azure ingress, standalone managed deletions and imports stop those
+previews. Go cannot inspect or approve saved AWS or Azure plans.
 
 The [pinned engine test](../../src/adapters/engine/opentofu/__tests__/cloud-run-scaling-plan.test.ts)
 runs OpenTofu 1.13.9 and the Google provider 8.9.0 against synthetic Cloud Run

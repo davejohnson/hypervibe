@@ -125,10 +125,17 @@ func TestServiceScaling(t *testing.T) {
 				in := serviceplan.Inspection{Changes: []serviceplan.Change{c}, Unsupported: []string{}}
 				return in.Preview(tc.provider, map[string]serviceplan.Resource{c.Address: m})
 			}
-			p, err := preview(c, m)
-			if err != nil || len(p.Actions) != 1 || !p.Actions[0].Billable || !p.Actions[0].RequiresConfirm ||
-				!slices.Equal(p.Confirmations(), []string{"service:web"}) {
-				t.Fatalf("expected cost confirmation for resize, got %+v, %v", p, err)
+			for _, action := range []string{"update", "replace"} {
+				resize := c
+				resize.Action = action
+				p, err := preview(resize, m)
+				want := serviceplan.Operation{Address: c.Address, Operation: action}
+				if err != nil || len(p.Actions) != 1 || p.Actions[0].Type != action ||
+					!slices.Equal(p.Actions[0].Operations, []serviceplan.Operation{want}) ||
+					!p.Actions[0].Billable || !p.Actions[0].RequiresConfirm ||
+					!slices.Equal(p.Confirmations(), []string{"service:web"}) {
+					t.Fatalf("expected confirmed %s for resize, got %+v, %v", action, p, err)
+				}
 			}
 			reject := func(reason string, change serviceplan.Change, mapping serviceplan.Resource) {
 				t.Helper()
@@ -150,8 +157,8 @@ func TestServiceScaling(t *testing.T) {
 				reject(reason, bad, m)
 			}
 			bad := c
-			bad.Action = "replace"
-			reject("replacement", bad, m)
+			bad.Action = "delete"
+			reject("standalone deletion", bad, m)
 			bad = c
 			bad.ConfirmAccess = true
 			reject("access approval", bad, m)
