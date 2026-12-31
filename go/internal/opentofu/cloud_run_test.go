@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/davejohnson/hypervibe/go/internal/planner/cloudrun"
+	"github.com/davejohnson/hypervibe/go/internal/planner/serviceplan"
 )
 
 const example = `{
@@ -26,8 +26,8 @@ const example = `{
  }]
 }`
 
-func target() cloudrun.InspectionScope {
-	return cloudrun.InspectionScope{Project: "demo-project", Region: "us-central1", Services: map[string]string{service + ".web": "app"}}
+func target() serviceplan.CloudRunScope {
+	return serviceplan.CloudRunScope{Project: "demo-project", Region: "us-central1", Services: map[string]string{service + ".web": "app"}}
 }
 
 func TestCloudRunUnknownScaling(t *testing.T) {
@@ -53,7 +53,7 @@ func TestCloudRunUnknownScaling(t *testing.T) {
 			if len(parsed.Changes) != 1 || parsed.Changes[0].Sensitive == nil || !*parsed.Changes[0].Sensitive {
 				t.Fatal("missing sensitivity mark")
 			}
-			preview, err := parsed.Preview(map[string]cloudrun.Resource{
+			preview, err := parsed.Preview("gcp", map[string]serviceplan.Resource{
 				service + ".web": {Kind: "service", ID: "service:web", Name: "web", Billable: true, CostAttributes: []string{"template.*.scaling.*.min_instance_count"}},
 			})
 			if err != nil || len(preview.Actions) != 1 {
@@ -61,7 +61,7 @@ func TestCloudRunUnknownScaling(t *testing.T) {
 			}
 			a := preview.Actions[0]
 			if a.Billable != tc.billable || !a.RequiresConfirm || !slices.Contains(a.Fields, service+".template.0.scaling") ||
-				!slices.Equal(a.Access, []cloudrun.Access{{Field: service + ".web.iap_enabled", From: "existing access rule", To: "access rule changed, details not reviewed"}}) {
+				!slices.Equal(a.Access, []serviceplan.Access{{Field: service + ".web.iap_enabled", From: "existing access rule", To: "access rule changed, details not reviewed"}}) {
 				t.Fatal("unknown scaling or hidden sign-in change lost")
 			}
 		})

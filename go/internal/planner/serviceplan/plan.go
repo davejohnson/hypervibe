@@ -1,6 +1,6 @@
-// Package cloudrun previews service actions and checks saved OpenTofu reviews.
+// Package serviceplan previews service actions and checks saved Cloud Run reviews.
 // It has no credentials or apply capability.
-package cloudrun
+package serviceplan
 
 import (
 	"encoding/json/jsontext"
@@ -13,7 +13,7 @@ import (
 	"strings"
 )
 
-const service = "google_cloud_run_v2_service"
+const cloudRun = "google_cloud_run_v2_service"
 const invoker = "google_cloud_run_v2_service_iam_member"
 
 // Inspection carries paths and closed access labels. Provider values stay
@@ -52,7 +52,7 @@ type Access struct {
 // Only the closed labels produced by reviewedAccess for a web service
 // and its public invoker may cross the plan boundary.
 func (f Access) recognized(kind string) bool {
-	if kind == service {
+	if kind == cloudRun {
 		if f.From != "existing access rule" {
 			return false
 		}
@@ -138,11 +138,11 @@ type Operation struct {
 }
 
 type Action struct {
-	ID, Service, Type         string
-	Operations                []Operation
-	Fields                    []string
-	Access                    []Access
-	Billable, RequiresConfirm bool
+	ID, Provider, Service, Type string
+	Operations                  []Operation
+	Fields                      []string
+	Access                      []Access
+	Billable, RequiresConfirm   bool
 }
 
 type Plan struct {
@@ -198,13 +198,51 @@ func (c Change) valid() bool {
 	}
 }
 
-// The captured mappings cover web services and their public invokers.
-// A missing access review must not turn a grant into an ordinary update.
-func (m Resource) supports(c Change) bool {
+func (m Resource) supports(provider string, c Change) bool {
 	if m.Kind != "service" || m.Name == "" || m.ID != "service:"+m.Name ||
 		!m.Billable || len(m.CostAttributes) == 0 {
 		return false
 	}
+	switch provider {
+	case "aws":
+		return c.Type == "aws_ecs_express_gateway_service" && len(c.Access) == 0 &&
+			m.scalingOnly(c, "scaling_target.*.min_task_count", "scaling_target.*.max_task_count")
+	case "azure":
+		return c.Type == "azurerm_container_app" && c.unchangedAzureIngress() &&
+			m.scalingOnly(c, "template.*.min_replicas", "template.*.max_replicas")
+	case "gcp":
+		return c.reviewedCloudRun()
+	}
+	return false
+}
+
+// The parser includes the current Container App ingress even for a no-op.
+func (c Change) unchangedAzureIngress() bool {
+	if len(c.Access) != 1 {
+		return false
+	}
+	f := c.Access[0]
+	return f.Field == "ingress.0.external_enabled" && f.From == f.To &&
+		(f.To == "internet ingress enabled" || f.To == "internal ingress only")
+}
+
+// AWS and Azure samples cover only the service's single scaling block.
+// A parent change could also alter access or other unreviewed settings.
+func (m Resource) scalingOnly(c Change, minCost, maxCost string) bool {
+	if c.ConfirmAccess || c.Action != "noop" && c.Action != "update" ||
+		!slices.Contains(m.CostAttributes, minCost) || !slices.Contains(m.CostAttributes, maxCost) {
+		return false
+	}
+	for _, path := range c.Paths {
+		if len(path) != 3 || path[1].Name != "0" || !overlaps(path, minCost) && !overlaps(path, maxCost) {
+			return false
+		}
+	}
+	return true
+}
+
+// A missing access review must not turn a grant into an ordinary update.
+func (c Change) reviewedCloudRun() bool {
 	fields := make(map[string]bool)
 	for _, fact := range c.Access {
 		if !fact.recognized(c.Type) || fields[fact.Field] ||
@@ -214,7 +252,7 @@ func (m Resource) supports(c Change) bool {
 		fields[fact.Field] = true
 	}
 	switch c.Type {
-	case service:
+	case cloudRun:
 		if c.Action == "update" || c.Action == "replace" || c.UpdateOnImport {
 			for _, key := range []string{"ingress", "iap_enabled"} {
 				if slices.Contains(c.Attributes, key) && !fields[key] {
@@ -241,22 +279,25 @@ func decode(raw []byte, dst any) error {
 }
 
 // Preview reads a recorded observation from the TypeScript engine.
-func Preview(raw []byte) (Plan, error) {
+func Preview(provider string, raw []byte) (Plan, error) {
 	var in struct {
 		Parsed    *Inspection         `json:"parsed"`
 		Resources map[string]Resource `json:"resources"`
 	}
 	if decode(raw, &in) != nil {
-		return Plan{}, errors.New("incomplete Cloud Run observation")
+		return Plan{}, errors.New("incomplete service observation")
 	}
-	return in.Parsed.Preview(in.Resources)
+	return in.Parsed.Preview(provider, in.Resources)
 }
 
 // Blockers accompany the visible actions so one valid service cannot hide
 // an unsupported operation on another address.
-func (in *Inspection) Preview(resources map[string]Resource) (Plan, error) {
+func (in *Inspection) Preview(provider string, resources map[string]Resource) (Plan, error) {
+	if provider != "aws" && provider != "azure" && provider != "gcp" {
+		return Plan{}, errors.New("unsupported service provider")
+	}
 	if in == nil || resources == nil || in.Changes == nil || in.Unsupported == nil || len(in.Changes)+len(in.Unsupported) == 0 {
-		return Plan{}, errors.New("incomplete Cloud Run observation")
+		return Plan{}, errors.New("incomplete service observation")
 	}
 	var plan Plan
 	seen := make(map[string]bool)
@@ -283,8 +324,8 @@ func (in *Inspection) Preview(resources map[string]Resource) (Plan, error) {
 			}
 			continue
 		}
-		if !m.supports(c) {
-			return Plan{}, errors.New("unsupported Cloud Run mapping")
+		if !m.supports(provider, c) {
+			return Plan{}, errors.New("unsupported service mapping")
 		}
 		groups[m.ID] = append(groups[m.ID], c)
 	}
@@ -294,14 +335,14 @@ func (in *Inspection) Preview(resources map[string]Resource) (Plan, error) {
 		}
 	}
 	for id, changes := range groups {
-		plan.Actions = append(plan.Actions, summarize(id, changes, resources))
+		plan.Actions = append(plan.Actions, summarize(provider, id, changes, resources))
 	}
 	slices.SortFunc(plan.Actions, func(a, b Action) int { return strings.Compare(a.ID, b.ID) })
 	return plan, nil
 }
 
-func summarize(id string, changes []Change, mappings map[string]Resource) Action {
-	a := Action{ID: id, Service: mappings[changes[0].Address].Name, Type: "noop"}
+func summarize(provider, id string, changes []Change, mappings map[string]Resource) Action {
+	a := Action{ID: id, Provider: provider, Service: mappings[changes[0].Address].Name, Type: "noop"}
 	var creates, deletes, replaces bool
 	for _, c := range changes {
 		for _, fact := range c.Access {

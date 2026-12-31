@@ -1,6 +1,6 @@
 //go:build integration
 
-package cloudrun_test
+package serviceplan_test
 
 import (
 	"bytes"
@@ -12,21 +12,22 @@ import (
 	"testing"
 	"time"
 
-	"github.com/davejohnson/hypervibe/go/internal/planner/cloudrun"
+	"github.com/davejohnson/hypervibe/go/internal/planner/serviceplan"
 )
 
 func TestPlansMatchTypeScript(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "node", "../../../../test/runtime/cloud-run-plan.mjs")
+	cmd := exec.CommandContext(ctx, "node", "../../../../test/runtime/service-plan.mjs")
 	dir := t.TempDir()
 	cmd.Env = []string{"HOME=" + dir, "USERPROFILE=" + dir, "HYPERVIBE_DATA_DIR=" + dir}
 	output, err := cmd.CombinedOutput()
 	if err != nil {
-		t.Fatalf("TypeScript Cloud Run plans: %v\n%s", err, output)
+		t.Fatalf("TypeScript service plans: %v\n%s", err, output)
 	}
 	var cases []struct {
 		Name          string         `json:"name"`
+		Provider      string         `json:"provider"`
 		Observation   jsontext.Value `json:"observation"`
 		Expected      jsontext.Value `json:"expected"`
 		Confirmations []string       `json:"confirmations"`
@@ -39,7 +40,7 @@ func TestPlansMatchTypeScript(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.Name, func(t *testing.T) {
-			plan, err := cloudrun.Preview(c.Observation)
+			plan, err := serviceplan.Preview(c.Provider, c.Observation)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -59,6 +60,14 @@ func TestPlansMatchTypeScript(t *testing.T) {
 			}
 			if ids := plan.Confirmations(); !slices.Equal(ids, c.Confirmations) {
 				t.Fatalf("Go confirmations %v, TypeScript %v", ids, c.Confirmations)
+			}
+			for _, other := range []string{"aws", "azure", "gcp", ""} {
+				if other == c.Provider || len(plan.Actions) == 0 && other != "" {
+					continue
+				}
+				if _, err := serviceplan.Preview(other, c.Observation); err == nil {
+					t.Fatalf("accepted %s plan for provider %q", c.Provider, other)
+				}
 			}
 		})
 	}

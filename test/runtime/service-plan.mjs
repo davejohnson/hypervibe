@@ -4,6 +4,8 @@ import './offline.mjs';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { parseEnginePlan, translateEnginePlan } from '../../.build/runtime-source/adapters/engine/opentofu/plan-mapping.js';
+import { buildAwsConfiguration } from '../../.build/runtime-source/adapters/providers/aws/tofu/aws-engine.config.js';
+import { buildAzureEnvironmentConfiguration } from '../../.build/runtime-source/adapters/providers/azure/tofu/azure-engine.config.js';
 import { storedAccess } from '../../.build/runtime-source/domain/plan/access-review.js';
 import { structuredEngineOperations } from '../../.build/runtime-source/domain/plan/engine-operations.js';
 import { requiresActionConfirmation } from '../../.build/runtime-source/domain/plan/plan.types.js';
@@ -11,9 +13,9 @@ import { requiresActionConfirmation } from '../../.build/runtime-source/domain/p
 const recording = JSON.parse(readFileSync(new URL('../../src/adapters/engine/opentofu/__tests__/fixtures/cloud-run-plan.json', import.meta.url), 'utf8'));
 const cases = [];
 
-function compare(name, observation) {
+function compare(provider, name, observation) {
   const { actions, blockers, unmanagedDeletes } = translateEnginePlan({
-    provider: 'gcp', environmentState: true, parsed: observation.parsed,
+    provider, environmentState: true, parsed: observation.parsed,
     configuration: { resources: observation.resources, files: {} },
     segment: { engine: 'opentofu', id: 'opentofu:fixture', planDigest: 'fixture' },
   });
@@ -22,7 +24,7 @@ function compare(name, observation) {
   actions.sort((a, b) => Buffer.compare(Buffer.from(a.id), Buffer.from(b.id)));
   const decisions = actions.map(action => {
     assert.equal(action.verified, true);
-    assert.equal(action.resource.provider, 'gcp');
+    assert.equal(action.resource.provider, provider);
     assert.equal(action.resource.kind, 'service');
     assert.equal(action.dataBearing, undefined);
     assert.deepEqual(action.dependsOn ?? [], []);
@@ -34,33 +36,76 @@ function compare(name, observation) {
     const access = action.metadata?.access ?? [];
     assert.deepEqual(storedAccess(access), access);
     return {
-      ID: action.id, Service: action.resource.name, Type: action.type, Operations: operations ?? [],
+      ID: action.id, Provider: action.resource.provider, Service: action.resource.name, Type: action.type, Operations: operations ?? [],
       Fields: (action.diff ?? []).map(item => item.field), Access: access,
       Billable: action.billable === true, RequiresConfirm: action.requiresConfirm === true,
     };
   });
-  cases.push({ name, observation, expected: { Actions: decisions, Blockers: blockers, UnmanagedDeletes: unmanagedDeletes },
-    confirmations: actions.filter(requiresActionConfirmation).map(action => action.id) });
+  const result = { provider, name, observation, expected: { Actions: decisions, Blockers: blockers, UnmanagedDeletes: unmanagedDeletes },
+    confirmations: actions.filter(requiresActionConfirmation).map(action => action.id) };
+  cases.push(result);
+  return result;
 }
 
-compare('recorded Cloud Run plan', recording);
+compare('gcp', 'recorded Cloud Run plan', recording);
 
 // The following are synthetic edge cases using the real engine parser and
-// recorded mappings, separate from the pinned-provider recording.
+// service mappings, separate from the pinned-provider recording.
 const web = 'google_cloud_run_v2_service.invoker';
 const grant = 'google_cloud_run_v2_service_iam_member.invoker_public';
 function row(address, actions, change = {}) {
   return { address, type: address.split('.')[0], mode: 'managed', change: { actions, ...change } };
 }
 
-function synthetic(name, ...rows) {
+function sample(provider, configuration, name, ...rows) {
   const parsed = parseEnginePlan(JSON.stringify({ resource_changes: rows }));
-  const resources = Object.fromEntries(rows.filter(r => Object.hasOwn(recording.resources, r.address))
-    .map(r => [r.address, recording.resources[r.address]]));
-  compare('synthetic ' + name, { parsed, resources });
+  // A single-service sample includes only its observed addresses. The AWS
+  // configuration also maps legacy Lambda addresses absent from this plan.
+  const resources = Object.fromEntries(rows.filter(r => Object.hasOwn(configuration.resources, r.address))
+    .map(r => [r.address, configuration.resources[r.address]]));
+  return compare(provider, 'synthetic ' + provider + ' ' + name, { parsed, resources });
 }
 
-synthetic('unchanged', row(web, ['no-op']));
+const aws = (minInstances, maxInstances) => buildAwsConfiguration({
+  accountId: '111122223333', region: 'us-west-2', prefix: 'hv-app-aws', environmentId: 'ENV1', parameterPath: '/hypervibe/env1/',
+  services: [{ logicalName: 'web', resourceName: 'hv-app-aws-web', initialImageUri: 'example.invalid/web:1', minInstances, maxInstances,
+    public: true, healthCheckPath: '/health', env: { PORT: '3000' } }],
+});
+const subscriptionId = '66666666-7777-8888-9999-000000000000';
+const group = `/subscriptions/${subscriptionId}/resourceGroups/hv-app/providers`;
+const azure = (minInstances, maxReplicas) => buildAzureEnvironmentConfiguration({
+  tenantId: '11111111-2222-3333-4444-555555555555', subscriptionId, resourceGroup: 'hv-app', location: 'eastus2',
+  prefix: 'hv-app-test', environmentId: 'ENV1', environmentName: 'test',
+  shared: { registryId: group + '/Microsoft.ContainerRegistry/registries/hvapp', registryLoginServer: 'hvapp.azurecr.io',
+    appsEnvironmentId: group + '/Microsoft.App/managedEnvironments/hv-app-shared-apps' },
+  vault: { id: group + '/Microsoft.KeyVault/vaults/hv-app', uri: 'https://hv-app.vault.azure.net/' },
+  services: [{ logicalName: 'web', resourceName: 'hv-app-web', initialImage: 'hvapp.azurecr.io/web:1', minInstances, maxReplicas,
+    public: true, targetPort: 3000 }],
+});
+for (const [provider, config, address, scale] of [
+  ['aws', aws(1, 3), 'aws_ecs_express_gateway_service.web', (min, max) => aws(min, max).files['tasks.tf.json'].resource.aws_ecs_express_gateway_service.web],
+  ['azure', azure(1, 3), 'azurerm_container_app.web', (min, max) => azure(min, max).files['apps.tf.json'].resource.azurerm_container_app.web],
+  ['gcp', recording, web, (min, max) => ({ template: [{ scaling: [{ min_instance_count: min, max_instance_count: max }] }] })],
+]) {
+  const id = config.resources[address].actionId;
+  const before = scale(1, 3);
+  const same = sample(provider, config, 'unchanged', row(address, ['no-op'], { before, after: before }));
+  assert.deepEqual(same.expected.Actions.map(a => [a.Type, a.Billable]), [['noop', false]]);
+  assert.deepEqual(same.confirmations, []);
+  for (const [name, after] of [['raise minimum', scale(2, 3)], ['raise maximum', scale(1, 4)]]) {
+    const larger = sample(provider, config, name, row(address, ['update'], { before, after }));
+    assert.deepEqual(larger.expected.Actions.map(a => [a.Type, a.Billable]), [['update', true]]);
+    assert.deepEqual(larger.confirmations, [id]);
+  }
+  const orphan = address.split('.')[0] + '.orphan';
+  const deletion = sample(provider, config, 'unmanaged delete', row(orphan, ['delete'], { before, after: null }));
+  assert.deepEqual(deletion.expected.Actions, []);
+  assert.equal(deletion.expected.Blockers.length, 1);
+  assert.deepEqual(deletion.expected.UnmanagedDeletes, [orphan]);
+}
+
+const synthetic = sample.bind(null, 'gcp', recording);
+synthetic('unchanged without values', row(web, ['no-op']));
 synthetic('unknown scaling block', row(web, ['update'], { after_unknown: { template: [{ scaling: true }] } }));
 synthetic('unknown service', row(web, ['update'], { after_unknown: true }));
 synthetic('non-billable sibling', row(web, ['update'], { after_unknown: { template: [{ scaling: [{ cpu_utilization: true }] }] } }));
@@ -90,7 +135,7 @@ synthetic('blocked with visible work', row(web, ['update'], { after: { labels: {
   row('google_cloud_run_v2_service.unmanaged', ['no-op']));
 const names = ['Web', 'api'];
 const services = names.map(name => row(`google_cloud_run_v2_service.${name.toLowerCase()}`, ['create']));
-compare('synthetic mixed-case service IDs', {
+compare('gcp', 'synthetic mixed-case service IDs', {
   parsed: parseEnginePlan(JSON.stringify({ resource_changes: services })),
   resources: Object.fromEntries(services.map(({ address }, i) => [address, {
     ...recording.resources[web], actionId: 'service:' + names[i], name: names[i],

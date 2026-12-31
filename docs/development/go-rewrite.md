@@ -38,11 +38,12 @@ Check mistakes that span different boundaries.
 | An old approval repeats a teammate's write | Compare the reviewed commit with the published head after saving intent | Skip the publication check and a stale clone dispatches a second create |
 | Two agents claim the same disk | Match the provider receipt to the account, native target and apply run | Disable that comparison and a replay gives both checkouts a success receipt |
 | An unknown scaling block hides a potential charge | Treat an unknown parent as a change to its cost settings | Ignore the parent in a disposable build and the Cloud Run comparison catches a missing charge flag and approval |
+| An agent overlooks the minimum or maximum service size on another cloud | Check cost and confirmation against the shipping planner | Skipping the cost check for three-step paths in a disposable build fails both resize cases on AWS and Azure |
 | A saved plan keeps a reviewed address but changes the operation | Compare each operation with the inspected plan, including changes without a separate confirmation | Remove the operation comparison in a disposable build and a browser-approved delete passes for a recorded port update |
 | An agent pairs an approval with a binary plan from another Google project | Check native project, location and service names in the plan against the resolved target | Trust the project from the plan in a disposable build and the real plan passes for a different project with identical resource addresses |
 
 The first two cases run against both the packaged runtime and the Go candidate.
-The remaining cases compare Cloud Run planning, volume planning, approvals,
+The remaining cases compare service planning, volume planning, approvals,
 reservations and recovery.
 Reassess the design if the same mistakes still pass, or preventing one
 requires editing both interfaces.
@@ -247,7 +248,20 @@ unsafe keys stop the read. Go never generates a replacement key or changes
 permissions. This checks file and message compatibility only. It does not
 test live credentials, select an account, renew sessions or migrate a store.
 
-### Comparing Cloud Run plans
+### Comparing service plans
+
+The same offline examples cover AWS ECS Express Mode, Azure Container Apps
+and GCP Cloud Run. An unchanged service has no operations. Raising either
+capacity limit requires cost confirmation. Deleting an unmanaged service
+produces a blocker and no operation.
+
+These examples use synthetic changes, the shipping TypeScript parser and
+the service mappings from the AWS and Azure builders or the Cloud Run
+recording. Each example supplies only the observed addresses. Go rejects
+missing mapped addresses and mappings for another service provider. For AWS
+and Azure it accepts only unchanged services and explicit minimum or maximum
+capacity changes. An Azure web service must retain its known public or
+internal ingress setting. Go cannot inspect or approve saved AWS or Azure plans.
 
 The [pinned engine test](../../src/adapters/engine/opentofu/__tests__/cloud-run-scaling-plan.test.ts)
 runs OpenTofu 1.13.9 and the Google provider 8.9.0 against synthetic Cloud Run
@@ -257,8 +271,8 @@ checked whether a revision minimum needs resetting. The
 contains parsed changes, attribute paths, public access labels and resource
 mappings. Raw plan values, credentials and configuration files stay out.
 
-The [Go preview](../../go/internal/planner/cloudrun/plan.go) and
-[TypeScript comparison](../../test/runtime/cloud-run-plan.mjs) independently
+The [Go preview](../../go/internal/planner/serviceplan/plan.go) and
+[TypeScript comparison](../../test/runtime/service-plan.mjs) independently
 group those changes into service actions. They compare independent actions
 by exact ID and preserve the order of operations within an action. They also
 compare changed fields, access labels, cost flags, required confirmations,
@@ -273,11 +287,11 @@ point.
 | Public invoker added to an unchanged service | Confirm the public grant. Only the IAM address may change |
 
 Separate synthetic cases exercise unknown costs, sensitive fields, adoption,
-replacement and unmanaged changes. The [Go tests](../../go/internal/planner/cloudrun/plan_test.go)
+replacement and unmanaged changes. The [Go tests](../../go/internal/planner/serviceplan/plan_test.go)
 also check the decisions independently and reject incomplete evidence or
 unrecognized access labels.
 This checks translation after the TypeScript engine parser has removed
-values. It does not verify live GCP access, apply behavior or pricing.
+values. It does not verify live cloud access, apply behavior or pricing.
 
 ### Checking a saved Cloud Run approval
 
@@ -288,7 +302,7 @@ from one profile. The run ID identifies the review. A separate engine plan ID
 identifies the private files. The project, environment, current spec revision,
 native service IDs and observed generations must still agree.
 
-The [comparison](../../go/internal/planner/cloudrun/review.go) needs an
+The [comparison](../../go/internal/planner/serviceplan/cloud_run_review.go) needs an
 independently rebuilt configuration. The native digest covers generated files
 but omits the resource mappings that assign costs to services. Go compares
 both, checks the saved plan bytes and version pins, then asks a trusted

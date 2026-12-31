@@ -12,13 +12,13 @@ import (
 	"strconv"
 
 	"github.com/davejohnson/hypervibe/go/internal/planner"
-	"github.com/davejohnson/hypervibe/go/internal/planner/cloudrun"
+	"github.com/davejohnson/hypervibe/go/internal/planner/serviceplan"
 	"github.com/google/uuid"
 )
 
 // CheckCloudRunApproval is a read-only comparison for local environment state.
 // A successful inspection neither reserves a run nor authorizes a later apply.
-func (r *Reader) CheckCloudRunApproval(ctx context.Context, t cloudrun.Target, inspect cloudrun.Inspect) error {
+func (r *Reader) CheckCloudRunApproval(ctx context.Context, t serviceplan.CloudRunTarget, inspect serviceplan.InspectCloudRun) error {
 	for _, value := range []string{t.ProjectID, t.EnvironmentID, t.EnginePlanID} {
 		id, err := uuid.Parse(value)
 		if err != nil || id.String() != value {
@@ -42,7 +42,7 @@ func (r *Reader) CheckCloudRunApproval(ctx context.Context, t cloudrun.Target, i
 		return errors.New("cannot read private Cloud Run files")
 	}
 	fileHash := sha256.Sum256(file)
-	if err := cloudrun.CheckReview(ctx, t, doc.raw, file, config, inspect); err != nil {
+	if err := serviceplan.CheckCloudRunReview(ctx, t, doc.raw, file, config, inspect); err != nil {
 		return err
 	}
 	// Inspection may take long enough for a new spec, an apply, a withdrawn
@@ -58,7 +58,7 @@ func (r *Reader) CheckCloudRunApproval(ctx context.Context, t cloudrun.Target, i
 	return ctx.Err()
 }
 
-func (r *Reader) matchesCloudRun(t cloudrun.Target, bindings []byte) bool {
+func (r *Reader) matchesCloudRun(t serviceplan.CloudRunTarget, bindings []byte) bool {
 	var bound struct {
 		Provider     string         `json:"provider"`
 		Project      string         `json:"projectId"`
@@ -95,7 +95,7 @@ func (r *Reader) matchesCloudRun(t cloudrun.Target, bindings []byte) bool {
 	return true
 }
 
-func readCloudRunFiles(ctx context.Context, dir string, t cloudrun.Target) (file, config []byte, err error) {
+func readCloudRunFiles(ctx context.Context, dir string, t serviceplan.CloudRunTarget) (file, config []byte, err error) {
 	before, err := os.Lstat(dir)
 	if err != nil || !before.IsDir() || !private(before) {
 		return nil, nil, errors.New("invalid profile")
