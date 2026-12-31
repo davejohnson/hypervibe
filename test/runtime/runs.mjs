@@ -9,7 +9,8 @@ export async function checkRuns(db, client, call) {
   const tool = (await client.listTools()).tools.find(t => t.name === 'hv_runs');
   assert.equal(tool?.annotations?.readOnlyHint, true, 'hv_runs must be read-only');
   assert.deepEqual(tool.inputSchema.required.toSorted(), ['action', 'env', 'project']);
-  assert.deepEqual(tool.inputSchema.oneOf.map(s => s.required), [['runId'], ['planId']]);
+  assert.equal(tool.inputSchema.oneOf, undefined);
+  assert.equal(tool.inputSchema.properties.planId.pattern, tool.inputSchema.properties.runId.pattern);
   assert.equal(tool.inputSchema.properties.waitSeconds.maximum, 45);
   assert.deepEqual(tool.inputSchema.properties.action.enum, ['get', 'progress']);
 
@@ -72,8 +73,10 @@ export async function checkRuns(db, client, call) {
     assert.equal(text.match(/Step \d+ ·/g)?.length ?? 0, receipts.length ? 1 : 0);
     const last = receipts.at(-1);
     if (last) assert(text.includes(`Step ${last.stepNumber} · ${last.status} · ${last.timestamp}`));
-    if (active) assert.match(text, /wait.*do not restart/i);
-    else if (result.agentInstruction) assert(text.includes(result.agentInstruction.message));
+    if (active) {
+      assert.match(text, /wait.*do not restart/i);
+      assert(text.includes(JSON.stringify(snapshot.result.data.suggestedCall)), 'missing exact follow-up call');
+    } else if (result.agentInstruction) assert(text.includes(result.agentInstruction.message));
     if (status === 'pending') assert.match(text, run.completedAt ? /ended with an unknown outcome/ : /no recorded completion/);
   }
 

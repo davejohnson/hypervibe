@@ -133,7 +133,7 @@ func (q *RunQuery) read(ctx context.Context, db *sql.DB) (*Run, error) {
 	// environment belongs to the run's project. Require both relationships.
 	var projectID, environmentID, kind string
 	err := db.QueryRowContext(ctx, `
-		SELECT p.id, e.id, r.type
+		SELECT p.id, e.id, CASE WHEN typeof(r.type) = 'text' THEN r.type END
 		FROM projects p
 		JOIN environments e ON e.project_id = p.id
 		JOIN runs r ON r.environment_id = e.id AND r.project_id = p.id

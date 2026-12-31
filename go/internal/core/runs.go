@@ -101,6 +101,9 @@ func runs(reader *state.Reader) (ReadCommand, error) {
 			}
 			run, err := reader.Run(ctx, query)
 			if err != nil {
+				if ctx.Err() != nil {
+					return stop("INTERNAL", "The local read was cancelled. This does not stop the original operation.", details{})
+				}
 				return stop("UNSUPPORTED", "Cannot safely read this local run. Its outcome is unknown. Do not retry the operation.", details{})
 			}
 			if run == nil {
@@ -134,7 +137,6 @@ func runs(reader *state.Reader) (ReadCommand, error) {
 	cmd.Schema.Properties["action"].Enum = []any{"get", "progress"}
 	cmd.Schema.Properties["runId"].Pattern = id.String()
 	cmd.Schema.Properties["planId"].Pattern = id.String()
-	cmd.Schema.OneOf = []*jsonschema.Schema{{Required: []string{"runId"}}, {Required: []string{"planId"}}}
 	cmd.Schema.Properties["waitSeconds"] = &jsonschema.Schema{Type: "integer", Minimum: new(0.0), Maximum: new(float64(maxWaitSeconds)),
 		Description: "Progress only. Seconds to wait for a change. Default 0."}
 	cmd.Schema.Properties["afterReceipt"] = &jsonschema.Schema{Type: "integer", Minimum: new(0.0),
