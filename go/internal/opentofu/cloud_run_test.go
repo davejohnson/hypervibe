@@ -54,7 +54,10 @@ func TestCloudRunUnknownScaling(t *testing.T) {
 				t.Fatal("missing sensitivity mark")
 			}
 			preview, err := parsed.Preview("gcp", map[string]serviceplan.Resource{
-				service + ".web": {Kind: "service", ID: "service:web", Name: "web", Billable: true, CostAttributes: []string{"template.*.scaling.*.min_instance_count"}},
+				service + ".web": {Kind: "service", ID: "service:web", Name: "web", Billable: true, CostAttributes: []string{
+					"template.*.scaling.*.min_instance_count", "template.*.scaling.*.max_instance_count",
+					"template.*.containers.*.resources.*.limits.cpu", "template.*.containers.*.resources.*.limits.memory",
+				}},
 			})
 			if err != nil || len(preview.Actions) != 1 {
 				t.Fatalf("preview: %v", err)

@@ -43,10 +43,14 @@ function compare(provider, name, observation) {
       Billable: action.billable === true, RequiresConfirm: action.requiresConfirm === true,
     };
   });
-  // A replacement already needs confirmation. It must still be rejected
-  // if the separate evidence of an access change is lost.
   const invalid = {};
   for (const [i, change] of observation.parsed.changes.entries()) {
+    if (observation.resources[change.address]) {
+      const wrong = structuredClone(observation);
+      Object.assign(wrong.resources[change.address], { name: 'other', actionId: 'service:other' });
+      invalid[change.address + ' attributed to another service'] = wrong;
+    }
+    // Even a confirmed replacement needs separate evidence of access changes.
     if (!change.accessNeedsApproval) continue;
     for (const field of ['accessNeedsApproval', 'access']) {
       const copy = structuredClone(observation);
@@ -88,29 +92,37 @@ function checkDestroy(result, id, ...addresses) {
   assert.deepEqual(UnmanagedDeletes, []);
 }
 
-const aws = (minInstances, maxInstances) => buildAwsConfiguration({
+const aws = (minInstances, maxInstances, size) => buildAwsConfiguration({
   accountId: '111122223333', region: 'us-west-2', prefix: 'hv-app-aws', environmentId: 'ENV1', parameterPath: '/hypervibe/env1/',
   services: [{ logicalName: 'web', resourceName: 'hv-app-aws-web', initialImageUri: 'example.invalid/web:1', minInstances, maxInstances,
-    public: true, healthCheckPath: '/health', env: { PORT: '3000' } }],
+    public: true, healthCheckPath: '/health', env: { PORT: '3000' }, ...size }],
 });
 const subscriptionId = '66666666-7777-8888-9999-000000000000';
 const group = `/subscriptions/${subscriptionId}/resourceGroups/hv-app/providers`;
-const azure = (minInstances, maxReplicas, external = true) => buildAzureEnvironmentConfiguration({
+const azure = (minInstances, maxReplicas, size) => buildAzureEnvironmentConfiguration({
   tenantId: '11111111-2222-3333-4444-555555555555', subscriptionId, resourceGroup: 'hv-app', location: 'eastus2',
   prefix: 'hv-app-test', environmentId: 'ENV1', environmentName: 'test',
   shared: { registryId: group + '/Microsoft.ContainerRegistry/registries/hvapp', registryLoginServer: 'hvapp.azurecr.io',
     appsEnvironmentId: group + '/Microsoft.App/managedEnvironments/hv-app-shared-apps' },
   vault: { id: group + '/Microsoft.KeyVault/vaults/hv-app', uri: 'https://hv-app.vault.azure.net/' },
   services: [{ logicalName: 'web', resourceName: 'hv-app-web', initialImage: 'hvapp.azurecr.io/web:1', minInstances, maxReplicas,
-    public: external, targetPort: 3000 }],
+    public: true, targetPort: 3000, ...size }],
 });
-for (const [provider, config, address, scale] of [
-  ['aws', aws(1, 3), 'aws_ecs_express_gateway_service.web', (min, max) => aws(min, max).files['tasks.tf.json'].resource.aws_ecs_express_gateway_service.web],
-  ['azure', azure(1, 3), 'azurerm_container_app.web', (min, max) => azure(min, max).files['apps.tf.json'].resource.azurerm_container_app.web],
-  ['gcp', recording, web, (min, max) => ({ name: 'invoker', template: [{ scaling: [{ min_instance_count: min, max_instance_count: max }] }] })],
+const gcp = (minInstances, maxInstances, size) => buildCloudRunConfiguration({
+  projectId: 'synthetic-project', region: 'us-central1',
+  services: [{ logicalName: 'invoker', resourceName: 'invoker', workload: 'web', initialImage: 'example.invalid/web@sha256:' + 'a'.repeat(64),
+    runtimeServiceAccountEmail: 'app@synthetic-project.iam.gserviceaccount.com', minInstances, maxInstances, ...size }],
+});
+for (const [provider, build, file, address, cpu, memory] of [
+  ['aws', aws, 'tasks.tf.json', 'aws_ecs_express_gateway_service.web', 512, 2048],
+  ['azure', azure, 'apps.tf.json', 'azurerm_container_app.web', 0.5, 1],
+  ['gcp', gcp, 'cloudrun.tf.json', web, '2', '1Gi'],
 ]) {
+  const config = build(1, 3);
+  const [type, key] = address.split('.');
+  const scale = (min, max, size) => build(min, max, size).files[file].resource[type][key];
   const id = config.resources[address].actionId;
-  const before = scale(1, 3);
+  const before = config.files[file].resource[type][key];
   const created = sample(provider, config, 'create', row(address, ['create'], { before: null, after: before }));
   assert.deepEqual(created.expected.Actions.map(a => [a.Type, a.Billable, a.RequiresConfirm]), [['create', true, provider === 'azure']]);
   assert.deepEqual(created.confirmations, [id]);
@@ -132,17 +144,16 @@ for (const [provider, config, address, scale] of [
   assert.deepEqual(same.expected.Actions.map(a => [a.Type, a.Billable]), [['noop', false]]);
   assert.deepEqual(same.confirmations, []);
   const importing = { id: 'private-import-id' };
-  for (const [operation, after] of [['no-op', before], ['update', scale(2, 3)]]) {
-    const resize = operation === 'update';
-    const adopted = sample(provider, config, 'import with ' + operation, row(address, [operation], { importing, before, after }));
+  for (const [name, after] of [
+    ['no-op', before], ['update', scale(2, 3)], ['compute resize', scale(1, 3, { cpu, memory })],
+  ]) {
+    const resize = name !== 'no-op';
+    const adopted = sample(provider, config, 'import with ' + name, row(address, [resize ? 'update' : 'no-op'], { importing, before, after }));
     const [action] = adopted.expected.Actions;
     assert.deepEqual([action.Type, action.RequiresConfirm, action.Billable], ['update', true, resize]);
     assert.deepEqual(action.Operations, [{ address, operation: 'import', ...(resize && { updateOnImport: true }) }]);
     assert.deepEqual(adopted.confirmations, [id]);
     assert.ok(!JSON.stringify(adopted).includes(importing.id));
-    const wrong = structuredClone(adopted.observation);
-    Object.assign(wrong.resources[address], { name: 'other', actionId: 'service:other' });
-    adopted.invalid['adoption under another service'] = wrong;
     const inconsistent = structuredClone(adopted.observation);
     inconsistent.parsed.changes[0].updateOnImport = !resize;
     adopted.invalid['import flag disagrees with changed fields'] = inconsistent;
@@ -165,10 +176,21 @@ for (const [provider, config, address, scale] of [
     assert.equal(blocked.expected.Blockers.length, 1);
     assert.deepEqual(blocked.confirmations, []);
   }
-  for (const [name, after] of [['raise minimum', scale(2, 3)], ['raise maximum', scale(1, 4)]]) {
-    const larger = sample(provider, config, name, row(address, ['update'], { before, after }));
-    assert.deepEqual(larger.expected.Actions.map(a => [a.Type, a.Billable]), [['update', true]]);
+  for (const [name, after] of [
+    ['minimum', scale(2, 3)], ['maximum', scale(1, 4)], ['cpu', scale(1, 3, { cpu })], ['memory', scale(1, 3, { memory })],
+    ['capacity and compute', scale(2, 4, { cpu, memory })],
+  ]) {
+    const larger = sample(provider, config, 'raise ' + name, row(address, ['update'], { before, after }));
+    assert.deepEqual(larger.expected.Actions.map(a => [a.Type, a.Billable, a.RequiresConfirm]), [['update', true, true]]);
     assert.deepEqual(larger.confirmations, [id]);
+    for (const path of larger.observation.parsed.changes[0].changedAttributePaths) {
+      const cost = path.map(step => typeof step === 'number' ? '*' : step).join('.');
+      const copy = structuredClone(larger.observation);
+      const resource = copy.resources[address];
+      assert.ok(resource.costAttributes.includes(cost));
+      resource.costAttributes = resource.costAttributes.filter(attr => attr !== cost);
+      larger.invalid['missing price for ' + cost] = copy;
+    }
   }
   const orphan = address.split('.')[0] + '.orphan';
   const unmapped = sample(provider, config, 'unmanaged import', row(orphan, ['no-op'], { importing, before, after: before }));
@@ -177,9 +199,6 @@ for (const [provider, config, address, scale] of [
   const managed = row(address, ['delete'], { before, after: null });
   const teardown = sample(provider, config, 'managed delete', managed);
   checkDestroy(teardown, id, address);
-  const wrong = structuredClone(teardown.observation);
-  Object.assign(wrong.resources[address], { actionId: 'service:other', name: 'other' });
-  teardown.invalid['delete attributed to another service'] = wrong;
   const foreign = structuredClone(teardown.observation);
   foreign.resources[address].costAttributes = provider === 'aws'
     ? azure(1, 3).resources['azurerm_container_app.web'].costAttributes
@@ -210,7 +229,7 @@ for (const [provider, config, address, scale] of [
   mixed.invalid['missing observed service'] = missing;
 }
 
-const internal = azure(1, 3, false);
+const internal = azure(1, 3, { public: false });
 const privateWeb = internal.files['apps.tf.json'].resource.azurerm_container_app.web;
 const external = azure(1, 3);
 const publicWeb = external.files['apps.tf.json'].resource.azurerm_container_app.web;
@@ -303,6 +322,14 @@ synthetic('widen invoker access', row(grant, ['update'], {
 synthetic('create with public grant', row(web, ['create']), row(grant, ['create'], {
   before: null, after: { member: 'allUsers', role: 'roles/run.invoker' },
 }));
+const resizeAndGrant = synthetic('resize and add public grant',
+  row(web, ['update'], { after_unknown: { template: [{ containers: [{ resources: [{ limits: { cpu: true } }] }] }] } }),
+  row(grant, ['create'], { before: null, after: { member: 'allUsers', role: 'roles/run.invoker' } }),
+);
+assert.deepEqual(resizeAndGrant.confirmations, ['service:invoker']);
+const split = structuredClone(resizeAndGrant.observation);
+split.resources[grant] = { ...split.resources[grant], name: 'Invoker', actionId: 'service:Invoker' };
+resizeAndGrant.invalid['separate approval IDs for one service and its public grant'] = split;
 synthetic('replace', row(web, ['create', 'delete'], { before: { name: 'old' }, after: { name: 'new' } }));
 synthetic('replace and remove public grant', row(web, ['delete','create'], { before: { name: 'old' }, after: { name: 'new' } }),
   row(grant, ['delete'], { before: { member: 'allUsers', role: 'roles/run.invoker' }, after: null }));
