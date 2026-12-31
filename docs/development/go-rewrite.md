@@ -21,7 +21,7 @@ Check mistakes that span different boundaries.
 | Mistake | Protection | Evidence |
 | --- | --- | --- |
 | A misspelled selector becomes an unscoped read | Decode strictly before choosing the operation | CLI and MCP reject the typo and tell the agent to stop |
-| A correction changes account or adds approval | Construct a retry from the permitted read fields only | Both interfaces return the exact scoped call. Following it once stops at missing access |
+| A correction changes account or adds approval | Construct a retry from the permitted read fields only | CLI and MCP return the exact scoped call without approval. Following it once stops at missing access |
 | An unknown observation becomes permission to create | Require positive evidence of absence before admitting a create action | Replay a timeout beside a confirmed absence and count planned actions and writes |
 | A proposed disk unlocks its attachment | Only a verified prerequisite can satisfy a dependency | Compare the exact lookups and actions before and after the disk is bound |
 | An unchanged action ID carries approval to a different change | Compare the complete plan and the exact confirmations | Change the billing flag or a prerequisite while keeping the attachment ID |
@@ -741,12 +741,20 @@ node test/runtime/inspect.mjs dist/index.js
 node test/runtime/inspect.mjs .build/hypervibe
 ```
 
-The runner uses temporary state and the repository's MCP client. It exercises
-discovery, invalid inputs, a scoped correction and the resulting request for
-access. It compares the CLI JSON and MCP results within each runtime and checks
-the expected decisions independently. Provider order can differ. No saved
-credentials, live provider, installed agent or language model is needed.
-These checks establish only the behaviors they exercise.
+The runner compares CLI JSON and MCP results within each runtime using empty
+temporary profiles. For AWS, Azure and Cloud Run it checks that the retry drops
+only the invalid limit, then follows it once and checks which account needs
+access. Each run prints a JSON summary of input names, advertised resources
+by provider and connection setup field names. Compare the summaries for the
+installation you want to replace. These checks make no live provider calls.
+
+Keep `inspect` and `hv_inspect` on TypeScript. Go advertises only connection
+inspection and lacks the `project`, `env`, `id`, `name` and `region` inputs.
+TypeScript uses the project and environment to inspect AWS and Azure databases.
+When an AWS connection request includes a region, TypeScript
+offers a retry that preserves the account and drops the region. Go tells
+the agent to stop. With saved state, Go also stops before checking a scoped
+request for a correctable limit.
 
 The [SQLite check](../../test/runtime/sqlite.mjs) creates temporary databases
 with the TypeScript adapter and historical schema fixtures. It checks both Go
