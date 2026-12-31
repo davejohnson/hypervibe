@@ -1,6 +1,6 @@
 import { nativeId } from '../adapters/storage/local-review-files.js';
 import { waitForReview } from '../application/wait-for-review.js';
-import { requireCompleteEngineReceipts, runProgress } from '../application/run-progress.js';
+import { hasCompleteEngineReceipts, incompleteRun, runProgress } from '../application/run-progress.js';
 import type { CommandRegistrar } from '../application/commands.js';
 import { z } from 'zod';
 import type { CommandContext } from '../application/context.js';
@@ -197,7 +197,7 @@ export function registerHvDevxTools(commands: CommandRegistrar, ctx: CommandCont
           if (!closed) return commandError('VALIDATION', 'Hypervibe could not confirm that this is an interrupted local apply from before process IDs were recorded. Its history was preserved.');
           return commandSuccess({ run: describeRun(closed) }, { hint: 'Inspect current infrastructure and make a fresh plan before applying changes.' });
         }
-        requireCompleteEngineReceipts(ctx, run);
+        if (!hasCompleteEngineReceipts(ctx, run)) return incompleteRun();
         return commandSuccess(
           {
             run: { ...describeRun(run), plan: redactRunPlan(run.plan), receipts: run.receipts, createdAt: run.createdAt },
@@ -242,8 +242,9 @@ export function registerHvDevxTools(commands: CommandRegistrar, ctx: CommandCont
       // SQL LIMIT is the efficient path, but the shared command contract is
       // still responsible for its own hard output bound.
       const enriched = runs.slice(0, max).map(run => {
-        requireCompleteEngineReceipts(ctx, run);
-        return describeRun(run);
+        const summary = describeRun(run);
+        return hasCompleteEngineReceipts(ctx, run) ? summary :
+          { ...summary, status: 'unknown', error: 'The saved results do not confirm every planned change. Do not retry automatically.' };
       });
       const latest = enriched[0] ?? null;
       return commandSuccess(

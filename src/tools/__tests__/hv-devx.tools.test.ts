@@ -85,20 +85,35 @@ describe('hv_runs', () => {
     });
     const web = receipt('web', { b: 'succeeded', a: 'succeeded' });
     const worker = receipt('worker', { c: 'succeeded' });
+    const bare = { step: 'web', status: 'skipped', timestamp: web.timestamp };
     runs.updateStatus(runId, 'succeeded');
     const save = (records: unknown[]) => getDb().prepare('UPDATE runs SET receipts = ? WHERE id = ?').run(JSON.stringify(records), runId);
     const client = await makeClient();
     try {
-      const reads = [{ action: 'get', runId }, { action: 'progress', runId },
-        { action: 'progress', planId: plan.id }, { action: 'list', project: project.name }];
+      const reads = [{ action: 'get', runId }, { action: 'progress', runId }, { action: 'progress', planId: plan.id }];
+      const list = () => client.call('hv_runs', { action: 'list', project: project.name });
       save([worker, web]);
       for (const input of reads) expect(await client.call('hv_runs', input)).toMatchObject({ ok: true });
+      getDb().prepare('INSERT INTO restored_owner_plans(project_id, plan_id) VALUES (?, ?)').run(project.id, plan.id);
+      getDb().exec('DELETE FROM schema_migrations WHERE version = 17');
+      SqliteAdapter.getInstance().migrate();
+      expect(runs.findById(plan.id)?.status).toBe('cancelled');
+      expect(await list()).toMatchObject({ ok: true, data: { runs: expect.arrayContaining([
+        expect.objectContaining({ id: runId, status: 'succeeded' }),
+      ]) } });
+      expect(await client.call('hv_runs', { action: 'progress', runId })).toMatchObject({ ok: true, data: { status: 'succeeded' } });
+      save([worker]);
+      expect(await list()).toMatchObject({ ok: true, data: { runs: expect.arrayContaining([
+        expect.objectContaining({ id: runId, status: 'unknown' }),
+        expect.objectContaining({ id: plan.id, status: 'cancelled' }),
+      ]) } });
       for (const records of [
         [receipt('web', { a: 'succeeded' }), worker],
         [receipt('web', { a: 'succeeded', 'private-marker': 'succeeded' }), worker],
         [receipt('web', { a: 'succeeded', b: 'unknown' }), worker],
         [receipt('web', { a: 'succeeded', b: 'succeeded', c: 'succeeded' }), worker],
         [web], [], [web, worker, web], [web, { ...worker, status: 'skipped' }],
+        [bare, web, worker], [web, worker, bare], [web, worker, { ...bare, status: 'failure' }],
         [web, { ...worker, result: { ...worker.result, engineSegment: 'other' } }],
       ]) {
         save(records);

@@ -193,6 +193,7 @@ export async function checkRuns(db, client, call) {
     replaceReceipts(next, [sibling, web]);
     await read(next, 'succeeded', [[1, 'success'], [2, 'success']]);
     assert.equal((await call('runs', track)).result.data.status, 'succeeded');
+    const bare = { step: 'engine', timestamp: web.timestamp, status: 'skipped' };
     for (const outcomes of [
       { [a]: 'succeeded' }, { [a]: 'succeeded', 'untrusted-marker': 'succeeded' },
       { [a]: 'succeeded', [b]: 'succeeded', extra: 'succeeded' },
@@ -204,6 +205,7 @@ export async function checkRuns(db, client, call) {
       await refused(track, 'UNSUPPORTED');
     }
     for (const records of [[], [web], [web, sibling, sibling], [web, { ...sibling, status: 'skipped' }],
+      [bare, web, sibling], [web, sibling, bare], [web, sibling, { ...bare, step: 'extra', result: { outcomes: null } }],
       [web, { ...sibling, result: { ...sibling.result, engineSegment: 'other' } }]]) {
       replaceReceipts(next, records);
       await refused(track, 'UNSUPPORTED');
@@ -214,6 +216,19 @@ export async function checkRuns(db, client, call) {
   await refused(get(next), 'UNSUPPORTED');
   replaceReceipts(next, []);
   await read(next, 'succeeded', []);
+  db.prepare("UPDATE runs SET status = 'cancelled' WHERE id = ?").run(plan.id);
+  await read(next, 'succeeded', []);
+  db.prepare("UPDATE runs SET status = 'succeeded' WHERE id = ?").run(plan.id);
+  for (const bad of [null, 'null', '[]', '{"planRunId":1}', Buffer.from('{}')]) {
+    relink.run(bad, next);
+    await refused(get(next), 'UNSUPPORTED');
+  }
+  relink.run(link, next);
+  for (const bad of ['null', '{"actions":null}', '{"actions":[{"id":"web","metadata":null}]}',
+    '{"actions":[{"id":"web","metadata":{"engineSegment":null}}]}']) {
+    relink.run(bad, plan.id);
+    await refused(get(next), 'UNSUPPORTED');
+  }
   runs.updatePlan(plan.id, plan.plan);
   replaceReceipts(next, history);
 

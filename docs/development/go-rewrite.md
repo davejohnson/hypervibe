@@ -198,7 +198,10 @@ with the saved plan in the same project and environment. Every engine action
 needs one success receipt with its own action ID, segment ID and exactly its
 planned resource addresses, all successful. Two actions can share a segment.
 One cannot supply the other's results. No-op actions need no engine receipt.
-The Go reader also stops on a receipt array over 1 MiB or 4,096 entries.
+Retiring an imported plan's approval leaves its completed history readable.
+An inconsistent apply stops a direct read. TypeScript lists show that run as
+`unknown` and keep the other entries visible. The Go reader also stops on a
+receipt array over 1 MiB or 4,096 entries.
 
 Only the saved run can establish local success. A pending run with a completion
 time has ended with an unknown outcome. An apply marked interrupted remains
