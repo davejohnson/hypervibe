@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import '../../../application/providers.js';
+import { operatorScope } from '../../../lib/operator-login.js';
 import { SqliteAdapter } from '../../db/sqlite.adapter.js';
 import { ConnectionRepository } from '../../db/repositories/connection.repository.js';
 import { getSecretStore } from '../../secrets/secret-store.js';
@@ -31,6 +32,56 @@ function save(provider: string, scope: string | null, credentials: Record<string
   if (verified) repository.updateStatus(connection.id, 'verified');
   return connection;
 }
+
+describe('Google DNS with a keyless project connection', () => {
+  const projectId = 'dns-project';
+  const scope = 'owner/repo#gcp:dns-project';
+  const zone: DnsZoneIdentity = { provider: 'gcp', zoneId: 'zone', zoneName: 'example.com', scope: { projectId } };
+  const account = { type: 'service_account', auth_mode: 'impersonation', project_id: projectId,
+    client_email: 'deploy@dns-project.iam.gserviceaccount.com', service_account_unique_id: '123456789' };
+  const resolve = (googleToken: () => Promise<string>) => operatorScope.run(
+    () => ({ project: 'demo', key: 'fixture', googleToken }),
+    () => resolveDnsConnection({ context, zone, connectionScope: scope }),
+  );
+  afterEach(() => { vi.unstubAllGlobals(); });
+
+  it('uses the selected operator to obtain fresh DNS access for the immutable deployment account', async () => {
+    save('cloudrun', scope, { projectId, credentials: JSON.stringify(account) });
+    const exchange = vi.fn(async () => Response.json({ accessToken: 'temporary-access', expireTime: '2099-01-01T00:00:00Z' }));
+    vi.stubGlobal('fetch', exchange);
+    const result = await resolve(async () => 'operator-session');
+    expect(result).toMatchObject({ connectionProvider: 'cloudrun', auth: {
+      env: { GOOGLE_OAUTH_ACCESS_TOKEN: 'temporary-access' }, redact: expect.arrayContaining(['temporary-access']),
+    } });
+    expect(exchange).toHaveBeenCalledWith('https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/123456789:generateAccessToken',
+      expect.objectContaining({ method: 'POST', headers: expect.objectContaining({ Authorization: 'Bearer operator-session' }) }));
+    expect(JSON.stringify(result)).not.toContain('operator-session');
+  });
+
+  it.each([
+    { ...account, project_id: 'other-project', client_email: 'deploy@other-project.iam.gserviceaccount.com' },
+    { ...account, service_account_unique_id: '' },
+    { ...account, private_key: 'mixed-credential' },
+  ])('refuses a mismatched or malformed identity before requesting a session', async invalid => {
+    save('cloudrun', scope, { projectId, credentials: JSON.stringify(invalid) });
+    const session = vi.fn(async () => 'unused');
+    const exchange = vi.fn();
+    vi.stubGlobal('fetch', exchange);
+    expect(await resolve(session)).toHaveProperty('blocked');
+    expect(session).not.toHaveBeenCalled();
+    expect(exchange).not.toHaveBeenCalled();
+  });
+
+  it('blocks denied impersonation without falling back to another identity or leaking the provider response', async () => {
+    save('cloudrun', scope, { projectId, credentials: JSON.stringify(account) });
+    const exchange = vi.fn(async () => new Response('private-provider-error', { status: 403 }));
+    vi.stubGlobal('fetch', exchange);
+    const result = await resolve(async () => 'operator-session');
+    expect(exchange).toHaveBeenCalledTimes(1);
+    expect(result).toHaveProperty('blocked');
+    expect(JSON.stringify(result)).not.toMatch(/private-provider-error|operator-session/);
+  });
+});
 
 describe('DNS private saved connection resolution', () => {
   it('reuses encrypted exact-repository credentials and keeps the token only in private engine env', async () => {

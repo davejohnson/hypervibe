@@ -1,3 +1,5 @@
+import { googleOperatorToken, parseImpersonationCredential } from '../providers/gcp/gcp-project-operator.js';
+import { getDefaultAdminAccessToken } from '../../domain/services/cloud-prepare.execute.js';
 import { googleAuthError } from '../providers/gcp/google-key-rejection.js';
 import { RejectedCloudCredential } from '../../domain/errors/rejected-cloud-credential.js';
 import { isRejectedAwsKey } from '../providers/aws/tofu/aws-engine.backend.js';
@@ -57,7 +59,20 @@ export async function dnsAuthentication(provider: DnsProvider, values: Record<st
   if (provider === 'gcp') {
     const credentials = gcpDnsCredentialsSchema.parse(values);
     const serviceAccount = credentials.credentials ? JSON.parse(credentials.credentials) as Record<string, unknown> : undefined;
-    const auth = new GoogleAuth({ scopes: ['https://www.googleapis.com/auth/cloud-platform'], ...(serviceAccount ? { credentials: serviceAccount } : {}) });
+    const scope = 'https://www.googleapis.com/auth/cloud-platform';
+    // A keyless project connection identifies the deployment account. It cannot sign a JWT.
+    if (serviceAccount?.auth_mode === 'impersonation') {
+      const operator = parseImpersonationCredential(serviceAccount);
+      if (!operator || credentials.authMode !== 'serviceAccount' || operator.project_id !== credentials.projectId) {
+        throw new Error('The saved Google DNS deployment identity does not match the project.');
+      }
+      const { token } = await googleOperatorToken(
+        { deployment: { email: operator.client_email, id: operator.service_account_unique_id } },
+        await getDefaultAdminAccessToken(), scope,
+      );
+      return { token, projectId: operator.project_id, auth: { env: { GOOGLE_OAUTH_ACCESS_TOKEN: token }, redact: [token] } };
+    }
+    const auth = new GoogleAuth({ scopes: [scope], ...(serviceAccount ? { credentials: serviceAccount } : {}) });
     const token = await (dependencies.googleToken ? dependencies.googleToken(credentials) : auth.getAccessToken()).catch(error => {
       throw googleAuthError(error, serviceAccount ? onCredentialRejected : undefined);
     });
