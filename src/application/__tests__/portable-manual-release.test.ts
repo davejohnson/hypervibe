@@ -263,6 +263,11 @@ it.each(['worker', 'cron'] as const)('verifies an older %s binding against its e
   await expect(inspect()).rejects.toThrow(/verify/);
   if (kind === 'cron') {
     sameOwner = true;
+    schedule.State = 'DISABLED';
+    expect(await inspect()).toMatchObject({ owner: subscription, exact: { clusterArn, taskDefinitionArn: familyArn + ':2' } });
+    schedule.State = 'DELETING';
+    await expect(inspect()).rejects.toThrow(/verify/);
+    schedule.State = 'ENABLED';
     schedule.Target.EcsParameters.TaskDefinitionArn = familyArn + ':1';
     await expect(inspect()).rejects.toThrow(/verify/);
     schedule.Target.EcsParameters.TaskDefinitionArn = familyArn;

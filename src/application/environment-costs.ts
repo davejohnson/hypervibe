@@ -112,8 +112,13 @@ export function awsCostReview(environment: EnvironmentSpec, _name?: string, spec
     else if (service.onDemand) lines.push({ item: `Worker ${name} (on demand)`, estimate: '$0 for worker compute at zero tasks, usually a few cents per active hour' });
     else lines.push(continuousWorkerCost('aws', name, service));
   }
-  const cron = workloads.filter((service) => service.workloadKind === 'cron').length;
-  if (cron) lines.push({ item: `${cron} scheduled job(s) on Fargate`, estimate: 'Compute is billed when a scheduled job runs, even with zero incoming requests.' });
+  const activeCron = workloads.filter((service) => service.workloadKind === 'cron' && !service.cronPaused).length;
+  if (activeCron) lines.push({ item: `${activeCron} scheduled job(s) on Fargate`, estimate: 'Compute is billed when a scheduled job runs, even with zero incoming requests.' });
+  for (const [name, service] of Object.entries(environment.services)) {
+    if (service.workloadKind === 'cron' && service.cronPaused) {
+      lines.push({ item: `Scheduled job ${name} (paused)`, estimate: '$0 for scheduled compute while paused' });
+    }
+  }
   if (auroraSettings) {
     const { minCapacity, maxCapacity, pauseAfterSeconds } = auroraSettings;
     const regionalHa = dedicatedAwsDb && environment.database?.resilience?.availability === 'regional';
@@ -230,8 +235,13 @@ export function gcpCostReview(environment: EnvironmentSpec, _name?: string) {
   lines.push(...extensionCostLines);
   if (frontend?.redirectHttp) lines.push({ item: 'HTTP-to-HTTPS redirect on the same Google IP',
     estimate: 'Adds one global forwarding rule. Extra rules beyond the included allowance can increase the monthly cost.' });
-  const jobs = Object.values(environment.services).filter(service => service.workloadKind === 'cron').length;
-  if (jobs) lines.push({ item: `${jobs} scheduled job(s)`, estimate: 'Compute is billed during scheduled runs even with zero web traffic.' });
+  const activeJobs = Object.values(environment.services).filter(service => service.workloadKind === 'cron' && !service.cronPaused).length;
+  if (activeJobs) lines.push({ item: `${activeJobs} scheduled job(s)`, estimate: 'Compute is billed during scheduled runs even with zero web traffic.' });
+  for (const [name, service] of Object.entries(environment.services)) {
+    if (service.workloadKind === 'cron' && service.cronPaused) {
+      lines.push({ item: `Scheduled job ${name} (paused)`, estimate: '$0 for scheduled compute while paused' });
+    }
+  }
   for (const [name, service] of Object.entries(environment.services)) {
     if (customComputeServices.has(name)) continue;
     const warmWebCount = (service.workloadKind ?? 'web') === 'web' ? Math.max(service.minInstances ?? 0, service.alwaysOn ? 1 : 0) : 0;

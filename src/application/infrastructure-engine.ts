@@ -59,11 +59,11 @@ import { runtimeSecretGrantReviewer, runtimeSecretGrantChanges, type RuntimeSecr
 import { accessLatestSecretVersion, addSecretVersion, listSecretIds, readSecretContainer, readSecretVersionValue } from '../adapters/providers/gcp/gcp-secret-manager.client.js';
 import {
   allTrafficOnReadyRevision, commandMatches, matchesJobExecution,
-  cloudRunGet, verifiedReleaseExecution, latestWakerExecution, readFallbackScheduleState, releaseImage, releaseJobImage, runCloudRunJobOnce, workloadContainers, type JobRunResult, type PendingJobRun, type WorkloadKind,
+  cloudRunGet, verifiedReleaseExecution, latestWakerExecution, readFallbackScheduleState, readJobScheduleState, releaseImage, releaseJobImage, runCloudRunJobOnce, workloadContainers, type JobRunResult, type PendingJobRun, type WorkloadKind,
 } from '../adapters/providers/gcp/gcp-cloud-run.client.js';
 import { createStorageHmacKey, deleteBucketObject, listBucketObjects, readBucket, readGcpProjectNumber, readPubsubTopic, readRedisAuthString, readRedisInstance, sqlAdmin, readTeardownResource, teardownResourceIds } from '../adapters/providers/gcp/gcp-data.client.js';
 export type { WorkloadKind } from '../adapters/providers/gcp/gcp-cloud-run.client.js';
-import { ENGINE_PLAN_SCOPE, checkFederatedSecretConflicts, describeFixedWorkerCountChanges, describeStorageAutoTieringChanges, lastEnvironmentRemovalHint, missingOutsideKeysMessage, openTofuEngine, recordEnginePlan, removeProjectCall, forgetTornDownEnvironment, teardownSpecBlocker } from './engine-shared.js';
+import { ENGINE_PLAN_SCOPE, checkFederatedSecretConflicts, describeCronSchedulePauseChanges, describeFixedWorkerCountChanges, describeStorageAutoTieringChanges, lastEnvironmentRemovalHint, missingOutsideKeysMessage, openTofuEngine, recordEnginePlan, removeProjectCall, forgetTornDownEnvironment, teardownSpecBlocker } from './engine-shared.js';
 import { federatedRuntimeEnvVarsForService, hasGcpNativeFederatedGemini } from '../domain/services/workload-identity-federation.js';
 import { runtimeMonitoringCoverageNotice } from '../domain/plan/runtime-monitoring-coverage.js';
 import { incidentEmailSuggestions, monitorsEnvironment } from '../domain/spec/runtime-observation.js';
@@ -80,6 +80,7 @@ import crypto from 'crypto';
 import { fetchWithRetry } from '../utils/fetch-retry.js';
 import { S3_COMPATIBLE_SECRET_KEYS, domainEngineKey, gcpWorkloadLabel, workerWakeQueueName } from '../adapters/providers/gcp/tofu/gcp-engine.backend.js';
 import { configuredWorkerMode, isQueueOnDemandWorker } from '../domain/spec/worker-mode.js';
+import { assessCronScheduleStatus, classifyGcpJobImage, configuredCronMode, type CronJobImageObservation, type ObservedCronScheduleState } from '../domain/spec/cron-schedule-state.js';
 import { GCP_DATABASE_SETUP_ADDRESS, iamDatabaseUser, reviewDedicatedBackupPlan, reviewDedicatedSetupInstance, reviewDedicatedSetupLogin } from '../adapters/providers/gcp/tofu/gcp-dedicated-database.js';
 import { databaseSetupLoginInState, retainedDatabaseSetupLogin } from './gcp-database-setup-state.js';
 import { retainedCloudSqlBackup } from '../adapters/providers/gcp/cloud-sql-backup-run.js';
@@ -576,7 +577,10 @@ export function buildEngineInput(spec: ProjectSpec, environmentName: string, con
         ...(workload === 'web' && service.concurrency !== undefined ? { concurrency: service.concurrency } : {}),
         ...(workload === 'worker' && service.onDemand ? { pendingWorkQuery: service.onDemand.pendingWorkQuery } : {}),
         ...(workload === 'worker' && isQueueOnDemandWorker(service) ? { queueOnDemand: true } : {}),
-        ...(workload === 'job' ? { schedule: service.cronSchedule, timeZone: service.timeZone ?? 'UTC', jobCommand: service.startCommand } : {}),
+        ...(workload === 'job' ? {
+          schedule: service.cronSchedule, timeZone: service.timeZone ?? 'UTC', jobCommand: service.startCommand,
+          ...(service.cronPaused !== undefined ? { cronPaused: service.cronPaused } : {}),
+        } : {}),
         ...(service.extensions && Object.keys(service.extensions).length ? { extensions: service.extensions } : {}),
       };
     });
@@ -2215,6 +2219,7 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
   let actions = options.teardown ? gcpTeardownActions(ordinary, context, environmentName, placed ? { ...engineBinding, database: undefined } : engineBinding) : ordinary;
   if (host && engineBinding.database && options.teardown) actions = actions.filter(action => action.id !== 'cleanup:leftovers');
   describeFixedWorkerCountChanges(serviceActions, environmentSpec!, 'google_cloud_run_v2_worker_pool.scaling.0.manual_instance_count');
+  describeCronSchedulePauseChanges(serviceActions, environmentSpec!, 'google_cloud_scheduler_job.paused');
   describeStorageAutoTieringChanges(serviceActions, environmentSpec!, 'gcp');
   const boundServiceRecords = (context.environment.platformBindings as { services?: Record<string, { workerPoolName?: string }> }).services ?? {};
   const workerCutoverWarnings = Object.entries(environmentSpec!.services)
@@ -3669,9 +3674,13 @@ async function releaseGcpImage(context: EngineContext, name: string, serviceSpec
   resource: string, kind: WorkloadKind, imageUri: string,
   options: { start?: { startCommand: string | undefined }; cutover?: boolean; reviewed?: Record<string, any> }): Promise<EngineReleaseResult> {
   // Scheduled jobs keep their command. Rollback also preserves the serving service or worker command.
+  const releaseOptions = kind === 'jobs' && serviceSpec.cronPaused === true
+    ? { keepSchedulePaused: true }
+    : kind === 'services' && isQueueOnDemandWorker(serviceSpec)
+      ? { resumeFallbackSchedule: true }
+      : undefined;
   const released = await releaseImage(await context.adapter.engineAccessToken(), context, resource, imageUri, kind,
-    kind === 'jobs' ? undefined : options.start, options.cutover, options.reviewed,
-    kind === 'services' && isQueueOnDemandWorker(serviceSpec) ? { resumeFallbackSchedule: true } : undefined);
+    kind === 'jobs' ? undefined : options.start, options.cutover, options.reviewed, releaseOptions);
   const result: EngineReleaseResult = { service: name, imageUri, ...released };
   if (released.status === 'released' && kind === 'services' && serviceSpec.workloadKind !== 'worker') {
     const { path, strict, oidc } = cloudRunHealthProbe(serviceSpec);
@@ -3751,12 +3760,18 @@ export interface EngineWorkerStatus {
   queue?: { wakeQueue: string; fallbackSchedule: 'ENABLED' | 'PAUSED' | 'ABSENT' | 'UNKNOWN' };
 }
 
+export interface EngineCronScheduleStatus {
+  service: string;
+  mode: ReturnType<typeof configuredCronMode>;
+  schedule?: ObservedCronScheduleState;
+}
+
 /**
- * Read-only status of an engine environment's background workers. An
- * on-demand worker whose waker cannot read pending work keeps running (the
- * waker fails open), so that is reported as a warning with its cost.
+ * Read-only status of an engine environment's background workers and scheduled
+ * jobs. An on-demand worker whose waker cannot read pending work keeps running
+ * (the waker fails open), so that is reported as a warning with its cost.
  */
-export async function engineWorkerStatus(ctx: CommandContext, project: Project, spec: ProjectSpec, environmentName: string): Promise<{ workers: EngineWorkerStatus[]; warnings: string[] } | { blocked: string }> {
+export async function engineWorkerStatus(ctx: CommandContext, project: Project, spec: ProjectSpec, environmentName: string): Promise<{ workers: EngineWorkerStatus[]; schedules?: EngineCronScheduleStatus[]; warnings: string[] } | { blocked: string }> {
   const environmentSpec = spec.environments[environmentName];
   if (!environmentSpec) return { blocked: `The spec has no environment "${environmentName}".` };
   const context = await resolveEngineContext(ctx, project, spec, environmentName);
@@ -3764,11 +3779,36 @@ export async function engineWorkerStatus(ctx: CommandContext, project: Project, 
   const token = await context.adapter.engineAccessToken();
   const bound = parseHostingBindings(context.environment).services ?? {};
   const workers: EngineWorkerStatus[] = [];
+  const schedules: EngineCronScheduleStatus[] = [];
   const warnings: string[] = await gcpSecretScopeNotes(ctx, project, spec, environmentName, { gcpProjectId: context.gcpProjectId,
     runtimeServiceAccountEmail: context.runtimeServiceAccountEmail,
     accessToken: async () => token,
     runtimeSecretGrantOrigins: (context.environment.platformBindings as { engine?: EngineBinding }).engine?.runtimeSecretGrantOrigins });
   for (const [name, service] of Object.entries(environmentSpec.services)) {
+    if (service.workloadKind === 'cron') {
+      const target = hostingWorkloadTarget(bound[name]);
+      const resource = target?.kind === 'jobs' ? target.resource : undefined;
+      if (!resource) {
+        schedules.push({ service: name, mode: configuredCronMode(service) });
+        continue;
+      }
+      const observed = await readJobScheduleState(token, context, resource);
+      let imageState: CronJobImageObservation | undefined;
+      if (observed === 'PAUSED' && service.cronPaused !== true) {
+        try {
+          const liveJob = await cloudRunGet(token, context.gcpProjectId, context.region, resource, 'jobs');
+          imageState = liveJob.state === 'present'
+            ? classifyGcpJobImage(workloadContainers('jobs', liveJob.value)[0]?.image as string | undefined)
+            : liveJob.state;
+        } catch {
+          imageState = 'unknown';
+        }
+      }
+      const assessment = assessCronScheduleStatus({ serviceName: name, cronPaused: service.cronPaused, observed, imageState });
+      schedules.push({ service: name, mode: assessment.mode, schedule: assessment.schedule });
+      if (assessment.warning) warnings.push(assessment.warning);
+      continue;
+    }
     if (service.workloadKind !== 'worker') continue;
     const status: EngineWorkerStatus = { service: name, mode: configuredWorkerMode(service) };
     const target = hostingWorkloadTarget(bound[name]);
@@ -3821,5 +3861,5 @@ export async function engineWorkerStatus(ctx: CommandContext, project: Project, 
     }
     workers.push(status);
   }
-  return { workers, warnings };
+  return { workers, ...(schedules.length ? { schedules } : {}), warnings };
 }

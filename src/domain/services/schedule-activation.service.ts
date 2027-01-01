@@ -41,7 +41,8 @@ export function planScheduleActivations(params: {
   const bindings = parseHostingBindings(params.environment);
   if (bindings.provider !== params.environmentSpec.hosting.provider) return [];
   return Object.entries(bindings.services ?? {}).flatMap(([name, bound]) => {
-    if (!bound.scheduleActivation || params.environmentSpec.services[name]?.workloadKind !== 'cron') return [];
+    const desired = params.environmentSpec.services[name];
+    if (!bound.scheduleActivation || desired?.workloadKind !== 'cron' || desired.cronPaused === true) return [];
     const live = params.observed?.services.find(service => service.name === name && service.externalId === bound.serviceId);
     return [{
       id: `service:${name}:activate-schedule`, type: 'update' as const,
@@ -79,7 +80,7 @@ export async function applyScheduleActivation(params: {
   const bindings = parseHostingBindings(environment);
   const bound = bindings.services?.[params.action.resource.name];
   const service = new ServiceRepository().findByProjectAndName(params.project.id, params.action.resource.name);
-  if (!service || desired?.workloadKind !== 'cron' || !desired.cronSchedule || !bound?.scheduleActivation
+  if (!service || desired?.workloadKind !== 'cron' || desired.cronPaused === true || !desired.cronSchedule || !bound?.scheduleActivation
       || bindings.provider !== environmentSpec.hosting.provider
       || bound.resourceUid !== metadata.pending.jobUid
       || bound.serviceId !== metadata.pending.jobName || bound.jobName !== metadata.pending.jobName

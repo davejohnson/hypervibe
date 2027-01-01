@@ -8,6 +8,11 @@ import {
 } from '../../../domain/errors/failure-diagnostic.js';
 import { cloudRunExecutionId } from './cloudrun-release-command.js';
 import { fetchWithRetry } from '../../../utils/fetch-retry.js';
+import {
+  GCP_HOLDING_IMAGE_PATTERN,
+  gcpCronReleaseScheduleAction,
+  type ObservedCronScheduleState,
+} from '../../../domain/spec/cron-schedule-state.js';
 import { z } from 'zod';
 
 /**
@@ -107,9 +112,6 @@ export function allTrafficOnReadyRevision(service: Record<string, unknown>): boo
 
 type ImageRelease = Pick<EngineReleaseResult, 'status' | 'message' | 'url' | 'resourceUid'> & { etag?: string };
 
-/** The image Google Cloud workloads are created on before their first release. */
-const HOLDING_IMAGE = /^us-docker\.pkg\.dev\/cloudrun\/container\/hello(?:[:@]|$)/;
-
 /**
  * Switches on the schedule of a job that has just been released. A new job's schedule is created paused so it
  * cannot run before the job has an image of its own. Returns `none` for a job with no schedule or one already on.
@@ -130,10 +132,10 @@ export async function startJobSchedule(token: string, target: CloudRunTarget, jo
   } catch { return firstRelease ? stillPaused('Google did not answer.') : 'none'; }
 }
 
-/** Reads the current state of a worker's 5-minute Cloud Scheduler fallback job. */
-export async function readFallbackScheduleState(token: string, target: CloudRunTarget, resource: string,
-  fetchImpl: typeof fetch = fetchWithRetry): Promise<'ENABLED' | 'PAUSED' | 'ABSENT' | 'UNKNOWN'> {
-  const url = `https://cloudscheduler.googleapis.com/v1/projects/${target.gcpProjectId}/locations/${target.region}/jobs/${`${resource}-fallback`.slice(0, 500)}`;
+/** Reads the current state of a Cloud Scheduler job (`-schedule` for cron jobs, `-fallback` for queue workers). */
+export async function readJobScheduleState(token: string, target: CloudRunTarget, resource: string,
+  fetchImpl: typeof fetch = fetchWithRetry, suffix: 'schedule' | 'fallback' = 'schedule'): Promise<ObservedCronScheduleState> {
+  const url = `https://cloudscheduler.googleapis.com/v1/projects/${target.gcpProjectId}/locations/${target.region}/jobs/${`${resource}-${suffix}`.slice(0, 500)}`;
   try {
     const read = await fetchImpl(url, { headers: { Authorization: `Bearer ${token}` } });
     if (read.status === 404) return 'ABSENT';
@@ -141,6 +143,12 @@ export async function readFallbackScheduleState(token: string, target: CloudRunT
     const state = (await read.json() as { state?: string }).state;
     return state === 'ENABLED' || state === 'PAUSED' ? state : 'UNKNOWN';
   } catch { return 'UNKNOWN'; }
+}
+
+/** Reads the current state of a worker's 5-minute Cloud Scheduler fallback job. */
+export function readFallbackScheduleState(token: string, target: CloudRunTarget, resource: string,
+  fetchImpl: typeof fetch = fetchWithRetry): Promise<ObservedCronScheduleState> {
+  return readJobScheduleState(token, target, resource, fetchImpl, 'fallback');
 }
 
 export function releaseJobImage(token: string, target: CloudRunTarget, resource: string, imageUri: string, reuseCurrent = false,
@@ -151,7 +159,7 @@ export function releaseJobImage(token: string, target: CloudRunTarget, resource:
 export function releaseImage(
   token: string, target: CloudRunTarget, resource: string, imageUri: string, kind: WorkloadKind = 'services',
   start?: { startCommand: string | undefined }, reuseCurrent = false, reviewed?: Record<string, any>,
-  options?: { resumeFallbackSchedule?: boolean },
+  options?: { resumeFallbackSchedule?: boolean; keepSchedulePaused?: boolean },
 ): Promise<ImageRelease> {
   return updateWorkloadImage(token, target, resource, imageUri, kind, reuseCurrent, kind === 'jobs' ? undefined : start, reviewed, options);
 }
@@ -159,7 +167,7 @@ export function releaseImage(
 async function updateWorkloadImage(
   token: string, target: CloudRunTarget, resource: string, imageUri: string, kind: WorkloadKind, reuseCurrent: boolean,
   start?: { startCommand: string | undefined }, reviewed?: Record<string, any>,
-  options?: { resumeFallbackSchedule?: boolean },
+  options?: { resumeFallbackSchedule?: boolean; keepSchedulePaused?: boolean },
 ): Promise<ImageRelease> {
   const job = kind === 'jobs';
   const expectedJobCommand = job ? start?.startCommand : undefined;
@@ -220,17 +228,27 @@ async function updateWorkloadImage(
     || (expectedJobCommand && !commandMatches(running, expectedJobCommand))) {
     return { status: 'unknown', message: `Cloud Run has not confirmed the new image for ${resource} yet.` };
   }
-  const destination = job ? `scheduled job ${resource}; its next run uses it` : resource;
-  const firstRelease = HOLDING_IMAGE.test(String(previousImage ?? ''));
+  const destination = job ? `scheduled job ${resource}${options?.keepSchedulePaused ? '' : '; its next run uses it'}` : resource;
+  const previousImageText = typeof previousImage === 'string' ? previousImage : '';
+  const jobScheduleAction = job
+    ? gcpCronReleaseScheduleAction({ cronPaused: options?.keepSchedulePaused, previousImage: previousImageText })
+    : undefined;
+  const firstRelease = GCP_HOLDING_IMAGE_PATTERN.test(previousImageText);
   const schedule = job
-    ? await startJobSchedule(token, target, resource, firstRelease)
+    ? jobScheduleAction?.action === 'resume-if-paused'
+      ? await startJobSchedule(token, target, resource, jobScheduleAction.firstRelease)
+      : 'kept-paused'
     : options?.resumeFallbackSchedule
       ? await startJobSchedule(token, target, resource, firstRelease, fetch, 'fallback')
       : undefined;
   return {
     status: 'released',
     message: (reuse ? `Cloud Run verified the running image for ${resource}.` : `Released ${imageUri.split('@')[0]} to ${destination}.`)
-      + (schedule === 'started' ? (options?.resumeFallbackSchedule ? ' Its 5-minute fallback schedule is now switched on.' : ' Its schedule is now switched on.') : schedule && typeof schedule === 'object' ? ` ${schedule.paused}` : ''),
+      + (schedule === 'kept-paused'
+        ? ' Its schedule remains paused (cronPaused: true).'
+        : schedule === 'started'
+          ? (options?.resumeFallbackSchedule ? ' Its 5-minute fallback schedule is now switched on.' : ' Its schedule is now switched on.')
+          : schedule && typeof schedule === 'object' ? ` ${schedule.paused}` : ''),
     ...(job && (reviewed || expectedJobCommand) && { etag: observed.value.etag }),
     ...(typeof current.uid === 'string' && { resourceUid: current.uid }),
     ...(!job && typeof observed.value.uri === 'string' && { url: observed.value.uri }),

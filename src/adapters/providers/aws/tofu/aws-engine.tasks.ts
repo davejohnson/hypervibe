@@ -1,6 +1,7 @@
 import { directDatabaseAliasEntries } from '../../../../domain/services/database-env.js';
 import type { EngineResourceMapping } from '../../../../domain/ports/infrastructure-engine.port.js';
 import { WORKER_WAKE_URL_KEY, workerWakeUrlEnvName } from '../../../../domain/spec/worker-mode.js';
+import { awsCronScheduleTofuState } from '../../../../domain/spec/cron-schedule-state.js';
 import type { AwsRuntimeIdentity } from './aws-engine.identity.js';
 import { AWS_WEB_PORT, AWS_WORKER_LOGIN_TAG, awsKey, awsWebInfrastructureRoleArn, awsWorkerLoginAddress, awsWorkerWakeArn, schedulerCron, type AwsEngineInput, type AwsTaskInput, type AwsWebServiceInput } from './aws-engine.config.js';
 
@@ -239,9 +240,12 @@ export function addTasks(input: AwsEngineInput, files: Record<string, unknown>, 
     const key = awsKey(job.logicalName);
     const mapping: EngineResourceMapping = { actionId: `service:${job.logicalName}`, kind: 'service', name: job.logicalName, billable: true,
       costAttributes: ['cpu', 'memory'] };
+    const scheduleState = awsCronScheduleTofuState(job.paused);
     definitions[key] = taskDefinition(job);
     schedules[key] = {
-      name: job.resourceName, schedule_expression: schedulerCron(job.schedule), schedule_expression_timezone: job.timeZone ?? 'UTC', flexible_time_window: [{ mode: 'OFF' }],
+      name: job.resourceName, schedule_expression: schedulerCron(job.schedule), schedule_expression_timezone: job.timeZone ?? 'UTC',
+      ...(scheduleState ? { state: scheduleState } : {}),
+      flexible_time_window: [{ mode: 'OFF' }],
       target: [{ arn: '${aws_ecs_cluster.main.arn}', role_arn: controlRoleArn,
         ecs_parameters: [{ task_definition_arn: `\${aws_ecs_task_definition.${key}.arn_without_revision}`, launch_type: 'FARGATE', network_configuration: network }] }],
     };
