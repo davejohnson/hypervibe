@@ -110,9 +110,11 @@ SQLite. A damaged commit can otherwise yield a valid older status. The reader
 never opens the original files through SQLite, runs migrations or decrypts
 credentials. Its connection query selects only scope and status.
 
-The reader recognizes scoped connection history from migration 3 through 19,
-including the [known variants of 11 and 12](../local-state-migrations.md).
-It checks migration names and the relevant schema definitions. It stops on
+The reader checks migration names from 3 through 19, including the
+[known variants of 11 and 12](../local-state-migrations.md), and checks
+the relevant table definitions. A database created by v0.1.13 can have the
+same migration numbers as v0.1.14 but an older default platform column.
+Go refuses that older definition even after a TypeScript upgrade. It stops on
 unsupported history, a changing snapshot, incomplete files, configured
 plugins, unsafe scopes or conflicting statuses. The candidate limits a
 database and log together to 128 MiB and each provider to 1,000 rows. Exceeding
@@ -158,6 +160,12 @@ one local apply or deploy attempt even after a retry.
 ```json
 {"action":"get","project":"demo","env":"prod","runId":"aaaaaaaa-bbbb-4ccc-8ddd-000000000001"}
 ```
+
+Keep `runs` and `hv_runs` on TypeScript. Its `get` action also accepts a run ID
+alone and can return saved plans. Go requires both project and environment,
+summarizes receipts without provider details and tells the agent to stop
+after a failed attempt. Matching status alone does not establish equivalent
+behavior.
 
 A successful read sets `ok` to true even when the operation failed. With
 `get`, read `data.run.status` for the saved outcome and `data.run.receipts`
@@ -759,8 +767,12 @@ With saved state, Go stops before suggesting any provider retry.
 The [SQLite check](../../test/runtime/sqlite.mjs) creates temporary databases
 with the TypeScript adapter and historical schema fixtures. It checks both Go
 interfaces across commits, rollbacks, checkpoints, damage and schema changes.
-It compares file contents, permissions and modification times before and after
-each inspection. Its [receipt cases](../../test/runtime/runs.mjs) use the
+It compares file contents, permissions and modification times around each Go
+read. It replays [synthetic rows written by v0.1.14](../../test/runtime/runs-v0.1.14.sql)
+on the [archived schema](../../src/adapters/db/__tests__/fixtures/schema-6.sql),
+compares the shared fields with the TypeScript CLI and checks that Go returns
+the same result after TypeScript upgrades the database.
+Its [receipt cases](../../test/runtime/runs.mjs) use the
 shipping run repository to replay failed attempts, interruptions and retries.
 The [checkout check](../../test/runtime/project.mjs) compares
 both interfaces with the TypeScript readers on a current multi-cloud project
