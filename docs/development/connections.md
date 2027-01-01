@@ -238,6 +238,13 @@ environment and Google project. An already enabled API needs no change.
 Recheck the zone after Google confirms enablement. This creates no zones,
 manages no records and grants no permissions.
 
+For an existing public zone created by Hypervibe, add its exact declared
+`googleDnsZone` as `scope` to that prepare request to review record access
+separately. The original deployment account can read that zone and manage
+its records after browser approval. The custom role is bound only on the zone.
+The saved project, numeric zone ID, operator and environment must still match
+at apply. Use the returned continuation, then check the DNS plan again.
+
 Every cloud sign-in (Google Cloud, AWS and Azure) lands on Hypervibe's own local
 project context page first—showing the requesting agent, project, repository and
 expected account—before redirecting to the cloud's sign-in screen. Coding agents

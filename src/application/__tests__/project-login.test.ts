@@ -13,6 +13,7 @@ import { getDb } from '../../adapters/db/sqlite.adapter.js';
 import { SecretStore } from '../../adapters/secrets/secret-store.js';
 import { getDefaultAdminAccessToken } from '../../domain/services/cloud-prepare.execute.js';
 import * as setup from '../../domain/services/gcp-project-setup.service.js';
+import { publicZone } from '../../adapters/providers/gcp/tofu/public-zone.js';
 import { browserAccessBlocker } from '../google-private-browser.js';
 import { PublicDnsClient } from '../../adapters/dns/public-dns.client.js';
 import { createCommandContext } from '../context.js';
@@ -558,6 +559,46 @@ it('does not plan a Google DNS purchase for ambiguous or existing zones or disab
   respond(() => new Response('untrusted', { status: 403 }));
   expect(await plan()).toMatchObject({ ok: false });
   expect(run).not.toHaveBeenCalled();
+});
+
+it('limits DNS record access to the saved public zone and the original project deployment identity', async () => {
+  const { prepare, service, shop, ctx, zone, run, retained, planId, project } = dnsSetup();
+  const scope = 'example.org';
+  const projectId = project.projectId;
+  const saved = publicZone(projectId, scope);
+  new SpecStore().replace(shop, { version: 1, project: shop.name, environments: {
+    test: { hosting: { provider: 'cloudrun', gcpProjectId: projectId }, googleDnsZone: scope, services: { web: {} } },
+  } });
+  service.state = 'ENABLED';
+  const bootstrap = retained(shop.id, projectId, 'bootstrap');
+  retained.mockImplementation((_id, _project, key) => key === 'bootstrap' ? bootstrap : key === saved.id ? saved.configuration : undefined);
+  zone.name = saved.resource.name;
+  expect(await prepare({ scope })).toMatchObject({ ok: false });
+  const deploy = 'hypervibe-deploy@shop-test.iam.gserviceaccount.com';
+  ctx.repos.projects.updatePolicies(shop.id, old => ({ ...old.policies, gcpProjectPreparations: {
+    [projectId]: { gcpProjectId: projectId, version: 'v2', preparedAt: '2026-01-01', deployServiceAccountEmail: deploy },
+  } }));
+  expect(await prepare({ scope: 'another.org' })).toMatchObject({ ok: false });
+  zone.name = 'foreign';
+  expect(await prepare({ scope })).toMatchObject({ ok: false });
+  zone.name = saved.resource.name;
+  expect(run).not.toHaveBeenCalled();
+  const result = await prepare({ scope });
+  expect(result).toMatchObject({ ok: true, confirmation: { retryInput: { scope, gcpSetupPlanId: planId } } });
+  const preview = run.mock.calls[0][0];
+  expect(preview.authorizationPolicy).toBe('browser_only');
+  const { resource } = JSON.parse(JSON.stringify(preview.contribution.configuration.files['project-setup.tf.json']));
+  expect(Object.keys(resource).sort()).toEqual(['google_dns_managed_zone_iam_member', 'google_project_iam_custom_role']);
+  expect(Object.values(resource.google_dns_managed_zone_iam_member)).toEqual([expect.objectContaining({
+    project: projectId, managed_zone: zone.name, member: 'serviceAccount:' + deploy,
+  })]);
+  expect(Object.values(resource.google_project_iam_custom_role)).toEqual([expect.objectContaining({ project: projectId,
+    permissions: ['dns.changes.create', 'dns.changes.get', 'dns.managedZones.get', 'dns.resourceRecordSets.create',
+      'dns.resourceRecordSets.delete', 'dns.resourceRecordSets.get', 'dns.resourceRecordSets.list', 'dns.resourceRecordSets.update'],
+  })]);
+  zone.id = '987654321';
+  await prepare({ scope, gcpSetupPlanId: planId });
+  expect(run.mock.calls[1][0].authenticationScope).not.toBe(preview.authenticationScope);
 });
 
 it('reviews only the Cloud DNS API and verifies enablement before reporting success', async () => {

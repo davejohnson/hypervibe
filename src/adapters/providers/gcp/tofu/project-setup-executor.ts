@@ -22,7 +22,7 @@ import type { EngineAuthentication, EngineConfiguration, EngineStateIdentity, In
 import { engineSegmentOf } from '../../../../domain/ports/infrastructure-engine.port.js';
 import type { PlanAction } from '../../../../domain/plan/plan.types.js';
 import { verifyProjectRenamePlan, withGcpProjectDisplayName, type ProjectRenameReview } from './project-display-name.js';
-import { onlyPublicZoneCreate, publicZone, publicZoneState, type PublicZoneReview } from './public-zone.js';
+import { onlyPublicZoneCreate, publicZone, publicZoneState, zoneRecordAccess, type PublicZoneReview } from './public-zone.js';
 import { verifyCiTransferPlan, type CiReleaseTransfer } from '../gcp-ci-identity-adoption.js';
 import {
   billingRetryConfiguration, bootstrapProjectAddress, bootstrappedProjectNumber, configuredBootstrapProject, isInPlaceBillingUpdate, matchesProjectInstance, matchesRecoveryObservation, selectedProjectBilling, soleProjectAction, verifyBootstrapBillingPlan,
@@ -76,6 +76,7 @@ export interface GcpProjectSetupParams {
   /** Verify single-API setup under the lock, including retries after delayed readback. */
   observeApiEnabled?: () => Promise<boolean>;
   publicZoneReview?: PublicZoneReview;
+  dnsRecordAccess?: PublicZoneReview & { nativeId: string };
   /** Verify the exact browser grant while still holding the project setup lock. */
   verifyBrowserAccess?: () => Promise<boolean>;
   reviewAfterVerification?: boolean;
@@ -391,8 +392,17 @@ export async function executeGcpProjectSetup(backend: InfrastructureEngineBacken
   // API enablement can be reviewed even when the app's unrelated project setup has drifted.
   const provider = params.contribution.id === 'recaptcha-api' ? 'google-recaptcha' : 'gcp';
   const observeApi = params.observeApiEnabled;
-  const zoneReview = params.publicZoneReview;
-  const zone = zoneReview && publicZone(params.gcpProjectId, zoneReview.domain);
+  const records = params.dnsRecordAccess;
+  const zoneReview = params.publicZoneReview ?? records;
+  const ownedZone = zoneReview && publicZone(params.gcpProjectId, zoneReview.domain);
+  const zone = params.publicZoneReview && ownedZone;
+  if (Boolean(records) !== params.contribution.id.startsWith('dns-records-') || records && (
+    zone || !records.nativeId || policy !== 'browser_only' || !params.authenticationScope ||
+    digest(params.contribution) !== digest(zoneRecordAccess(params.gcpProjectId, records.domain)) ||
+    params.extraContributions?.length || params.allowDestroyAddresses?.length || params.allowReplaceAddresses?.length ||
+    params.allowImportAddresses?.length || observeApi || params.verifyBrowserAccess || params.reviewAfterVerification)) {
+    return fail('Review DNS record access separately for the existing Google zone.');
+  }
   if (Boolean(zone) !== params.contribution.id.startsWith('dns-zone-') || zone && (
     policy !== 'browser_only' || !params.authenticationScope || params.contribution.id !== zone.id ||
     digest(params.contribution.configuration) !== digest(zone.configuration) || params.extraContributions?.length ||
@@ -616,21 +626,24 @@ export async function executeGcpProjectSetup(backend: InfrastructureEngineBacken
     }
     if (rename) saved.setupPurpose = 'google-project-rename';
     const checkZone = async (after: boolean) => {
-      if (!zone || !zoneReview) return;
+      if (!ownedZone || !zoneReview) return;
       const live = await zoneReview.observe();
       const present = live.status === 'found';
-      if (present && (live.zoneId !== zone.resource.name || !live.providerNativeId || !existing.contributions[zone.id] && !after)) {
+      if (records && (!present || live.providerNativeId !== records.nativeId)) {
+        throw new Error('The original Google DNS zone could not be confirmed.');
+      }
+      if (present && (live.zoneId !== ownedZone.resource.name || !live.providerNativeId || !existing.contributions[ownedZone.id] && !after)) {
         throw new Error('A Google DNS zone already exists for this domain. It will not be adopted or replaced.');
       }
       const stateRead = await engine.inspectState?.({ backend, configuration, state, auth: params.auth, exactIntegerField: 'managed_zone_id',
-        project: raw => publicZoneState(raw, zone, zoneReview.projectNumber, present ? live.providerNativeId : undefined) });
+        project: raw => publicZoneState(raw, ownedZone, zoneReview.projectNumber, present ? live.providerNativeId : undefined) });
       if (!stateRead?.ok || !stateRead.present || !stateRead.value || after && !present) {
         throw new Error('Google and the saved project state could not confirm the same DNS zone. Check the project before continuing.');
       }
       return live;
     };
+    const current = await checkZone(false);
     if (zone) {
-      const current = await checkZone(false);
       const attempt = confirming && readReviewHistory(dataDir).setups.find(run => run.projectId === params.projectId &&
         run.targetId === params.gcpProjectId && run.planId === saved.planId && run.digest === originalReviewDigest);
       if (current?.status === 'found') {
@@ -829,7 +842,7 @@ export async function executeGcpProjectSetup(backend: InfrastructureEngineBacken
         return fail((diagnostics || 'Project setup has not converged. Preview again to inspect the remaining work.') + propagation);
       }
     }
-    if (zone) await checkZone(true);
+    if (ownedZone) await checkZone(true);
     if (params.verifyBrowserAccess) {
       if (!await params.verifyBrowserAccess()) return fail('Google did not confirm the browser access change. Check it again before continuing.');
       if (removingBrowserGrant) writeJson(manifestFile, saved.manifest);
