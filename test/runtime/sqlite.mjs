@@ -64,6 +64,7 @@ async function blocked(input) {
   assert.equal(result.ok, false);
   assert.equal(result.agentInstruction.action, 'stop_and_report');
   assert.equal(result.error.details?.connectionSetup, undefined);
+  assert.equal(result.error.details?.suggestedCall, undefined);
   assert.equal(result.data, undefined);
 }
 
@@ -87,6 +88,7 @@ try {
   assert.deepEqual(providers.find(p => p.provider === 'aws').connections, [{ scope: null, status: 'verified' }]);
   assert.deepEqual(providers.find(p => p.provider === 'azure').connections, [{ scope: 'team/*', status: 'failed' }]);
   await blocked({ provider: 'aws', resource: 'connection' });
+  await blocked({ provider: 'aws', scope: '123456789012', resource: 'connection', region: 'us-west-2' });
   db.pragma('wal_checkpoint(TRUNCATE)');
   assert.equal((await connections()).status, 'pending');
   db.pragma('cache_size = 2');

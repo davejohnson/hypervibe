@@ -76,6 +76,7 @@ type inspectInput struct {
 	Provider selector `json:"provider,omitempty" jsonschema:"Omit all fields to discover providers."`
 	Scope    selector `json:"scope,omitempty" jsonschema:"Google project ID, AWS account ID or Azure subscription ID."`
 	Resource selector `json:"resource,omitempty" jsonschema:"Only connection is supported."`
+	Region   selector `json:"region,omitempty" jsonschema:"Regional inspection is unavailable. Omit for a connection."`
 	Limit    limit    `json:"limit,omitempty" jsonschema:"List operations only. Omit for a connection."`
 }
 
@@ -132,6 +133,9 @@ func (providers registry) inspect(ctx context.Context, input inspectInput) Resul
 		if input.Resource != "" {
 			selectors = append(selectors, "resource")
 		}
+		if input.Region != "" {
+			selectors = append(selectors, "region")
+		}
 		if input.Limit != 0 {
 			selectors = append(selectors, "limit")
 		}
@@ -167,7 +171,11 @@ func (providers registry) inspect(ctx context.Context, input inspectInput) Resul
 	if input.Resource != "" && input.Resource != "connection" {
 		return stop("UNSUPPORTED", "Only connection inspection is available.", details{})
 	}
-	if input.Limit != 0 {
+	// Only an explicit connection check makes it safe to drop a region.
+	if input.Region != "" && input.Resource == "" {
+		return stop("VALIDATION", "Use the installed Hypervibe for regional inspection.", details{})
+	}
+	if input.Limit != 0 || input.Region != "" {
 		return correction(connectionInput{Provider: input.Provider, Scope: input.Scope, Resource: input.Resource})
 	}
 	return missing(setup{input.Provider, input.Scope, p.displayName, p.setupMethod})

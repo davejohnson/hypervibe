@@ -742,19 +742,19 @@ node test/runtime/inspect.mjs .build/hypervibe
 ```
 
 The runner compares CLI JSON and MCP results within each runtime using empty
-temporary profiles. For AWS, Azure and Cloud Run it checks that the retry drops
-only the invalid limit, then follows it once and checks which account needs
-access. Each run prints a JSON summary of input names, advertised resources
+temporary profiles. For explicit AWS, Azure and Cloud Run connection checks,
+the retry must drop a limit, a region or both and keep the exact account.
+The runner follows it once and checks which account needs access.
+Each run prints a JSON summary of input names, advertised resources
 by provider and connection setup field names. Compare the summaries for the
 installation you want to replace. These checks make no live provider calls.
 
 Keep `inspect` and `hv_inspect` on TypeScript. Go advertises only connection
-inspection and lacks the `project`, `env`, `id`, `name` and `region` inputs.
+inspection and lacks the `project`, `env`, `id` and `name` inputs.
 TypeScript uses the project and environment to inspect AWS and Azure databases.
-When an AWS connection request includes a region, TypeScript
-offers a retry that preserves the account and drops the region. Go tells
-the agent to stop. With saved state, Go also stops before checking a scoped
-request for a correctable limit.
+Go recognizes `region` only to correct an explicit `resource: "connection"`
+request. Without that resource, dropping the region could broaden the read.
+With saved state, Go stops before suggesting any provider retry.
 
 The [SQLite check](../../test/runtime/sqlite.mjs) creates temporary databases
 with the TypeScript adapter and historical schema fixtures. It checks both Go

@@ -91,15 +91,19 @@ try {
   assert.deepEqual(missing.error.details.providers, names.sort(), 'Offer only registered providers');
 
   const setupFields = {};
-  for (const [provider, scope, method] of [
-    ['aws', '123456789012', 'sign-in'],
-    ['azure', 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa', 'sign-in'],
-    ['cloudrun', 'fixture-project', 'bootstrap'],
+  for (const [provider, scope, region, method] of [
+    ['aws', '123456789012', 'us-west-2', 'sign-in'],
+    ['azure', 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa', 'westus2', 'sign-in'],
+    ['cloudrun', 'fixture-project', 'us-central1', 'bootstrap'],
   ]) {
     const connection = { provider, scope, resource: 'connection' };
     const rejected = await inspect({ ...connection, limit: 1 }, 'VALIDATION', 'continue');
     const retry = rejected.error.details.suggestedCall;
     assert.deepEqual(retry, { command: 'hv_inspect', input: connection }, 'Retry must remove only the invalid limit');
+    for (const extra of [{ region }, { region, limit: 1 }]) {
+      const regional = await inspect({ ...connection, ...extra }, 'VALIDATION', 'continue');
+      assert.deepEqual(regional.error.details.suggestedCall, retry, 'Retry must keep the same connection');
+    }
 
     const blocked = await inspect(retry.input, 'MISSING_CONNECTION', 'ask_user');
     const setup = blocked.error.details.connectionSetup;
