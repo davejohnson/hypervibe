@@ -30,6 +30,10 @@ func TestRejectedInputNeverFallsBackToDiscovery(t *testing.T) {
 		`{"provider":"aws","limit":1.2}`, `{"provider":"aws","scope":"secret=fixture","limit":1}`,
 		`{"provider":"cloudrun","scope":"glpat-aaaaaaaaaaaaaaaaaaaa"}`,
 		`{"provider":"aws","scope":"other-project","limit":1}`,
+		`{"region":"us-west-2"}`, `{"provider":"aws","region":"us-west-2"}`,
+		`{"provider":"aws","region":"us-west-2","limit":1}`,
+		`{"provider":"aws","resource":"connection","region":null}`,
+		`{"provider":"aws","resource":"connection","region":"us-west-2","scope":"other-project"}`,
 	} {
 		r := cmd.Execute(t.Context(), []byte(raw))
 		if r.OK || r.Data != nil || r.Error == nil || r.Error.Code != "VALIDATION" ||

@@ -59,7 +59,7 @@ type instruction struct {
 	Message string `json:"message"`
 }
 
-// A retry cannot carry a limit, credentials, or approval.
+// A connection retry cannot carry a region, limit, credentials, or approval.
 type connectionInput struct {
 	Provider selector `json:"provider"`
 	Scope    selector `json:"scope,omitempty"`
@@ -106,7 +106,7 @@ func stop(code, message string, d details) Result {
 
 func correction(input connectionInput) Result {
 	return Result{
-		Error: &failure{"VALIDATION", "Connection inspection does not accept a limit.", details{
+		Error: &failure{"VALIDATION", "Connection inspection does not accept a region or limit.", details{
 			SuggestedCall: &retry{"hv_" + inspectName, input},
 		}},
 		AgentInstruction: &instruction{"continue", "Retry hv_inspect once with exactly the suggested input."},
