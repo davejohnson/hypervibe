@@ -2,6 +2,7 @@ import { z } from 'zod';
 import { canonicalJsonSha256 } from '../../../../lib/canonical-json.js';
 import type { EngineConfiguration } from '../../../../domain/ports/infrastructure-engine.port.js';
 import { bootstrappedProjectNumber } from './project-state-recovery.js';
+import { gcpBootstrapServiceAccountEmail } from '../gcp-identities.js';
 
 const type = 'google_dns_managed_zone';
 const google = 'registry.opentofu.org/hashicorp/google';
@@ -19,6 +20,30 @@ export function publicZone(project: string, domain: string) {
     resources: { [address]: { actionId: 'project-setup:' + address, kind: 'project', name: domain, billable: true, requiresConfirm: true } },
   };
   return { id: 'dns-zone-' + key, configuration, address, resource };
+}
+
+/** Define the role in the project but bind it only on this zone. The deployer cannot change IAM or delete the zone. */
+export function zoneRecordAccess(project: string, domain: string) {
+  const { resource, configuration } = publicZone(project, domain);
+  const deploy = gcpBootstrapServiceAccountEmail(project);
+  const key = resource.name;
+  const roleId = 'hypervibeDns_' + key.slice(3);
+  const roleAddress = 'google_project_iam_custom_role.' + key;
+  const grantAddress = 'google_dns_managed_zone_iam_member.' + key;
+  const permissions = ['dns.changes.create', 'dns.changes.get', 'dns.managedZones.get', 'dns.resourceRecordSets.create',
+    'dns.resourceRecordSets.delete', 'dns.resourceRecordSets.get', 'dns.resourceRecordSets.list', 'dns.resourceRecordSets.update'];
+  const access: EngineConfiguration = {
+    files: { ...configuration.files, 'project-setup.tf.json': { resource: {
+      google_project_iam_custom_role: { [key]: { project, role_id: roleId, title: 'Hypervibe DNS records ' + key.slice(3), permissions } },
+      google_dns_managed_zone_iam_member: { [key]: { project, managed_zone: key, role: 'projects/' + project + '/roles/' + roleId,
+        member: 'serviceAccount:' + deploy, depends_on: [roleAddress] } },
+    } } },
+    resources: {
+      [roleAddress]: { actionId: 'project-setup:' + roleAddress, kind: 'project', name: 'DNS record permissions for ' + domain, requiresConfirm: true },
+      [grantAddress]: { actionId: 'project-setup:' + grantAddress, kind: 'project', name: deploy + ' can manage records in ' + domain, requiresConfirm: true },
+    },
+  };
+  return { id: 'dns-records-' + key, configuration: access };
 }
 
 export interface PublicZoneReview {

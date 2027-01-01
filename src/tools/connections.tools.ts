@@ -10,7 +10,7 @@ import { readGoogleDnsZone, readGoogleProjectAccess, readLocalCloudAccounts } fr
 import { parseCredentialRef, type ResolvedCredentialSource } from '../application/credential-reference.js';
 import { executeCloudConnectionSetup } from '../application/connection-setup.js';
 import { preparePrivateBrowser } from '../application/google-private-browser.js';
-import { prepareGoogleDnsApi } from '../application/google-dns-setup.js';
+import { prepareDnsRecordAccess, prepareGoogleDnsApi } from '../application/google-dns-setup.js';
 import { resolveConnectionSetupAuthorization } from '../application/setup-authorization.js';
 import { isValidSetupPlanId, PREVIEW_AUTHORIZATION } from '../domain/plan/setup-authorization.js';
 import { parseGitHubRepoFromRemote } from '../lib/git-remote.js';
@@ -261,15 +261,16 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
       } = input;
       let scope = requestedScope;
       if (action === 'prepare' && provider && providerRegistry.getMetadata(provider)?.lifecycle?.dns?.projectSetup === 'google-dns-api') {
-        const allowed = ['action', 'provider', 'project', 'environment', 'gcpSetupPlanId'];
+        const allowed = ['action', 'provider', 'project', 'environment', 'gcpSetupPlanId', 'scope'];
         if (!projectRef?.trim() || !environment?.trim() || suppliedOptionNames(input).some(name => !allowed.includes(name)) ||
             (gcpSetupPlanId !== undefined && !isValidSetupPlanId(gcpSetupPlanId))) {
-          return commandError('VALIDATION', 'Review Cloud DNS with project and environment only. Continue with the approved setup plan ID.');
+          return commandError('VALIDATION', 'Use project and environment for the Cloud DNS API. Add the exact zone in scope only for record access.');
         }
-        const result = await prepareGoogleDnsApi(ctx, projectRef, environment,
-          gcpSetupPlanId === undefined ? PREVIEW_AUTHORIZATION : { mode: 'browser_approval', planId: gcpSetupPlanId });
+        const authorization = gcpSetupPlanId === undefined ? PREVIEW_AUTHORIZATION : { mode: 'browser_approval' as const, planId: gcpSetupPlanId };
+        const result = scope === undefined ? await prepareGoogleDnsApi(ctx, projectRef, environment, authorization)
+          : await prepareDnsRecordAccess(ctx, projectRef, environment, authorization, scope);
         if (result.enabled) return commandSuccess(result);
-        const retryInput = { project: projectRef, environment, provider, action, gcpSetupPlanId: result.planId };
+        const retryInput = { project: projectRef, environment, provider, action, ...(scope && { scope }), gcpSetupPlanId: result.planId };
         return {
           ...commandSuccess(result, { agentInstruction: { action: 'ask_user', message: result.message } }),
           confirmation: { message: result.message, retryInput, completeInput: true },
