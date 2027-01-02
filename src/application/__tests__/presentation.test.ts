@@ -97,7 +97,9 @@ describe('command presentation', () => {
     expect(plan({ status: 'signed_in', user: 'pat@example.com', reachesTarget: false }))
       .toContain("Signed in: pat@example.com. ⚠️ This login cannot open the target; Hypervibe's deployment access makes the change.");
     expect(plan({ status: 'not_signed_in' })).toContain('Signed in: no usable Google Cloud login on this machine');
+    expect(plan({ status: 'not_signed_in', account: 'pat@example.com' })).toContain('Signed in: not signed in (project account: pat@example.com)');
     expect(plan({ status: 'unknown', reason: 'The sign-in check timed out.' })).toContain('Signed in: could not be checked. The sign-in check timed out.');
+    expect(plan({ status: 'unknown', account: 'pat@example.com', reason: 'offline' })).toContain('Signed in: pat@example.com (could not be checked: offline)');
   });
   it('keeps complete release failures and their log links readable', () => {
     const message = 'The selected private repository could not be read with the connected GitHub account. Connect repository read access before retrying the deployment.';

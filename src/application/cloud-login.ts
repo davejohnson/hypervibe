@@ -3,7 +3,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { GcpBootstrapClient } from '../adapters/providers/gcp/gcp-bootstrap.client.js';
 import { inspectGoogleDnsZone } from '../adapters/dns-observation/discover-zone.js';
 import { dnsHostnameSchema } from '../domain/spec/dns.schema.js';
-import { savedSignInName } from './saved-sign-ins.js';
+import { awsName, savedSignInName } from './saved-sign-ins.js';
 import { gcpEnvironmentBindingConflict, recordedGcpProjectId } from '../domain/services/gcp-environment-target.js';
 import { getCloudPreparation } from '../domain/services/cloud-prepare.js';
 import { getGcpProjectSetupContribution } from '../domain/services/gcp-project-setup.service.js';
@@ -14,11 +14,12 @@ import type { LocalCloudLogin } from '../adapters/providers/local-cloud-login.js
 // Interfaces reach the machine's logins through the application layer, never a provider adapter.
 export { readLocalCloudAccounts } from '../adapters/providers/local-cloud-login.js';
 import { readLocalCloudLogin as observeLogin, machineLogins } from '../adapters/providers/local-cloud-login.js';
-import { currentGoogleLogin } from '../adapters/providers/gcp/google-operator-login.js';
-import { operatorLogin } from '../lib/operator-login.js';
-import { awsSignIns } from './aws-sign-in.js';
-import { azureSignIns } from './azure-sign-in.js';
+import { currentGoogleLogin, savedGoogleLogin } from '../adapters/providers/gcp/google-operator-login.js';
+import { operatorLogin, type LoginProvider } from '../lib/operator-login.js';
+import { savedAwsLogin } from './aws-sign-in.js';
+import { savedAzureLogin } from './azure-sign-in.js';
 import type { ReportCloudTarget } from '../domain/plan/plan-report.js';
+import { redactSensitiveString } from '../utils/redact-sensitive-string.js';
 import { HvError, type CommandEnvelope } from './results.js';
 
 export type CloudLoginReader = (target: ReportCloudTarget) => Promise<LocalCloudLogin>;
@@ -127,24 +128,79 @@ export async function readGoogleDnsZone(ctx: CommandContext, ref: string, enviro
   return { ...result, zoneName: domain.data };
 }
 
+const CLOUD_LOGIN_TIMEOUT_MS = 8000;
+
+async function withTimeout<T>(work: () => Promise<T>, timeoutMs: number): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  const late = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error('The sign-in check timed out.')), timeoutMs);
+  });
+  try { return await Promise.race([work(), late]); }
+  finally { clearTimeout(timer); }
+}
+
+function safeLoginErrorReason(error: unknown): string {
+  const raw = error instanceof Error ? error.message : String(error);
+  if (!raw || /secret-key|sqlite|ENOENT|EACCES|EPERM|decrypt/i.test(raw)) {
+    return 'Could not check your saved sign-in.';
+  }
+  return redactSensitiveString(raw).slice(0, 200);
+}
+
 // Plan decoration must never prompt for credentials or substitute a different machine login.
 export const readLocalCloudLogin: CloudLoginReader = async target => {
+  const provider: LoginProvider = target.provider === 'gcp' ? 'cloudrun' : target.provider;
   let login;
-  try { login = operatorLogin(target.provider === 'gcp' ? 'cloudrun' : target.provider); }
+  try { login = operatorLogin(provider); }
   catch { return { status: 'unknown', reason: 'Could not read the local account choice. Choose your account for this project again.' }; }
   if (!login) return observeLogin(target);
-  if (target.provider === 'gcp') {
-    const google = currentGoogleLogin(login);
-    if (google) return observeLogin(target, { ...machineLogins, googleLogin: async () => google });
-  } else if (target.provider === 'aws') {
-    const aws = awsSignIns.current(login);
-    if (aws) return observeLogin(target, { ...machineLogins, awsCaller: async () => ({ Arn: aws.identityArn, Account: aws.accountId }) });
-  } else {
-    const azure = azureSignIns.current(login);
-    if (azure) return observeLogin(target, { ...machineLogins, azureToken: async () => azure.accessToken });
+  const preserveAccount = (result: LocalCloudLogin, account?: string): LocalCloudLogin =>
+    result.status === 'unknown' && account && !result.account ? { ...result, account } : result;
+  const startedAt = Date.now();
+  const remainingMs = () => Math.max(1, CLOUD_LOGIN_TIMEOUT_MS - (Date.now() - startedAt));
+  try {
+    if (target.provider === 'gcp') {
+      const google = await withTimeout(() => savedGoogleLogin(login), remainingMs());
+      if (google) {
+        return preserveAccount(
+          await observeLogin(target, { ...machineLogins, googleLogin: async () => google }, remainingMs()),
+          google.email,
+        );
+      }
+    } else if (target.provider === 'aws') {
+      const aws = await withTimeout(() => savedAwsLogin(login), remainingMs());
+      if (aws) {
+        return preserveAccount(
+          await observeLogin(target, { ...machineLogins, awsCaller: async () => ({ Arn: aws.identityArn, Account: aws.accountId }) }, remainingMs()),
+          awsName(aws.identityArn),
+        );
+      }
+    } else {
+      const azure = await withTimeout(() => savedAzureLogin(login), remainingMs());
+      if (azure) {
+        return preserveAccount(
+          await observeLogin(target, { ...machineLogins, azureToken: async () => ({ token: azure.accessToken, user: azure.username }) }, remainingMs()),
+          azure.username,
+        );
+      }
+    }
+  } catch (error) {
+    const account = (login.identity ? savedSignInName(provider, login.identity) : undefined) ?? login.account;
+    return {
+      status: 'unknown',
+      reason: safeLoginErrorReason(error),
+      ...(account ? { account } : {}),
+    };
   }
-  return login.identity ? { status: 'not_signed_in' } : observeLogin(target);
+  if (login.identity) {
+    const account = login.account;
+    return { status: 'not_signed_in', ...(account ? { account } : {}) };
+  }
+  return observeLogin(target);
 };
+
+/** Bounded ambient login lookup used by the local review daemon when a project has no saved login choice. */
+export const readReviewCloudLogin: CloudLoginReader = target => observeLogin(target, undefined, 2500);
 
 const cloudTarget: z.ZodType<ReportCloudTarget> = z.discriminatedUnion('provider', [
   z.object({ provider: z.literal('gcp'), projectId: z.string() }),

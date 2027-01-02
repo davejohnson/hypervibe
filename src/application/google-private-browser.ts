@@ -128,7 +128,7 @@ export async function preparePrivateBrowser(ctx: CommandContext, project: string
         + '. The health check covers ' + clients.path + ' for every service using ' + clients.runtime + '.'
       : (adding ? 'Allow the signed-in Google account to open ' : 'Remove the signed-in Google account’s direct access to ')
         + subject + ' in ' + projectId + '? Other Google permissions and the app’s own sign-in stay in place.';
-    return { projectId, message, planId: result.planId, htmlPath: result.htmlPath, actions: result.actions };
+    return { projectId, cloudTarget: { provider: 'gcp' as const, projectId }, message, planId: result.planId, htmlPath: result.htmlPath, actions: result.actions };
   }
   return { projectId, applied: true as const, action, service, environment };
 }

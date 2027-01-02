@@ -164,4 +164,30 @@ describe('loopback review service', () => {
       .toEqual({ proof, build: localReviewBuild(), pid: process.pid });
     expect((await fetch(running.origin + '/health?challenge=short')).status).toBe(404);
   });
+
+  it('resolves ambient cloud login only when the review has no project cloudAccount and shows it on both detail and report', async () => {
+    const readCloudLogin = vi.fn(async () => ({
+      status: 'signed_in' as const, user: 'ambient@example.org', reachesTarget: true, targetName: 'Example Staging',
+    }));
+    const withLogin = await startLocalReviewServer({
+      port: 0, capability, catalog: { list: () => [historical, plan], get, approve }, readCloudLogin,
+    });
+    try {
+      const detail = await (await fetch(withLogin.origin + path)).text();
+      expect(detail).toContain('<dt>Google project</dt><dd>Example Staging (example-staging)</dd>');
+      expect(detail).toContain('<dt>Signed in as</dt><dd>ambient@example.org</dd>');
+      const fullReport = await (await fetch(withLogin.origin + path + '/report')).text();
+      expect(fullReport).toContain('<dt>Signed in as</dt><dd>ambient@example.org</dd>');
+      expect(readCloudLogin).toHaveBeenCalledTimes(2);
+
+      // When a project already resolved its own cloudAccount (even signed out), never substitute ambient login.
+      plan = { ...plan, cloudAccount: { status: 'not_signed_in', account: 'project-owner@example.org' } };
+      const chosen = await (await fetch(withLogin.origin + path)).text();
+      expect(chosen).toContain('<dt>Project account</dt><dd>project-owner@example.org <span class="muted">(signed out · sign in before applying)</span></dd>');
+      expect(chosen).not.toContain('ambient@example.org');
+      expect(readCloudLogin).toHaveBeenCalledTimes(2);
+    } finally {
+      await withLogin.close();
+    }
+  });
 });

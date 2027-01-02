@@ -12,6 +12,7 @@ import { addSavedFiles, localReviewId, nativeId, resolveLocalReview, unreadableR
 import { matchingRunEngineFiles } from './local-review-engine.js';
 import { migrationResults } from './local-review-migration.js';
 import { gcpReviewPlans } from './local-review-gcp.js';
+import { safeProjectCloudAccount } from './project-cloud-account.js';
 import { readReviewHistory, recordReviewApproval, regularReviewDatabase, reviewDigest, savedAccessReviews, setupDataDigest } from './review-authorization.js';
 
 export { resolveLocalReview, type ReviewArtifact } from './local-review-files.js';
@@ -65,8 +66,11 @@ function runReviews(root: string, wanted?: string): NativeReviewArtifact[] {
         const status = apply ? (applyStatuses[apply.status] ?? 'Unknown outcome') : !fresh ? 'Historical plan'
           : report.blocked.length ? 'Blocked' : !report.actions.some(action => action.type !== 'noop') ? 'No changes' : 'Review only';
         const reviewNotices = extractPlanReviewNotices(plan, report);
+        const cloudAccount = wanted && report.cloudTarget
+          ? safeProjectCloudAccount(root, row.project_id, report.cloudTarget, { db })
+          : undefined;
         const item: NativeReviewArtifact = {ownerId:row.project_id,originalDigest:reviewDigest('run',row.project_id,row.environment_id,row.id,plan),id:row.id,planId:row.id,kind:'plan',title:planReviewTitle(report.scope),
-          project:report.project,createdAt:report.createdAt,report,reviewFacts:extractPlanReviewFacts(actions),...(reviewNotices ? { reviewNotices } : {}),aliases:[],status,details:[]};
+          project:report.project,createdAt:report.createdAt,report,reviewFacts:extractPlanReviewFacts(actions),...(reviewNotices ? { reviewNotices } : {}),...(cloudAccount ? { cloudAccount } : {}),aliases:[],status,details:[]};
         if (apply?.status === 'succeeded' && report.actions.some(action => action.type !== 'noop')) item.previouslyApproved = true;
         if (apply) item.details.push(apply.status === 'succeeded' && report.actions.some(action => action.type !== 'noop')
           ? 'Approved for execution. The local apply journal records completion of this plan.'
@@ -126,6 +130,10 @@ export class LocalReviewCatalog {
         item.approval.approvedAt = consent.approvedAt;
         item.status = 'Approved';
       } else if (consent) item.details.push('Browser approval for this saved plan was recorded '+consent.approvedAt+'.');
+      if (wanted && !item.cloudAccount && item.ownerId && item.report?.cloudTarget) {
+        const cloudAccount = safeProjectCloudAccount(this.dataDir, item.ownerId, item.report.cloudTarget);
+        if (cloudAccount) item.cloudAccount = cloudAccount;
+      }
       items.set(item.id,item);
     }
     addSavedFiles(path.join(this.dataDir,'reports'),items,wanted);

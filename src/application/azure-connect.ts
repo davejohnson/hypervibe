@@ -20,7 +20,7 @@ export type AzureConnectResult =
   | { status: 'waiting'; url: string; message: string }
   | { status: 'failed'; message: string }
   | { status: 'needs_subscription'; subscriptions: AzureSubscription[]; message: string }
-  | { status: 'needs_approval'; setupPreviewId: string; subscriptionId: string; subscriptionName: string; location: string; signedInAs: string; changes: Array<Pick<AzureSetupChange, 'id' | 'change' | 'state'>>; orgPolicyPreflight?: OrgPolicyPreflightReport; message: string }
+  | { status: 'needs_approval'; setupPreviewId: string; subscriptionId: string; subscriptionName: string; location: string; signedInAs: string; cloudTarget: { provider: 'azure'; subscriptionId: string; tenantId: string }; changes: Array<Pick<AzureSetupChange, 'id' | 'change' | 'state'>>; orgPolicyPreflight?: OrgPolicyPreflightReport; message: string }
   | { status: 'connected'; subscriptionId: string; location: string; resourceGroup: string; message: string };
 
 function accessDisplay(project: Project, session: AzureSignInSession, plan: AzureSetupPlan, visible: AzureSetupChange[], appRegion?: string) {
@@ -132,6 +132,7 @@ export async function connectAzure(params: {
   if (approval.approved) return runReviewedAccess('chat', approval.setupPreviewId, () => finishSetup(params.project, signedIn.session, plan));
   return {
     status: 'needs_approval', setupPreviewId: approval.setupPreviewId, subscriptionId: display.subscriptionId, subscriptionName: display.subscriptionName, location: display.region, signedInAs: display.signedInAs,
+    cloudTarget: { provider: 'azure', subscriptionId: display.subscriptionId, tenantId: plan.tenantId },
     changes: display.changes,
     ...(plan.orgPolicyPreflight ? { orgPolicyPreflight: plan.orgPolicyPreflight } : {}),
     message: (params.approved ? 'Please review the current setup before approving it. ' : '') + `Signed in to Azure as ${display.signedInAs}. ${display.note} Approve these ${plan.changes.filter((change) => change.state !== 'ok').length} changes in ${display.subscriptionName} to set up Hypervibe's access (they cost nothing).`,

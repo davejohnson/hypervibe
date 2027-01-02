@@ -40,5 +40,5 @@ export async function prepareArmorAccess(ctx: CommandContext, project: string, e
   if (!result.success || !result.planId || preview && !result.actions?.some(action => action.type !== 'noop')) {
     throw new HvError('PROVIDER_ERROR', result.error ?? 'Google did not return a Cloud Armor access review.');
   }
-  return { projectId, deploy, expiresAt, message, planId: result.planId, htmlPath: result.htmlPath, actions: result.actions };
+  return { projectId, cloudTarget: { provider: 'gcp' as const, projectId }, deploy, expiresAt, message, planId: result.planId, htmlPath: result.htmlPath, actions: result.actions };
 }

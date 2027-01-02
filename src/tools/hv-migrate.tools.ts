@@ -101,9 +101,9 @@ export function registerHvMigrateTools(commands: CommandRegistrar, ctx: CommandC
         case 'needs_billing_choice':
           return commandSuccess(result, ask('Ask which billing account should pay for the new environment, then call again with billingAccountName. Billing selection does not approve infrastructure or permissions; review the saved plan at needs_access.'));
         case 'needs_access':
-          return commandSuccess(result, ask(result.confirmationHint ?? `Explain this Google Cloud access, then call again with approveAccess including "${result.accessId}".`));
+          return commandSuccess(result, ask(result.confirmationHint ?? `Name the cloud target and signed-in cloud account, explain this Google Cloud access, then call again with approveAccess including "${result.accessId}".`));
         case 'needs_confirmation':
-          return commandSuccess(result, ask(`Show the changes and any meaningful monthly spend (skip asking separately about pennies or sub-dollar plumbing), then call again with planId ${JSON.stringify(result.planId)} and confirmActions ${JSON.stringify(result.confirmActions)}.`));
+          return commandSuccess(result, ask(`Show the cloud target, signed-in cloud account, changes and any meaningful monthly spend (skip asking separately about pennies or sub-dollar plumbing), then call again with planId ${JSON.stringify(result.planId)} and confirmActions ${JSON.stringify(result.confirmActions)}.`));
         case 'needs_connection':
           return commandSuccess(result, ask('Ask the user to finish the connect page in their browser, then call again.'));
         case 'pending':

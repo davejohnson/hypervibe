@@ -241,7 +241,7 @@ export async function ensureGcpRuntimeObserver(ctx: CommandContext, params: Setu
   if (!result.success) return { status: 'blocked', message: result.error ?? 'Google runtime observer setup did not complete.' };
   const applied = result.actions?.every(action => action.type === 'noop') && isDeepStrictEqual(previous, config) && !scope.runtimeObserverSetupPending && isDeepStrictEqual(scope.runtimeObserver, binding);
   if (!confirm && !applied) return {
-    status: 'needs_access', accessId: 'runtime-observer', access: access.join(' '), grants: { gcpProjectId: gcpProject, access, planId: result.planId, htmlPath: result.htmlPath, actions: result.actions, monitoringReviewBase },
+    status: 'needs_access', accessId: 'runtime-observer', cloudTarget: { provider: 'gcp', projectId: gcpProject }, access: access.join(' '), grants: { gcpProjectId: gcpProject, access, planId: result.planId, htmlPath: result.htmlPath, actions: result.actions, monitoringReviewBase },
     confirmationHint: `Review the observer setup. Approve runtime-observer with gcpSetupPlanId ${result.planId}.`,
   };
   if (confirm) ctx.repos.environments.updatePlatformBindings(environment.id, { runtimeObserver: binding, runtimeObserverSetupPending: false });

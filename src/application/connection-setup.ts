@@ -150,6 +150,10 @@ function gcpSetupSelection(ctx: CommandContext, project: Project, input: {
  * and preparation operations. Resolves `SetupAuthorization` once and forwards
  * it unchanged to every setup capability.
  */
+function gcpCloudTarget(projectId: unknown) {
+  return typeof projectId === 'string' && projectId.trim() ? { cloudTarget: { provider: 'gcp' as const, projectId: projectId.trim() } } : {};
+}
+
 export async function executeCloudConnectionSetup(
   ctx: CommandContext,
   input: CloudConnectionSetupInput
@@ -211,7 +215,7 @@ export async function executeCloudConnectionSetup(
       gcpSetupPlanId: result.planId,
     };
     return {
-      ...commandSuccess(result, { agentInstruction: { action: 'ask_user', message } }),
+      ...commandSuccess({ ...result, ...gcpCloudTarget(result.gcpProjectId) }, { agentInstruction: { action: 'ask_user', message } }),
       confirmation: { message, retryInput, completeInput: true },
     };
   }
@@ -346,6 +350,7 @@ export async function executeCloudConnectionSetup(
         details: payload,
       });
     }
+    const bootstrapTarget = gcpCloudTarget((payload.target as { projectId?: unknown } | undefined)?.projectId ?? gcpProjectId);
     if (payload.mode === 'preview') {
       if (payload.requiresPlanId) {
         const confirmCall = payload.confirmCall;
@@ -359,7 +364,7 @@ export async function executeCloudConnectionSetup(
           ? `Change the display name of Google project ${confirmCall.gcpProjectId} to “${gcpProjectDisplayName}”?`
           : `Apply the changes shown in Google Cloud setup plan ${planId} for ${confirmCall.gcpProjectId}?`;
         return {
-          ...commandSuccess({ project: { id: targetProject.id, name: targetProject.name }, ...payload }, {
+          ...commandSuccess({ project: { id: targetProject.id, name: targetProject.name }, ...bootstrapTarget, ...payload }, {
             hint: isRename ? 'Review the Google project display name and use the exact confirmCall after approval.' : `Review the fresh setup plan and its costs and permissions. After approval, omit recoverProjectState and use the returned confirmCall, or repeat the bootstrap CLI call with --confirm --gcp-setup-plan-id ${planId}.`,
             agentInstruction: { action: 'ask_user', message: isRename ? message : `Show the changes and costs in plan ${planId}. After approval, submit its exact confirmCall.` },
           }),
@@ -384,7 +389,7 @@ export async function executeCloudConnectionSetup(
         ? 'Show the saved setup plan and ask for approval of its exact changes before confirming. Billing selection alone is not approval.'
         : 'Ask the user to choose a billing account. Never choose it for them; preview its infrastructure separately before confirmation.';
       return commandSuccess(
-        { project: { id: targetProject.id, name: targetProject.name }, ...payload },
+        { project: { id: targetProject.id, name: targetProject.name }, ...bootstrapTarget, ...payload },
         {
           hint,
           agentInstruction: {
@@ -395,7 +400,7 @@ export async function executeCloudConnectionSetup(
       );
     }
     return commandSuccess(
-      { project: { id: targetProject.id, name: targetProject.name }, ...payload },
+      { project: { id: targetProject.id, name: targetProject.name }, ...bootstrapTarget, ...payload },
       { next: ['hv_plan'] }
     );
   }
@@ -434,7 +439,8 @@ export async function executeCloudConnectionSetup(
       authorization,
     });
     if (!scoped.success) return commandError('PROVIDER_ERROR', String(scoped.error ?? 'Service identity setup failed'), { details: scoped });
-    return commandSuccess({ project: { id: targetProject.id, name: targetProject.name }, ...scoped }, { next: confirmed ? ['hv_plan'] : ['hv_connections'] });
+    const scopedTarget = gcpCloudTarget((scoped as { gcpProjectId?: unknown }).gcpProjectId ?? selection.environmentProjectId ?? gcpProjectId);
+    return commandSuccess({ project: { id: targetProject.id, name: targetProject.name }, ...scopedTarget, ...scoped }, { next: confirmed ? ['hv_plan'] : ['hv_connections'] });
   }
   const payload = await runCloudPrepare({
     project: targetProject,
@@ -470,6 +476,12 @@ export async function executeCloudConnectionSetup(
   if (!payload.success) {
     return commandError('PROVIDER_ERROR', String(payload.error ?? 'Cloud preparation failed'), { details: payload });
   }
+  const prepareTarget = gcpCloudTarget(
+    (payload.target as { projectId?: unknown } | undefined)?.projectId
+    ?? (payload as { gcpProjectId?: unknown }).gcpProjectId
+    ?? selection.environmentProjectId
+    ?? gcpProjectId,
+  );
   if ((frontendAccess || recaptchaAccess) && !confirmed) {
     if (payload.mode !== 'preview' || typeof payload.planId !== 'string') {
       return commandError('PROVIDER_ERROR', 'The Google access preview did not return a saved plan.');
@@ -478,7 +490,7 @@ export async function executeCloudConnectionSetup(
       ? `Allow all services using the shared app identity for ${targetProject.name} (${environment}) to create and annotate reCAPTCHA checks in ${selection.environmentProjectId}? Google may charge for checks. This does not deploy code or change keys.`
       : 'Approve the Google certificate and load-balancer permissions for the deployment identity in ' + (selection.environmentProjectId ?? gcpProjectId ?? targetProject.name) + '.';
     return {
-      ...commandSuccess({ ...projectContext, ...payload }, { agentInstruction: { action: 'ask_user', message } }),
+      ...commandSuccess({ ...projectContext, ...prepareTarget, ...payload }, { agentInstruction: { action: 'ask_user', message } }),
       confirmation: {
         message,
         retryInput: {
@@ -496,9 +508,9 @@ export async function executeCloudConnectionSetup(
       },
     };
   }
-  if (workerAccess === 'check') return commandSuccess({ ...projectContext, ...payload });
+  if (workerAccess === 'check') return commandSuccess({ ...projectContext, ...prepareTarget, ...payload });
   return commandSuccess(
-    { ...projectContext, ...payload },
+    { ...projectContext, ...prepareTarget, ...payload },
     payload.mode === 'preview'
       ? { hint: 'Recommended: re-run with confirm=true and adminAuth="default" to use existing Google Application Default Credentials. Explicit adminCredentialsJsonRef or adminAccessTokenRef remain available when intentional.' }
       : { next: ['hv_plan'] }

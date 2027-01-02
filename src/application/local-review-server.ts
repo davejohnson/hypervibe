@@ -1,4 +1,5 @@
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
+import type { CloudLoginReader } from './cloud-login.js';
 import { localReviewBuild } from './local-review-build.js';
 import { startLocalWebServer } from './local-web-server.js';
 import { hydrateReviewReport, renderReviewDetail, renderReviewIndex } from '../presentation/local-review.js';
@@ -13,6 +14,8 @@ interface ReviewServerOptions {
   catalog?: Catalog;
   /** Override the reported build hash (for tests). Defaults to the build loaded at server startup. */
   build?: string;
+  /** Optional ambient cloud login reader used only when a plan's project has no saved login choice. */
+  readCloudLogin?: CloudLoginReader;
 }
 
 function sameToken(a: string, b: string) {
@@ -35,6 +38,16 @@ export async function startLocalReviewServer(options: ReviewServerOptions): Prom
   const home = `/v/${capability}/`;
   const secret = randomBytes(32);
   const csrf = (id: string, digest: string) => createHmac('sha256', secret).update(JSON.stringify([id, digest])).digest('hex');
+
+  const resolveCloudAccount = async (item: ReviewArtifact): Promise<ReviewArtifact> => {
+    if (item.cloudAccount || !item.report?.cloudTarget || !options.readCloudLogin) return item;
+    try {
+      const login = await options.readCloudLogin(item.report.cloudTarget);
+      return { ...item, cloudAccount: login };
+    } catch {
+      return { ...item, cloudAccount: { status: 'unknown' } };
+    }
+  };
 
   const server = await startLocalWebServer({
     port: options.port,
@@ -68,7 +81,7 @@ export async function startLocalReviewServer(options: ReviewServerOptions): Prom
       if (!item) { ctx.sendStatus(404); return; }
       const routePath = home + 'r/' + id;
       if (action === 'report') {
-        const hydrated = hydrateReviewReport(item);
+        const hydrated = hydrateReviewReport(await resolveCloudAccount(item));
         if (!hydrated) { ctx.sendStatus(404); return; }
         // Existing full-report links still open as standalone read-only documents.
         ctx.sendHtml(
@@ -92,7 +105,7 @@ export async function startLocalReviewServer(options: ReviewServerOptions): Prom
         return;
       }
       const related = all?.filter(other => linksTo(item, other)) ?? [];
-      const rendered = renderReviewDetail(item, home, routePath, related, approval && !approval.approvedAt ? csrf(item.id, approval.digest) : undefined);
+      const rendered = renderReviewDetail(await resolveCloudAccount(item), home, routePath, related, approval && !approval.approvedAt ? csrf(item.id, approval.digest) : undefined);
       ctx.sendHtml(rendered.html, rendered.csp);
     },
   });

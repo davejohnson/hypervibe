@@ -1069,11 +1069,18 @@ function cloudTargetLine(value: unknown, name?: string): string | undefined {
 function cloudLoginLine(value: unknown, provider: unknown): string | undefined {
   const login = record(value);
   const cloud = provider === 'gcp' ? 'Google Cloud' : provider === 'aws' ? 'AWS' : provider === 'azure' ? 'Azure' : 'cloud';
+  const account = stringValue(login?.account);
   switch (login?.status) {
     case 'signed_in': return login.reachesTarget === true ? `Signed in: ${stringValue(login.user)}`
       : `Signed in: ${stringValue(login.user)}. ⚠️ This login cannot open the target; Hypervibe's deployment access makes the change.`;
-    case 'not_signed_in': return `Signed in: no usable ${cloud} login on this machine`;
-    case 'unknown': return `Signed in: could not be checked. ${stringValue(login.reason) ?? ''}`.trimEnd();
+    case 'not_signed_in': return account
+      ? `Signed in: not signed in (project account: ${account})`
+      : `Signed in: no usable ${cloud} login on this machine`;
+    case 'unknown': {
+      const reason = stringValue(login.reason);
+      if (account) return reason ? `Signed in: ${account} (could not be checked: ${reason})` : `Signed in: ${account} (could not be checked)`;
+      return `Signed in: could not be checked. ${reason ?? ''}`.trimEnd();
+    }
     default: return undefined;
   }
 }

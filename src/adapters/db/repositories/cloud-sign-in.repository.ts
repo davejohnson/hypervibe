@@ -12,8 +12,67 @@ const row = z.object({
 export type CloudSignInRow = z.infer<typeof row>;
 
 /** The account's own ID never sits beside its credentials in readable form. */
-const hash = (provider: LoginProvider, identity: string) =>
+export const cloudSignInIdentityHash = (provider: LoginProvider, identity: string) =>
   createHash('sha256').update(JSON.stringify([provider, identity])).digest('hex');
+
+const awsPrincipalArnPattern = /^arn:aws[^:]*:(iam|sts)::(\d{12}):(.+)$/;
+
+/** arn:aws:iam::123456789012:user/alice reads as "user/alice · 123456789012". */
+export const formatAwsAccountName = (arn: string) => {
+  const match = awsPrincipalArnPattern.exec(arn);
+  return match ? `${match[3]} · ${match[2]}` : arn;
+};
+
+const sessionIdentitySchema = z.object({
+  id: z.string().min(1).optional(),
+  email: z.string().trim().min(1).optional(),
+  username: z.string().trim().min(1).optional(),
+  identityArn: z.string().regex(awsPrincipalArnPattern).optional(),
+  accountId: z.string().regex(/^\d{12}$/).optional(),
+  tenantId: z.string().min(1).optional(),
+  userObjectId: z.string().min(1).optional(),
+  subject: z.string().min(1).optional(),
+});
+
+/** Verify that a decrypted cloud sign-in session belongs to the exact provider and identity it is filed under. */
+export function savedSessionMatchesIdentity(provider: LoginProvider, expectedIdentity: string, stored: unknown): boolean {
+  const parsed = sessionIdentitySchema.safeParse(stored);
+  if (!parsed.success) return false;
+  switch (provider) {
+    case 'cloudrun':
+      return parsed.data.id === expectedIdentity;
+    case 'aws': {
+      const match = parsed.data.identityArn ? awsPrincipalArnPattern.exec(parsed.data.identityArn) : null;
+      if (!match || parsed.data.identityArn !== expectedIdentity) return false;
+      return parsed.data.accountId === undefined || parsed.data.accountId === match[2];
+    }
+    case 'azure': {
+      const person = parsed.data.userObjectId ?? parsed.data.subject;
+      return Boolean(parsed.data.tenantId && person) && JSON.stringify([parsed.data.tenantId, person]) === expectedIdentity;
+    }
+  }
+}
+
+/** Extract the provider-scoped human-readable account label from a decrypted cloud sign-in session. */
+export function savedCloudAccountName(provider: LoginProvider, stored: unknown): string | undefined {
+  const parsed = sessionIdentitySchema.safeParse(stored);
+  if (!parsed.success) return undefined;
+  switch (provider) {
+    case 'cloudrun':
+      return parsed.data.email;
+    case 'aws': {
+      const arn = parsed.data.identityArn;
+      if (!arn) return undefined;
+      const match = awsPrincipalArnPattern.exec(arn);
+      if (!match || (parsed.data.accountId !== undefined && parsed.data.accountId !== match[2])) return undefined;
+      return `${match[3]} · ${match[2]}`;
+    }
+    case 'azure':
+      return parsed.data.username;
+  }
+}
+
+const hash = cloudSignInIdentityHash;
 
 export class CloudSignInRepository {
   find(provider: LoginProvider, identity: string): CloudSignInRow | null {

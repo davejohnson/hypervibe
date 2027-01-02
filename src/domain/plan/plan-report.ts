@@ -50,6 +50,12 @@ export type ReportCloudTarget =
   | { provider: 'aws'; accountId: string; region?: string; partition?: string }
   | { provider: 'azure'; subscriptionId: string; resourceGroup?: string; tenantId?: string };
 
+/** Display-only cloud account login for this review. Never persisted or part of the saved approval. */
+export type ReportCloudAccount =
+  | { status: 'signed_in'; user: string; reachesTarget?: boolean; targetName?: string }
+  | { status: 'not_signed_in'; account?: string }
+  | { status: 'unknown'; reason?: string; account?: string };
+
 /** The address identifies a browser permission, but never proves who receives it. */
 export function browserPermissionKey(action: PlanReportAction): string | undefined {
   const [address] = action.addresses;
@@ -98,6 +104,8 @@ export interface PlanReport {
   warnings: string[];
   /** Display-only structured review notices. Never persisted or part of the saved approval. */
   reviewNotices?: readonly PlanNotice[];
+  /** Display-only cloud account login for this review. Never persisted or part of the saved approval. */
+  cloudAccount?: ReportCloudAccount;
 }
 
 const actionTypes = new Set<unknown>(['create', 'update', 'replace', 'destroy', 'noop']);

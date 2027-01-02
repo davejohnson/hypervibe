@@ -70,6 +70,17 @@ export function currentGoogleLogin(login: OperatorLogin) {
   return session && session.expiresAt > Date.now() + 60_000 ? session : undefined;
 }
 
+/** Non-interactive lookup of the project's live or saved renewable Google sign-in. Never opens a browser. */
+export async function savedGoogleLogin(login: OperatorLogin): Promise<{ token: string; email: string } | undefined> {
+  const current = currentGoogleLogin(login);
+  if (current) return { token: current.token, email: current.email };
+  if (!login.identity) return undefined;
+  const saved = await savedSession('cloudrun', login.identity, savedGoogle, 60_000);
+  if (!saved) return undefined;
+  sessions.set(login.key, { token: saved.token, email: saved.email, expiresAt: Date.parse(saved.expiresAt), saved: true });
+  return { token: saved.token, email: saved.email };
+}
+
 /** Forgets this process's copy of a project's sign-in and invalidates any open sign-in page for it. */
 export function forgetGoogleLogin(login: OperatorLogin): void {
   sessions.delete(login.key);

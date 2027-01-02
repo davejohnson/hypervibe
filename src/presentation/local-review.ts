@@ -203,10 +203,10 @@ export function reviewIndex(items: ReviewArtifact[], home: string): string {
   return renderReviewIndex(items, home).html;
 }
 
-/** Attach display-only setup access and structured review facts without altering the saved report. */
-export function hydrateReviewReport(item: Pick<ReviewArtifact, 'report' | 'setupAccess' | 'reviewFacts' | 'reviewNotices'>): PlanReport | undefined {
+/** Attach display-only setup access, review facts and cloud account without altering the saved report. */
+export function hydrateReviewReport(item: Pick<ReviewArtifact, 'report' | 'setupAccess' | 'reviewFacts' | 'reviewNotices' | 'cloudAccount'>): PlanReport | undefined {
   if (!item.report) return undefined;
-  return hydratePlanReport(item.report, { setupAccess: item.setupAccess, reviewFacts: item.reviewFacts, reviewNotices: item.reviewNotices });
+  return hydratePlanReport(item.report, { setupAccess: item.setupAccess, reviewFacts: item.reviewFacts, reviewNotices: item.reviewNotices, cloudAccount: item.cloudAccount });
 }
 
 export function renderReviewDetail(item: ReviewArtifact, home: string, path: string, related: ReviewArtifact[], csrf?: string): RenderedLocalPage {
@@ -237,7 +237,8 @@ export function renderReviewDetail(item: ReviewArtifact, home: string, path: str
     : item.status === 'Approved' && item.approval?.approvedAt ? `<div class="decision"><h2>Approval recorded</h2><p>Approved ${timeTag(item.approval.approvedAt)}. Your agent can now apply this plan.</p></div>` : '';
   const status = (canApprove && item.status === 'Awaiting approval') || (item.status === 'Approved' && approval)
     ? '' : `<div class="current-state">${state(item, true)}</div>`;
-  const context = report ? renderPlanTarget(report) : item.project ? `<p class="review-context">${escapeHtml(item.project)}${item.accessScope ? ' · ' + escapeHtml(item.accessScope) : ''}</p>` : '';
+  const accessUser = item.cloudAccount?.status === 'signed_in' ? item.cloudAccount.user : undefined;
+  const context = report ? renderPlanTarget(report) : item.project ? `<p class="review-context">${[escapeHtml(item.project), item.accessScope && escapeHtml(item.accessScope), accessUser && `Signed in as ${escapeHtml(accessUser)}`].filter(Boolean).join(' · ')}</p>` : '';
   const heading = `<h1>${escapeHtml(title)}</h1>${status}`;
   const links = related.length ? `<section class="support-panel related"><h2>Related reviews</h2>${recordList(related, home)}</section>` : '';
   const facts = report ? renderPlanFacts(report, true) : '';

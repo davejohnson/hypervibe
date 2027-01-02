@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { CloudSignInRepository } from '../adapters/db/repositories/cloud-sign-in.repository.js';
+import { CloudSignInRepository, formatAwsAccountName, savedCloudAccountName, savedSessionMatchesIdentity } from '../adapters/db/repositories/cloud-sign-in.repository.js';
 import { getSecretStore } from '../adapters/secrets/secret-store.js';
 import type { LoginProvider } from '../lib/operator-login.js';
 
@@ -44,16 +44,15 @@ export function signInIsSaved(provider: LoginProvider, identity: string): boolea
  */
 export function savedSignInName(provider: LoginProvider, identity: string): string | undefined {
   const row = repository.find(provider, identity);
-  if (!row || row.sessionEncrypted === null) return undefined;
+  if (!row || row.status !== 'active' || row.sessionEncrypted === null) return undefined;
   let stored: unknown;
   try { stored = getSecretStore().decryptObject(row.sessionEncrypted); } catch { return undefined; }
-  const names = z.object({ email: z.string().optional(), username: z.string().optional(), identityArn: z.string().optional() }).safeParse(stored);
-  if (!names.success) return undefined;
-  return names.data.email || names.data.username || (names.data.identityArn && awsName(names.data.identityArn)) || undefined;
+  if (!savedSessionMatchesIdentity(provider, identity, stored)) return undefined;
+  return savedCloudAccountName(provider, stored);
 }
 
 /** arn:aws:iam::123456789012:user/alice reads as "user/alice · 123456789012". */
-export const awsName = (arn: string) => `${arn.split(':').slice(5).join(':')} · ${arn.split(':')[4]}`;
+export const awsName = formatAwsAccountName;
 
 function read<TSession extends { expiresAt: string }>(provider: LoginProvider, identity: string, cloud: SavedSignInCloud<TSession>) {
   const row = repository.find(provider, identity);

@@ -129,23 +129,23 @@ export function registerHvLaunchTools(commands: CommandRegistrar, ctx: CommandCo
           const ciReview = result.accessId === 'ci-release'
             ? 'Ask the user to approve the saved Google CI access review in their browser. Then call hv_launch with stopAfter=ci-workflow, browserAccess=ci-release and the exact gcpSetupPlanId from the review.'
             : undefined;
-          const awsReview = 'Use data.access to explain what the AWS role can read, change or delete, including sensitive data it can access. Show the account, region, each proposed change and the setup cost before asking for approval.';
+          const awsReview = 'Use data.access to explain what the AWS role can read, change or delete, including sensitive data it can access. Show the account, signed-in AWS user/role, region, each proposed change and the setup cost before asking for approval.';
           return commandSuccess({ ...result, ...(typeof result.grants.htmlPath === 'string' ? { htmlPath: result.grants.htmlPath } : {}) }, {
             warnings,
             hint: result.confirmationHint ?? ciReview ?? (result.accessId === 'aws-setup'
               ? `${awsReview} After the user approves, call hv_launch again with "aws-setup" in approveAccess, awsAccountId ${JSON.stringify(result.grants.accountId)} and setupPreviewId ${JSON.stringify(result.grants.setupPreviewId)}.`
               : result.accessId === 'azure-setup'
-              ? `Show the subscription, region and each change in one short list. After the user approves, call hv_launch again with "azure-setup" in approveAccess, azureSubscriptionId ${JSON.stringify(result.grants.subscriptionId)} and setupPreviewId ${JSON.stringify(result.grants.setupPreviewId)}.`
-              : `Explain the access in plain language. After the user approves, call hv_launch again with approveAccess including "${result.accessId}" (keep any earlier approvals).`),
-            agentInstruction: { action: 'ask_user', message: result.confirmationHint ?? ciReview ?? (result.accessId === 'aws-setup' ? awsReview : 'Ask the user to approve this access. Do not approve it for them.') },
+              ? `Show the subscription, signed-in Microsoft account, region and each change in one short list. After the user approves, call hv_launch again with "azure-setup" in approveAccess, azureSubscriptionId ${JSON.stringify(result.grants.subscriptionId)} and setupPreviewId ${JSON.stringify(result.grants.setupPreviewId)}.`
+              : `Explain the access in plain language, naming the cloud target and signed-in cloud account. After the user approves, call hv_launch again with approveAccess including "${result.accessId}" (keep any earlier approvals).`),
+            agentInstruction: { action: 'ask_user', message: result.confirmationHint ?? ciReview ?? (result.accessId === 'aws-setup' ? awsReview : 'Name the cloud target and signed-in cloud account, and ask the user to approve this access. Do not approve it for them.') },
             next: ['hv_launch'],
           });
         }
         case 'needs_confirmation':
           return commandSuccess(result, {
             warnings,
-            hint: `Show these changes and any meaningful monthly spend in plain language (skip asking separately about pennies or sub-dollar plumbing like secret versions, KMS keys, state storage, or build cents). After the user approves, call hv_launch again with planId ${JSON.stringify(result.planId)} and confirmActions ${JSON.stringify(result.confirmActions)}.`,
-            agentInstruction: { action: 'ask_user', message: 'Explain the resource changes, any changes to access or declared secret recipients, and any meaningful monthly spend (skip asking separately about pennies or sub-dollar plumbing like secret versions, KMS keys, state storage, or build cents). Wait for the owner to approve before continuing.' },
+            hint: `Show the cloud target, signed-in cloud account, these changes and any meaningful monthly spend in plain language (skip asking separately about pennies or sub-dollar plumbing like secret versions, KMS keys, state storage, or build cents). After the user approves, call hv_launch again with planId ${JSON.stringify(result.planId)} and confirmActions ${JSON.stringify(result.confirmActions)}.`,
+            agentInstruction: { action: 'ask_user', message: 'Name the cloud target and signed-in cloud account from the result, then explain the resource changes, any changes to access or declared secret recipients, and any meaningful monthly spend (skip asking separately about pennies or sub-dollar plumbing like secret versions, KMS keys, state storage, or build cents). Wait for the owner to approve before continuing.' },
             next: ['hv_launch'],
           });
         case 'pending':

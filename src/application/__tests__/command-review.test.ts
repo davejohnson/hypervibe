@@ -37,6 +37,7 @@ describe('where a saved plan can be approved', () => {
     expect(guidance.agentInstruction.action).toBe('continue');
     // The plan is shown in chat, not only linked.
     expect(guidance.agentInstruction.message).toContain('Show the user this plan in chat');
+    expect(guidance.agentInstruction.message).toContain('Name the cloud target (Google project, AWS account, or Azure subscription) and signed-in cloud account');
     expect(guidance.agentInstruction.message).toContain('They can approve in either place');
     expect(guidance.agentInstruction.message).toContain('Skip the wait if the user already approved this exact plan in chat');
     expect(guidance.agentInstruction.message).toContain('Only while undecided, call hv_review_wait');
@@ -66,6 +67,7 @@ describe('where a saved plan can be approved', () => {
     for (const id of ['setup-1b2c3d4e-0000-4000-8000-000000000000', 'probe-1b2c3d4e-0000-4000-8000-000000000000']) {
       const guidance = approvalGuidance('hv_connections', id, { planId: id, confirmActions: ['x'] }, { action: 'prepare' }, pending)!;
       expect(guidance.agentInstruction.message).toMatch(/^Share the review link so the user can approve this plan in their browser\./);
+      expect(guidance.agentInstruction.message).toContain('Name the cloud target (Google project, AWS account, or Azure subscription) and signed-in cloud account');
       expect(guidance.agentInstruction.message).not.toContain('Skip the wait');
       expect(guidance.agentInstruction.message).not.toContain('in chat');
       expect(guidance.hint).toMatch(/^After browser approval, /);
@@ -99,5 +101,24 @@ describe('where a saved plan can be approved', () => {
     const rendered = formatCommandResult('hv_launch', envelope);
     expect(rendered).toContain('127.0.0.1:47832');
     expect(rendered).not.toContain(`file:///tmp/${setupId}.html`);
+  });
+
+  it('attaches the saved plan cloudTarget during withCommandReview so setup approvals also display the signed-in user', async () => {
+    const setupId = 'setup-' + planId;
+    vi.stubEnv('VITEST', '');
+    vi.stubEnv('CI', '');
+    vi.spyOn(browserApprovedRun, 'localReviewProfile').mockReturnValue('/tmp/hv-profile');
+    vi.spyOn(LocalReviewCatalog.prototype, 'get').mockReturnValue({
+      id: setupId, planId: setupId, kind: 'plan', title: 'Google Cloud project setup', project: 'demo',
+      status: 'Awaiting approval', details: [], aliases: [], approval: { digest: pending.digest },
+      report: {
+        planId: setupId, project: 'demo', scope: 'Google Cloud project setup',
+        cloudTarget: { provider: 'gcp', projectId: 'hv-demo-prod' }, actions: [], blocked: [], warnings: [],
+      },
+    });
+    vi.spyOn(localReviewService, 'ensureLocalReviewOrigin').mockResolvedValue('http://127.0.0.1:47832/v/' + 'a'.repeat(48));
+    const envelope = await withCommandReview('hv_connections', { action: 'prepare' }, commandSuccess({ planId: setupId }));
+    expect(envelope.ok).toBe(true);
+    expect(envelope.data).toMatchObject({ cloudTarget: { provider: 'gcp', projectId: 'hv-demo-prod' } });
   });
 });

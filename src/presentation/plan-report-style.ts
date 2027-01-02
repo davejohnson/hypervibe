@@ -28,6 +28,11 @@ button, select { cursor: pointer; }
 .button:hover, select:hover { border-color: var(--muted); }
 .plan-target { margin-top: 1rem; }
 .plan-target > div { display: contents; }
+.plan-target .target-mismatch { color: #f4c481; }
+@media (max-width: 480px) {
+  .plan-target { grid-template-columns: minmax(0, 1fr); gap: .15rem; }
+  .plan-target > div + div dt { margin-top: .45rem; }
+}
 .target-cloud { display: inline-flex; align-items: center; gap: 5px; vertical-align: middle; }
 .target-cloud svg { flex: none; }
 .cloud-marks { position: absolute; }

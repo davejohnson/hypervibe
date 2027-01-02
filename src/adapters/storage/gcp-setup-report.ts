@@ -8,6 +8,7 @@ import { iapAccessKey } from '../providers/gcp/google-private-browser.js';
 import { redactExactValues } from '../../utils/redact-exact-values.js';
 import { engineStatePaths } from '../engine/opentofu/workspace.js';
 import { getDataDir, hardenPrivateFile, PRIVATE_FILE_MODE } from './paths.js';
+import { safeProjectCloudAccount } from './project-cloud-account.js';
 import { writePlanReport } from './write-plan-report.js';
 
 const setupId = /^setup-[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
@@ -229,9 +230,14 @@ export function saveSetupReport(scope: SetupScope, source: ReportSource, redact:
   const facts = extractPlanReviewFacts(source.planned.actions);
   const redactedAccess = new Map([...access].map(([id, entry]) => [id, redactExactValues(entry, redact)]));
   const redactedFacts = new Map([...facts].map(([id, entry]) => [id, redactExactValues(entry, redact)]));
+  const cloudAccount = report.cloudTarget
+    ? safeProjectCloudAccount(scope.dataDir ?? getDataDir(), scope.projectId, report.cloudTarget)
+    : undefined;
+  const redactedCloudAccount = cloudAccount ? redactExactValues(cloudAccount, redact) : undefined;
   const rendered = writePlanReport(directory, hydratePlanReport(report, {
     setupAccess: redactedAccess,
     reviewFacts: redactedFacts,
+    ...(redactedCloudAccount ? { cloudAccount: redactedCloudAccount } : {}),
   }));
   const temporary = `${file}.${randomUUID()}.tmp`;
   try {
@@ -269,9 +275,14 @@ export function findSavedSetupReport(projectId: string, gcpProjectId: string, pl
   const scope = { projectId, gcpProjectId, projectName, dataDir };
   const directory = setupPlansDirectory(scope);
   const report = storedReport(directory, scope, planId);
-  if (report) return writePlanReport(directory, { ...report, approval: 'whole-plan',
-    cloudTarget: { provider: 'gcp', projectId: gcpProjectId },
-    actions: report.actions.map(action => ({ ...action, requiresConfirm: false })) });
+  if (report) {
+    const cloudTarget = { provider: 'gcp' as const, projectId: gcpProjectId };
+    const cloudAccount = safeProjectCloudAccount(dataDir ?? getDataDir(), projectId, cloudTarget);
+    return writePlanReport(directory, hydratePlanReport({ ...report, approval: 'whole-plan',
+      cloudTarget,
+      actions: report.actions.map(action => ({ ...action, requiresConfirm: false })) },
+      cloudAccount ? { cloudAccount } : {}));
+  }
 
   // Older releases keyed their current approval by intent. Search only those
   // manifests in this exact state partition, never a latest plan or another project.

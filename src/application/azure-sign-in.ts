@@ -1,5 +1,6 @@
 import crypto from 'crypto';
 import { browserSignIn, type BrowserSignInResult, type BrowserSignInReview, ProjectSignIns, type RememberLogin } from './browser-sign-in.js';
+import type { OperatorLogin } from '../lib/operator-login.js';
 import type { ConnectContext } from './local-connect-page.js';
 
 /**
@@ -24,7 +25,17 @@ const azureIdentity = (session: AzureSignInSession) => {
   const person = session.userObjectId ?? session.subject;
   return person ? JSON.stringify([session.tenantId, person]) : '';
 };
+const azureSavedSignIn = (fetchImpl?: Fetch) => ({
+  schema: azureSignInSession,
+  identity: azureIdentity,
+  renew: (session: AzureSignInSession) => renewAzureSession(session, fetchImpl),
+});
 export const azureSignIns = new ProjectSignIns<AzureSignInSession>('azure', azureIdentity, session => session.username);
+
+/** Non-interactive lookup of the project's live or saved renewable Azure sign-in. Never opens a browser. */
+export function savedAzureLogin(login: OperatorLogin, fetchImpl?: Fetch): Promise<AzureSignInSession | undefined> {
+  return azureSignIns.saved(login, azureSavedSignIn(fetchImpl), 5 * 60_000);
+}
 
 /** Forgets the in-memory sign-in (tests, or after setup finished). */
 export function resetAzureSignIn(): void {
@@ -66,6 +77,6 @@ export async function signInToAzure(params: {
     sessionLabel: (session) => session.username,
     sessionSummary: (session) => session.username,
     logReviewFailure: true,
-    saved: { schema: azureSignInSession, identity: azureIdentity, renew: session => renewAzureSession(session, params.fetchImpl) },
+    saved: azureSavedSignIn(params.fetchImpl),
   }, held, { ...params, context, accept, isCurrent, identity });
 }
