@@ -428,22 +428,6 @@ describe('Cloudflare capability detector (spec + persisted bindings)', () => {
     });
     expect(cloudflareUsageReasonsForEnvironment(forwarding)).toContain('email_forwarding');
 
-    const legacyRailwayEmail = environmentSpecSchema.parse({
-      hosting: { provider: 'railway' },
-      domain: 'legacy.example.com',
-      email: { enabled: true },
-      services: { web: {} },
-    });
-    expect(cloudflareUsageReasonsForEnvironment(legacyRailwayEmail)).toContain('legacy_sendgrid_dns');
-
-    const legacyRailwayMaintenance = environmentSpecSchema.parse({
-      hosting: { provider: 'railway' },
-      domain: 'legacy.example.com',
-      maintenance: { enabled: true },
-      services: { web: {} },
-    });
-    expect(cloudflareUsageReasonsForEnvironment(legacyRailwayMaintenance)).toContain('maintenance_edge_worker');
-
     const plainGcp = environmentSpecSchema.parse({
       hosting: { provider: 'cloudrun', region: 'us-central1' },
       services: { web: {} },

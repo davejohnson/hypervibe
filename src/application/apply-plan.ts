@@ -1,4 +1,3 @@
-import { redactExactValues } from '../utils/redact-exact-values.js';
 import { infrastructurePlanCall } from './command-environment.js';
 import { continueWith, type SafeNextCall } from './results.js';
 import { repositoryOwnershipIssue, repositoryEnvironment } from '../domain/spec/repository-environment.js';
@@ -6,8 +5,6 @@ import { billingReadAction } from '../domain/plan/billing-read.contract.js';
 import { reviewedDatabaseImport } from '../domain/plan/database-import.contract.js';
 import { browserApprovedRunActions } from './browser-approved-run.js';
 import { isDeepStrictEqual } from 'node:util';
-import { migrationVersionActionSchema } from '../domain/plan/migration-version.contract.js';
-import { applyMigrationSourceVersion } from './migration-version-inspection.js';
 import { applyScheduleActivation } from '../domain/services/schedule-activation.service.js';
 import { classifyPlanBlocks, type PlanBlock } from '../domain/plan/plan-block.js';
 import { applyApiPolicy, planApiPolicy } from '../domain/services/api-policy.js';
@@ -16,7 +13,6 @@ import { applyDatabaseScopeBinding } from './apply-database-scope-binding.js';
 import { HOSTING_ENVIRONMENT_ENSURE_OPERATION, PlanService } from '../domain/plan/plan.service.js';
 import { getDb } from '../adapters/db/sqlite.adapter.js';
 import { isScopedSecretAction, scopedSecretObservation } from '../domain/plan/scoped-secrets.js';
-import { issuedPairSlots } from '../domain/spec/turnstile.js';
 import { deploymentPrerequisitePhase, isManagedCiCredentialAction } from '../domain/plan/plan-stage.js';
 import { environmentResourceName } from '../domain/services/resource-names.js';
 import {
@@ -477,8 +473,8 @@ export function connectionRecoveryHint(
   const packageRoles = uniqueBlocks.filter(block => block.provider === 'github')
     .map(requiredCredentialKeys).find(keys => keys.includes('packageReadToken'));
   const packageReadHint = !packageRoles ? '' : packageRoles.includes('apiToken')
-    ? ' After the GitHub sign-in, Railway also needs one pasted GitHub key (read:packages) to pull the app\'s private image; connectionSetup shows how.'
-    : ' Railway needs one pasted GitHub key (read:packages) to pull the app\'s private image; add it to the saved GitHub connection.';
+    ? ' After the GitHub sign-in, this workflow also needs one pasted GitHub key (read:packages) to read private GitHub Packages; connectionSetup shows how.'
+    : ' This workflow needs one pasted GitHub key (read:packages) to read private GitHub Packages; add it to the saved GitHub connection.';
   const after = options.after ? ` ${options.after}` : '';
   // A browser sign-in has nothing to save or paste.
   const pasted = commands.includes('credentialsRef=');
@@ -1099,15 +1095,6 @@ export async function executePlanApply(ctx: CommandContext, params: {
       : { kind: 'env_missing', envName };
   }
 
-  if (planScope === 'migration-source-version') {
-    const reviewed = migrationVersionActionSchema.safeParse(loaded.document.actions[0]);
-    if (!reviewed.success || !environment || params.alwaysRunBootstrap || loaded.run.projectId !== project.id || loaded.run.environmentId !== environment.id) {
-      return { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: 'railway', reason: 'The saved private version check belongs to a different environment or workflow.' }] };
-    }
-    const result = await executor.execute({ planRunId: planId, currentSpecRevision: params.specRevision, confirmActions: params.confirmActions,
-      handler: action => applyMigrationSourceVersion(ctx, { project, spec, source: environment, targetName: reviewed.data.metadata.targetEnvironment }, planId, action) });
-    return { kind: 'executed', envName, result, actionScopedWarnings: [] };
-  }
   if (secretsOnly && (!environment || loaded.run.projectId !== project.id || loaded.run.environmentId !== environment.id
     || envSpec.deploy?.strategy !== 'branch' || envSpec.deploy.trigger !== 'ci' || params.alwaysRunBootstrap)) {
     return { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: 'hypervibe',
@@ -1357,18 +1344,7 @@ export async function executePlanApply(ctx: CommandContext, params: {
   const overrideEnvVars = overrides?.envVarsEncrypted
     ? getSecretStore().decryptObject<Record<string, string>>(overrides.envVarsEncrypted)
     : undefined;
-  const recaptchaRuntime = overrides?.recaptchaRuntimePairEncrypted
-    ? getSecretStore().decryptObject<{ projectId: string; environmentId: string; revision: number; values: Record<string, string> }>(overrides.recaptchaRuntimePairEncrypted)
-    : undefined;
-  const recaptchaSlots = Object.values(issuedPairSlots(envSpec, 'recaptcha') ?? {});
-  if (recaptchaRuntime && (!secretsOnly || !envSpec.recaptcha || recaptchaRuntime.projectId !== project.id
-    || recaptchaRuntime.environmentId !== environment?.id || recaptchaRuntime.revision !== params.specRevision
-    || !recaptchaRuntime.values || Object.keys(recaptchaRuntime.values).length !== recaptchaSlots.length
-    || !recaptchaSlots.every(key => Object.hasOwn(recaptchaRuntime.values, key)))) {
-    return { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: 'railway', reason: 'The private values must match the reviewed app environment and its current reCAPTCHA settings.' }] };
-  }
-  let googlePairVerified: Promise<boolean> | undefined;
-  const delegatedSecretEnvVars = recaptchaRuntime ? recaptchaRuntime.values : overrides?.delegatedSecretVarsEncrypted
+  const delegatedSecretEnvVars = overrides?.delegatedSecretVarsEncrypted
     ? getSecretStore().decryptObject<Record<string, string>>(overrides.delegatedSecretVarsEncrypted)
     : undefined;
   if (secretsOnly && (!delegatedSecretEnvVars
@@ -1508,15 +1484,6 @@ export async function executePlanApply(ctx: CommandContext, params: {
     const capability = authority.capability;
     if (secretsOnly && (!isScopedSecretAction(action) || capability !== 'hosting.delegated-secret.sync')) {
       return blockedActionIdentity(action, 'Secret-only apply permits only the reviewed delegated secret updates.');
-    }
-    if (recaptchaRuntime) {
-      const slots = envSpec.recaptcha;
-      const siteKey = slots && recaptchaRuntime.values[slots.siteKeySlot];
-      if (!slots || !siteKey) return blockedActionIdentity(action, 'The reviewed reCAPTCHA website key is missing.');
-      googlePairVerified ??= import('./recaptcha.js').then(({ verifyRecaptchaInstallSource }) =>
-        verifyRecaptchaInstallSource(ctx, { project, spec, environmentName: envName, specRevision: params.specRevision },
-          { siteKey, ...(slots.legacySecretSlot && { legacySecret: recaptchaRuntime.values[slots.legacySecretSlot] }) })).catch(() => false);
-      if (!await googlePairVerified) return blockedActionIdentity(action, 'The reviewed Google key, allowed domains, or runtime values could not be verified. Prepare a fresh installation.');
     }
     if (ciCredentialsOnly && !isManagedCiCredentialAction(action)) {
       return { success: false, status: 'blocked', message: 'This stage can synchronize only reviewed CI credentials; no application or release mutation is authorized.' };
@@ -2045,7 +2012,7 @@ export async function executePlanApply(ctx: CommandContext, params: {
           ...(secretsOnly ? { requireDeferredSecretUpdate: true } : {}),
         });
         if (!receipt.success) {
-          failures.push(recaptchaRuntime ? `${serviceName}: the private write could not be verified` : `${serviceName}: ${receipt.error ?? receipt.message}`);
+          failures.push(`${serviceName}: ${receipt.error ?? receipt.message}`);
           if (secretsOnly) break;
         } else {
           appliedCount += 1;
@@ -2438,13 +2405,7 @@ export async function executePlanApply(ctx: CommandContext, params: {
     currentSpecRevision: params.specRevision,
     freshObservedFingerprint: freshFingerprint,
     freshIntegrationFingerprints,
-    handler: recaptchaRuntime ? async (action, context) => {
-      try {
-        return redactExactValues(await handler(action, context), Object.values(recaptchaRuntime.values));
-      } catch {
-        return { success: false, status: 'blocked', message: 'Railway could not verify private installation. Prepare a fresh review before releasing the app.' };
-      }
-    } : handler,
+    handler,
   });
 
   // An all-noop plan never reaches the bootstrap fallback; hv_deploy still
@@ -4216,7 +4177,7 @@ async function destroyRetainedDatabase(
       }
     }
     // Always invoke idempotent teardown. Provider-owned dependents such as a
-    // Railway volume can survive after the primary database instance is absent.
+    // detached persistent volume can survive after the primary database instance is absent.
     const destroyed = await adapterResult.adapter.destroy(component);
     if (!destroyed.success) {
       return { success: false, message: destroyed.message, error: destroyed.error };
@@ -4438,7 +4399,7 @@ async function destroyRetainedCache(
     }
     // Always invoke the idempotent cache teardown, even when the primary cache
     // is already absent. Provider-owned dependent resources (for example a
-    // Railway persistent volume) may remain after a prior partial teardown.
+    // persistent volume) may remain after a prior partial teardown.
     const destroyed = await adapterResult.adapter.destroy(component);
     if (!destroyed.success) {
       return { success: false, message: destroyed.message, error: destroyed.error };
@@ -5236,7 +5197,7 @@ export function rateLimitObservationBlocker(
     };
   }
   if (!observed.warnings?.length) return undefined;
-  // Fallback for unmigrated/frozen providers (such as Railway) that emit only warning prose.
+  // Fallback for providers that emit only warning prose.
   const hit = observed.warnings.find((warning) =>
     /(?:Code:\s*429|"status":\s*429|\bHTTP\s+429\b|\bstatus\s+429\b|rate limit exceeded|too many requests)/i.test(warning)
   );

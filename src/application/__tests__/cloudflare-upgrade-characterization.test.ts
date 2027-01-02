@@ -2,7 +2,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { SqliteAdapter } from '../../adapters/db/sqlite.adapter.js';
 import { dnsEngineBackend, dnsRecordAddress, dnsRecordNativeId } from '../../adapters/dns/tofu/dns-engine.backend.js';
 import { DNS_PROVIDER_REQUIREMENTS } from '../../adapters/dns/tofu/provider-pins.js';
@@ -12,11 +11,6 @@ import {
   unregisterCloudflarePluginForTest,
   type CloudflarePluginModule,
 } from '../../test/cloudflare-plugin-fixture.js';
-import {
-  registerSendGridPluginForTest,
-  unregisterSendGridPluginForTest,
-  type SendGridPluginModule,
-} from '../../test/sendgrid-plugin-fixture.js';
 import {
   domainRedirectsConfiguration,
   domainRedirectsEngineBackend,
@@ -39,12 +33,10 @@ import {
 } from '../../adapters/providers/cloudflare/tofu/turnstile-widget.js';
 import { createCommandRegistry } from '../commands.js';
 import { createCommandContext } from '../context.js';
-import { observeCloudflareWebDomainDrift } from '../cloudflare-domain-drift.js';
 import { requiredConnectionChecklist } from '../spec-connections.js';
 import { providerRegistry } from '../../domain/registry/provider.registry.js';
 import { applyCloudflareDomainRegistration } from '../../domain/services/domain-registration.service.js';
-import { planEmail } from '../../domain/services/email-plan.service.js';
-import { environmentSpecSchema, projectSpecSchema, type ProjectSpec } from '../../domain/spec/spec.schema.js';
+import { environmentSpecSchema, projectSpecSchema } from '../../domain/spec/spec.schema.js';
 import { SpecStore } from '../../domain/spec/spec.store.js';
 
 const ZONE_ID = 'a'.repeat(32);
@@ -53,7 +45,6 @@ const RECORD_ID = 'c'.repeat(32);
 const RULESET_ID = 'd'.repeat(32);
 const SITE_KEY = '0x4AAAAAAA1234567890abcd';
 const ATTEMPT_ID = '11111111-1111-4111-8111-111111111111';
-const FIXTURE_DIR = fileURLToPath(new URL('./fixtures/legacy-railway-app-v0.1.50', import.meta.url));
 
 /** Frozen pre-extraction lock hashes for cloudflare/cloudflare 5.19.1 (8 h1 + 9 zh). */
 const FROZEN_CLOUDFLARE_LOCK_HASHES = [
@@ -90,7 +81,6 @@ const FROZEN_ADDRESSES = {
 
 let tempDir: string;
 let cloudflarePlugin: CloudflarePluginModule;
-let sendgridPlugin: SendGridPluginModule;
 
 beforeEach(async () => {
   tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hv-cf-upgrade-char-'));
@@ -99,12 +89,10 @@ beforeEach(async () => {
   SqliteAdapter.resetInstance();
   SqliteAdapter.getInstance(path.join(tempDir, 'state.db')).migrate();
   cloudflarePlugin = await registerCloudflarePluginForTest();
-  sendgridPlugin = await registerSendGridPluginForTest();
 });
 
 afterEach(() => {
   unregisterCloudflarePluginForTest();
-  unregisterSendGridPluginForTest();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
   vi.unstubAllEnvs();
@@ -510,196 +498,5 @@ describe('Cloudflare pre-extraction upgrade characterization', () => {
       completed: false,
       workflowCreatedAt: '2026-12-01T10:00:00Z',
     });
-  });
-
-  it('preserves frozen Railway v0.1.50 Cloudflare domainDns, legacy email.dns reconciliation, and proxy/SSL drift checks', async () => {
-    const legacySpec = JSON.parse(fs.readFileSync(path.join(FIXTURE_DIR, 'spec.json'), 'utf8'));
-    const legacyBindings = JSON.parse(fs.readFileSync(path.join(FIXTURE_DIR, 'bindings.json'), 'utf8'));
-
-    const parsedSpec: ProjectSpec = projectSpecSchema.parse(legacySpec);
-    const ctx = createCommandContext();
-    const project = ctx.repos.projects.create({
-      name: parsedSpec.project,
-      defaultPlatform: 'railway',
-      gitRemoteUrl: parsedSpec.gitRemoteUrl,
-    });
-    const prodEnv = ctx.repos.environments.create({
-      projectId: project.id,
-      name: 'production',
-      platformBindings: legacyBindings.environments.production.platformBindings,
-    });
-    new SpecStore().replace(project, parsedSpec);
-
-    const cfConn = ctx.repos.connections.create({
-      provider: 'cloudflare',
-      credentialsEncrypted: ctx.secretStore.encryptObject({ apiToken: 'cf-legacy-token', accountId: ACCOUNT_ID }),
-    });
-    ctx.repos.connections.updateStatus(cfConn.id, 'verified');
-    const sgConn = ctx.repos.connections.create({
-      provider: 'sendgrid',
-      credentialsEncrypted: ctx.secretStore.encryptObject({ apiKey: 'SG.legacy-key' }),
-    });
-    ctx.repos.connections.updateStatus(sgConn.id, 'verified');
-
-    const checklist = requiredConnectionChecklist(ctx, parsedSpec);
-    expect(checklist.required).toContainEqual(expect.objectContaining({
-      provider: 'cloudflare',
-      status: 'verified',
-    }));
-
-    // 1. Exercise legacy email.dns binding (cf-zone-1 / cf-rec-2) through real planEmail reconciliation
-    vi.spyOn(sendgridPlugin.SendGridAdapter.prototype, 'listDomainAuthentications').mockResolvedValue([
-      {
-        id: 32041236,
-        domain: 'legacy-app.example.com',
-        subdomain: 'em2',
-        username: 'acme',
-        default: true,
-        legacy: false,
-        valid: true,
-        dns: {
-          dkim1: {
-            host: 's1._domainkey.legacy-app.example.com',
-            type: 'cname',
-            data: 's1.domainkey.u2.wl.sendgrid.net',
-            valid: true,
-          },
-          dkim2: {
-            host: 's2._domainkey.legacy-app.example.com',
-            type: 'cname',
-            data: 's2.domainkey.u2.wl.sendgrid.net',
-            valid: true,
-          },
-          mail_cname: {
-            host: 'em2.legacy-app.example.com',
-            type: 'cname',
-            data: 'u2.wl.sendgrid.net',
-            valid: true,
-          },
-        },
-      },
-    ]);
-    vi.spyOn(cloudflarePlugin.CloudflareAdapter.prototype, 'findZoneByName').mockResolvedValue({
-      id: 'cf-zone-1',
-      name: 'legacy-app.example.com',
-      status: 'active',
-      paused: false,
-      type: 'full',
-      name_servers: ['ns1.cloudflare.com'],
-    });
-    const listRecordsSpy = vi.spyOn(cloudflarePlugin.CloudflareAdapter.prototype, 'listDnsRecords').mockResolvedValue([
-      {
-        id: 'cf-rec-2',
-        zone_id: 'cf-zone-1',
-        type: 'CNAME',
-        name: 's1._domainkey.legacy-app.example.com',
-        content: 's1.domainkey.u2.wl.sendgrid.net',
-        proxied: false,
-        proxiable: false,
-        ttl: 1,
-        created_on: '2026-08-05T23:00:00Z',
-        modified_on: '2026-08-05T23:00:00Z',
-      },
-      {
-        id: 'cf-rec-3',
-        zone_id: 'cf-zone-1',
-        type: 'CNAME',
-        name: 's2._domainkey.legacy-app.example.com',
-        content: 's2.domainkey.u2.wl.sendgrid.net',
-        proxied: false,
-        proxiable: false,
-        ttl: 1,
-        created_on: '2026-08-05T23:00:00Z',
-        modified_on: '2026-08-05T23:00:00Z',
-      },
-      {
-        id: 'cf-rec-4',
-        zone_id: 'cf-zone-1',
-        type: 'CNAME',
-        name: 'em2.legacy-app.example.com',
-        content: 'u2.wl.sendgrid.net',
-        proxied: false,
-        proxiable: false,
-        ttl: 1,
-        created_on: '2026-08-05T23:00:00Z',
-        modified_on: '2026-08-05T23:00:00Z',
-      },
-    ]);
-
-    const emailConverged = await planEmail({
-      project,
-      environmentName: 'production',
-      environmentSpec: parsedSpec.environments.production,
-      environment: prodEnv,
-      observed: null,
-    });
-    expect(listRecordsSpy).toHaveBeenCalledWith('cf-zone-1');
-    const dnsAction = emailConverged.actions.find((action) => action.id === 'email:cloudflare:dns');
-    expect(dnsAction).toMatchObject({ type: 'noop', verified: true });
-
-    // Removing the saved record from Cloudflare must produce a DNS update action rather than a silent noop
-    listRecordsSpy.mockResolvedValueOnce([]);
-    const emailDrifted = await planEmail({
-      project,
-      environmentName: 'production',
-      environmentSpec: parsedSpec.environments.production,
-      environment: prodEnv,
-      observed: null,
-    });
-    const driftedDnsAction = emailDrifted.actions.find((action) => action.id === 'email:cloudflare:dns');
-    expect(driftedDnsAction?.type).toBe('update');
-
-    // 2. Exercise legacy domainDns (proxied: true) proxy/SSL drift checks
-    vi.restoreAllMocks();
-    vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request) => {
-      const url = String(input);
-      if (url.includes('/zones?')) {
-        return Response.json({
-          success: true,
-          errors: [],
-          messages: [],
-          result: [{ id: ZONE_ID, name: 'legacy-app.example.com', account: { id: ACCOUNT_ID } }],
-        });
-      }
-      if (url.includes('/dns_records')) {
-        return Response.json({
-          success: true,
-          errors: [],
-          messages: [],
-          result: [{
-            id: RECORD_ID,
-            name: 'legacy-app.example.com',
-            type: 'CNAME',
-            content: 'web-production.up.railway.app',
-            ttl: 1,
-            proxied: false,
-          }],
-        });
-      }
-      if (url.includes('/settings/ssl')) {
-        return Response.json({
-          success: true,
-          errors: [],
-          messages: [],
-          result: { id: 'ssl', value: 'flexible' },
-        });
-      }
-      return Response.json({ success: false, errors: [] }, { status: 404 });
-    }));
-
-    const drift = await observeCloudflareWebDomainDrift({
-      environmentSpec: parsedSpec.environments.production,
-      environment: prodEnv,
-    });
-    expect(drift.checks).toEqual([
-      expect.objectContaining({
-        hostname: 'legacy-app.example.com',
-        proxied: false,
-        sslMode: 'flexible',
-      }),
-    ]);
-    expect(drift.warnings.join('\n')).toContain('DNS only');
-    expect(drift.warnings.join('\n')).toContain('"flexible"');
-    expect(JSON.stringify(drift)).not.toContain('cf-legacy-token');
   });
 });

@@ -10,6 +10,10 @@ import { providerRegistry, standardDatabaseRuntimeProjection } from '../../domai
 import { PlanService } from '../../domain/plan/plan.service.js';
 import { SpecStore } from '../../domain/spec/spec.store.js';
 import { executePlanApply } from '../apply-plan.js';
+import {
+  registerImperativeFixtureProvider,
+  unregisterImperativeFixtureProvider,
+} from '../../test/imperative-fixture-provider.js';
 import { z } from 'zod';
 
 // Synthetic lifecycle owners exercise shared safety without restoring cloud CRUD.
@@ -57,6 +61,7 @@ let oldCwd: string;
 let oldDisable: string | undefined;
 
 beforeEach(() => {
+  registerImperativeFixtureProvider('fixture-imperative');
   SqliteAdapter.resetInstance();
   root = mkdtempSync(path.join(tmpdir(), 'hypervibe-command-repo-state-'));
   mkdirSync(path.join(root, '.git'));
@@ -69,6 +74,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  unregisterImperativeFixtureProvider('fixture-imperative');
   vi.restoreAllMocks();
   process.chdir(oldCwd);
   if (oldDisable === undefined) delete process.env.HYPERVIBE_DISABLE_REPO_SPEC;
@@ -153,7 +159,7 @@ describe('canonical command repository-state boundary', () => {
       environments: {
         staging: {
           production: false,
-          hosting: { provider: 'railway' },
+          hosting: { provider: 'fixture-imperative' },
           services: { web: {} },
           database: { provider: 'fixture-database' },
         },
@@ -177,17 +183,17 @@ describe('canonical command repository-state boundary', () => {
         ok: false,
         error: {
           code: 'VALIDATION',
-          message: expect.stringContaining('fixture-database database cannot serve workloads hosted by "railway"'),
+          message: expect.stringContaining('fixture-database database cannot serve workloads hosted by "fixture-imperative"'),
           details: {
             path: 'environments.staging.database.provider',
-            incompatibleHostingProvider: 'railway',
+            incompatibleHostingProvider: 'fixture-imperative',
           },
         },
       });
     }
     const directPlan = await new PlanService().plan(project, 'staging');
     expect(directPlan).toEqual({
-      error: expect.stringContaining('fixture-database database cannot serve workloads hosted by "railway"'),
+      error: expect.stringContaining('fixture-database database cannot serve workloads hosted by "fixture-imperative"'),
     });
     expect(ctx.repos.environments.findByProjectId(project.id)).toEqual([]);
     expect(observeEnvironment).not.toHaveBeenCalled();
@@ -202,9 +208,9 @@ describe('canonical command repository-state boundary', () => {
       environments: {
         staging: {
           production: false,
-          hosting: { provider: 'railway' },
+          hosting: { provider: 'fixture-imperative' },
           services: { web: {} },
-          database: { provider: 'railway' },
+          database: { provider: 'fixture-imperative' },
         },
       },
     };
@@ -215,7 +221,7 @@ describe('canonical command repository-state boundary', () => {
     const environment = ctx.repos.environments.create({
       projectId: project.id,
       name: 'staging',
-      platformBindings: { provider: 'railway' },
+      platformBindings: { provider: 'fixture-imperative' },
     });
     const plan = ctx.repos.runs.create({
       projectId: project.id,
@@ -229,7 +235,7 @@ describe('canonical command repository-state boundary', () => {
         actions: [{
           id: 'service:web:create',
           type: 'create',
-          resource: { kind: 'service', name: 'web', provider: 'railway' },
+          resource: { kind: 'service', name: 'web', provider: 'fixture-imperative' },
           verified: true,
           reason: 'Create the reviewed web service',
         }],
@@ -257,7 +263,7 @@ describe('canonical command repository-state boundary', () => {
       ok: false,
       error: {
         code: 'VALIDATION',
-        message: expect.stringContaining('fixture-database database cannot serve workloads hosted by "railway"'),
+        message: expect.stringContaining('fixture-database database cannot serve workloads hosted by "fixture-imperative"'),
       },
     });
     expect(ctx.repos.runs.findByProjectId(project.id)).toHaveLength(1);
@@ -272,9 +278,9 @@ describe('canonical command repository-state boundary', () => {
       environments: {
         staging: {
           production: false,
-          hosting: { provider: 'railway' },
+          hosting: { provider: 'fixture-imperative' },
           services: { web: {} },
-          database: { provider: 'railway' },
+          database: { provider: 'fixture-imperative' },
         },
       },
     }), 'utf8');
@@ -284,12 +290,12 @@ describe('canonical command repository-state boundary', () => {
     const environment = ctx.repos.environments.create({
       projectId: project.id,
       name: 'staging',
-      platformBindings: { provider: 'railway' },
+      platformBindings: { provider: 'fixture-imperative' },
     });
     const action = {
       id: 'service:web:create',
       type: 'create' as const,
-      resource: { kind: 'service' as const, name: 'web', provider: 'railway' },
+      resource: { kind: 'service' as const, name: 'web', provider: 'fixture-imperative' },
       verified: true,
       reason: 'Create the reviewed web service',
     };
@@ -307,7 +313,7 @@ describe('canonical command repository-state boundary', () => {
     });
     ctx.repos.runs.updateStatus(plan.id, 'succeeded');
 
-    const connectivity = providerRegistry.getMetadata('railway')?.lifecycle?.databaseConnectivity;
+    const connectivity = providerRegistry.getMetadata('fixture-imperative')?.lifecycle?.databaseConnectivity;
     expect(connectivity).toBeDefined();
     const originalCompatibleHosts = [...connectivity!.compatibleHostingProviders];
     const getHostingAdapter = vi.spyOn(adapterFactory, 'getHostingAdapterByName');
@@ -327,7 +333,7 @@ describe('canonical command repository-state boundary', () => {
         ok: false,
         error: {
           code: 'VALIDATION',
-          message: expect.stringContaining('railway database cannot serve workloads hosted by "railway"'),
+          message: expect.stringContaining('fixture-imperative database cannot serve workloads hosted by "fixture-imperative"'),
         },
       });
 

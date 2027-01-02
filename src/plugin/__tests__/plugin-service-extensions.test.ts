@@ -108,6 +108,36 @@ function gpuSpec(overrides: {
 }
 
 describe('Plugin API v2 serviceExtensions and @hypervibe/plugin-gcp-gpu', () => {
+  it('preserves existing plugins declaring both cloudrun and retired railway hosting providers while filtering railway out', () => {
+    registerPlugin(definePlugin({
+      apiVersion: 4,
+      name: 'mixed-legacy-extension',
+      version: '1.0.0',
+      description: 'Backwards-compatible service extension with retired provider listed',
+      serviceExtensions: [{
+        name: 'mixed-ext',
+        description: 'Mixed hosting extension',
+        hostingProviders: ['cloudrun', 'railway' as never],
+        configSchema: z.object({ enabled: z.boolean() }),
+      }],
+    }));
+    expect(getPluginServiceExtension('mixed-ext')?.extension.hostingProviders).toEqual(['cloudrun']);
+    unregisterPlugin('mixed-legacy-extension');
+
+    expect(() => registerPlugin(definePlugin({
+      apiVersion: 4,
+      name: 'retired-only-extension',
+      version: '1.0.0',
+      description: 'Extension targeting only a retired provider',
+      serviceExtensions: [{
+        name: 'retired-ext',
+        description: 'Retired-only hosting extension',
+        hostingProviders: ['railway' as never],
+        configSchema: z.object({ enabled: z.boolean() }),
+      }],
+    }))).toThrow(/only declared retired hosting providers/);
+  });
+
   it('supports apiVersion 2 serviceExtensions, preserves apiVersion 1, and blocks serviceExtensions on v1', async () => {
     const v1Plugin: HypervibePlugin = definePlugin({
       apiVersion: 1,

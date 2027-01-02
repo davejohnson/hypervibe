@@ -2,9 +2,9 @@ import crypto from 'crypto';
 import { POSTGRES_DATABASE_IDENTITY_PATTERN, POSTGRES_DATABASE_IDENTITY_SQL } from '../domain/services/postgres-database-identity.js';
 import { addSecretVersion, createTemporarySecret, deleteSecret, readSecretContainer } from '../adapters/providers/gcp/gcp-secret-manager.client.js';
 import { cloudRunJobRequest, readCloudRunOperation } from '../adapters/providers/gcp/gcp-cloud-run.client.js';
-import { listLogEntries, readGcpProject } from '../adapters/providers/gcp/gcp-data.client.js';
+import { deleteBucketObject, listBucketObjects, listLogEntries, readGcpProject } from '../adapters/providers/gcp/gcp-data.client.js';
 import type { TransferResources } from '../adapters/providers/gcp/gcp-data.client.js';
-export { signedObjectUrl, signedObjectUrlWithIam, type TransferResources } from '../adapters/providers/gcp/gcp-data.client.js';
+export type { TransferResources } from '../adapters/providers/gcp/gcp-data.client.js';
 
 /**
  * Data transfer that runs inside the target cloud, next to the target data.
@@ -194,111 +194,8 @@ export function guardedTargetReset(restorePublicOwner = false, options: { keepCl
   ];
 }
 
-/**
- * A copy whose target is one environment's database on the app's shared database server, where several environments'
- * databases stand side by side. The job is told which database that is and which role owns it, and must find exactly
- * those at the other end of its connection: `EXPECTED_TARGET_DATABASE` (the name, hex-encoded as in the identity) and
- * `EXPECTED_TARGET_OWNER`. Clearing removes only what that role owns in that database.
- */
-export interface SharedTargetOptions { sharedTarget?: boolean }
-export const sharedTargetExpectation = (target: { databaseName: string; owner: string }): Record<string, string> => ({
-  EXPECTED_TARGET_DATABASE: Buffer.from(target.databaseName, 'utf8').toString('hex'), EXPECTED_TARGET_OWNER: target.owner,
-});
-const SHARED_SERVER = 'the shared database server';
-const NOT_FOR_SHARED = `Give the target environment a database server of its own to migrate this database. Nothing was exported or changed.`;
-/**
- * Asked of the source before it is dumped. The shared server's logins are plain roles: they cannot install extensions
- * or create the objects only an administrator may, so a restore would stop half way through a cleared database.
- * The same things a move onto the shared server refuses.
- */
-const SOURCE_FITS_SHARED_SERVER = [
-  'ask() { psql "$SOURCE_DATABASE_URL" -X -At -q -v ON_ERROR_STOP=1 -c "$1" 2>/dev/null; }',
-  `EXTENSIONS=$(ask "SELECT coalesce(string_agg(extname, ', ' ORDER BY extname), '') FROM pg_catalog.pg_extension WHERE extname <> 'plpgsql'") || blocked "The source database could not be checked against what ${SHARED_SERVER} accepts; nothing was exported or changed."`,
-  'if [ -n "$EXTENSIONS" ]; then',
-  `  blocked "The source database uses extensions ($(printf '%s' "$EXTENSIONS" | LC_ALL=C tr -cd 'A-Za-z0-9_, -' | cut -c1-200)) that the app logins cannot install on ${SHARED_SERVER}. ${NOT_FOR_SHARED}"`,
-  'fi',
-  `UNSUPPORTED=$(ask "SELECT (SELECT count(*) FROM pg_catalog.pg_event_trigger) + (SELECT count(*) FROM pg_catalog.pg_publication) + (SELECT count(*) FROM pg_catalog.pg_subscription s JOIN pg_catalog.pg_database d ON d.oid = s.subdbid WHERE d.datname = pg_catalog.current_database()) + (SELECT count(*) FROM pg_catalog.pg_foreign_data_wrapper) + (SELECT count(*) FROM pg_catalog.pg_foreign_server)") || UNSUPPORTED=`,
-  `case "$UNSUPPORTED" in ""|*[!0-9]*) blocked "The source database could not be checked against what ${SHARED_SERVER} accepts; nothing was exported or changed." ;; esac`,
-  'if [ "$UNSUPPORTED" -gt 0 ]; then',
-  `  blocked "The source database has $UNSUPPORTED publication(s), subscription(s), event trigger(s) or foreign data object(s), which ${SHARED_SERVER} cannot take. ${NOT_FOR_SHARED}"`,
-  'fi',
-];
-/** Before anything is cleared: the connection must open the one database named, acting as the role that owns what is in it. */
-const READ_SHARED_TARGET = [
-  'TARGET_ROLE=$(psql "$DATABASE_URL" -X -At -q -v ON_ERROR_STOP=1 -c "SELECT current_user" 2>/dev/null) || TARGET_ROLE=',
-  'if [ -z "$TARGET_ROLE" ] || [ "$TARGET_ROLE" != "${EXPECTED_TARGET_OWNER:-}" ] || [ "${TARGET_IDENTITY#*:}" != "${EXPECTED_TARGET_DATABASE:-}" ]; then',
-  `  blocked "The target connection does not open this environment's own database on ${SHARED_SERVER} as its owner; no data was replaced."`,
-  'fi',
-];
-/** Clears what the environment's owner role owns in its own database, as a move onto the shared server does, and leaves `public` as a new database has it. */
-const RESET_SHARED_TARGET = [
-  ...guardedTargetReset(false, { keepCloudSqlSchemaGrant: true }),
-  'if ! psql "$DATABASE_URL" -X -q -v ON_ERROR_STOP=1 -c "GRANT USAGE ON SCHEMA public TO PUBLIC; COMMENT ON SCHEMA public IS \'standard public schema\'" >/dev/null 2>&1; then',
-  '  blocked "The target database could not be prepared after it was cleared."',
-  'fi',
-];
-
-/**
- * Export half of a private-network copy (runs inside the source provider,
- * next to its database): records the source manifest, dumps, and uploads the
- * dump through a single-object signed URL.
- */
-export function databaseExportScript(options: SharedTargetOptions = {}): string {
-  return [
-    'set -eu',
-    'apk add --no-cache curl >/dev/null 2>&1 || true',
-    ...MANIFEST_FUNCTIONS,
-    ...DATABASE_IDENTITY_FUNCTIONS,
-    ...READ_SOURCE_IDENTITY,
-    ...(options.sharedTarget ? SOURCE_FITS_SHARED_SERVER : []),
-    ...frozenSource('exit 1'),
-    'pg_dump --format=custom --no-owner --no-privileges --snapshot="$SNAPSHOT" "$SOURCE_DATABASE_URL" > /tmp/source.dump',
-    ...RELEASE_FROZEN_SOURCE,
-    'curl -sf -X PUT -H "Content-Type: application/octet-stream" --upload-file /tmp/source.dump "$UPLOAD_URL"',
-    `printf '${RESULT_MARKER}{"ok":true,"sourceIdentity":"%s","source":%s,"bytes":%s}\\n' "$SOURCE_IDENTITY" "$SRC" "$(wc -c < /tmp/source.dump)"`,
-  ].join('\n');
-}
-
-/** Restore half (runs in the target cloud): downloads the dump, replaces the target schema, restores, reports the target manifest. */
-export function databaseRestoreScript(options: SharedTargetOptions = {}): string {
-  return [
-    'set -eu',
-    'apk add --no-cache curl >/dev/null 2>&1 || true',
-    ...MANIFEST_FUNCTIONS,
-    ...DATABASE_IDENTITY_FUNCTIONS,
-    'SOURCE_IDENTITY="${SOURCE_DATABASE_IDENTITY:-}"',
-    'if ! valid_identity "$SOURCE_IDENTITY"; then blocked "The exported source database identity is missing or invalid; no data was replaced."; fi',
-    ...READ_TARGET_IDENTITY,
-    ...(options.sharedTarget ? READ_SHARED_TARGET : []),
-    'curl -sf -o /tmp/source.dump "$DUMP_URL"',
-    ...(options.sharedTarget ? RESET_SHARED_TARGET : guardedTargetReset(true)),
-    'set +e',
-    'pg_restore --exit-on-error --no-owner --no-privileges -d "$DATABASE_URL" /tmp/source.dump 2> /tmp/restore.log',
-    'RESTORE=$?',
-    'WARNINGS=$(grep -c "error:" /tmp/restore.log || true)',
-    'set -e',
-    ...RESTORE_FAILED,
-    'DST=$(manifest "$DATABASE_URL")',
-    `printf '${RESULT_MARKER}{"ok":true,"target":%s,"restoreWarnings":%s}\\n' "$DST" "\${WARNINGS:-0}"`,
-  ].join('\n');
-}
-
 /** The official image holding one major version's PostgreSQL tools. */
 export const postgresToolsImage = (major: number) => `postgres:${major}-alpine`;
-
-/**
- * Which PostgreSQL tools the two steps of a copy run with: the export with the source server's major version, the
- * restore with the target server's. Tools newer than the server they write to can send it settings it does not know
- * (version 18 tools open a restore with `SET transaction_timeout`, which servers before 17 reject). Restore tools read
- * a dump made by the same or an older version and not a newer one, so the target may be newer than the source, never older.
- */
-export function databaseCopyTools(sourceMajor: number | undefined, targetMajor: number | undefined): { exportImage: string; restoreImage: string } | { problem: string } {
-  const known = (major: number | undefined): major is number => typeof major === 'number' && Number.isInteger(major) && major >= 10;
-  if (!known(sourceMajor)) return { problem: 'The PostgreSQL version of the source database is not known, so the tools for the copy cannot be chosen. Run hv_migrate with inspectSource=true and approve it, then copy again; nothing was exported or changed.' };
-  if (!known(targetMajor)) return { problem: 'The PostgreSQL version of the new database is not known, so the tools for the copy cannot be chosen; nothing was exported or changed.' };
-  if (sourceMajor > targetMajor) return { problem: `The source database runs PostgreSQL ${sourceMajor} and the new database PostgreSQL ${targetMajor}. A copy can only go to the same or a newer version; nothing was exported or changed.` };
-  return { exportImage: postgresToolsImage(sourceMajor), restoreImage: postgresToolsImage(targetMajor) };
-}
 
 /**
  * What to say when pg_restore failed. Its log may quote rows, so none of it is repeated: only the name of a setting
@@ -575,8 +472,44 @@ export async function verifyTransferResourcesAbsent(context: TransferScope, reso
     for (const id of resources.secretIds) {
       if ((await readSecretContainer(await context.token(), context.gcpProjectId, id)).state !== 'absent') return false;
     }
+    if (resources.dump && !(await verifyLegacyDumpAbsent(context, resources.dump))) return false;
     return true;
   } catch { return false; }
+}
+
+async function verifyLegacyDumpAbsent(
+  context: TransferScope,
+  dump: NonNullable<TransferResources['dump']>
+): Promise<boolean> {
+  if (!dump.bucket || !dump.object) return true;
+  const response = await listBucketObjects(await context.token(), dump.bucket, undefined, dump.object);
+  if (response.status === 404) return true;
+  if (!response.ok) return false;
+  const body = await response.json() as { items?: Array<{ name?: string; generation?: string }> };
+  const matches = (body.items ?? []).filter(item =>
+    item.name === dump.object && (!dump.generation || item.generation === dump.generation)
+  );
+  return matches.length === 0;
+}
+
+async function removeLegacyDumpObject(
+  context: TransferScope,
+  dump: NonNullable<TransferResources['dump']>
+): Promise<void> {
+  if (!dump.bucket || !dump.object) return;
+  const token = await context.token();
+  if (dump.generation) {
+    await deleteBucketObject(token, dump.bucket, dump.object, dump.generation).catch(() => undefined);
+    return;
+  }
+  const response = await listBucketObjects(token, dump.bucket, undefined, dump.object).catch(() => undefined);
+  if (!response?.ok) return;
+  const body = await response.json().catch(() => ({})) as { items?: Array<{ name?: string; generation?: string }> };
+  for (const item of body.items ?? []) {
+    if (item.name === dump.object && item.generation) {
+      await deleteBucketObject(token, dump.bucket, item.name, item.generation).catch(() => undefined);
+    }
+  }
 }
 
 /** Resource names can use either the project ID or its Google-assigned project number. */
@@ -619,6 +552,7 @@ async function ownedJob(context: TransferScope, resources: TransferResources): P
 async function removeTransferLeftovers(context: TransferScope, resources: TransferResources, terminalJob?: NativeJob, requireRevisionDelete = false): Promise<boolean> {
   // Nothing is running that could still read them. Whether they are gone is part of every verdict below.
   await removeHandoffSecrets(context, resources);
+  if (resources.dump) await removeLegacyDumpObject(context, resources.dump);
   try {
     for (let attempt = 0; attempt < 3; attempt++) {
       if (attempt) await new Promise(resolve => setTimeout(resolve, 2000));

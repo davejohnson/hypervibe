@@ -27,7 +27,7 @@ An environment may explicitly request cloud-managed PostgreSQL backups with
 requires an infrastructure plan and exact action confirmation. Preserve the
 provider's retention, recovery settings and shared-server ownership. The
 destination's database and bucket settings govern ongoing backups after a
-Railway-to-Google Cloud migration. Cutover admission is independent of
+cross-environment migration. Cutover admission is independent of
 scheduled backup configuration, health and completion. Traffic moves only
 after the final copy from the paused source has been verified.
 
@@ -90,9 +90,9 @@ Define persisted safety evidence with one runtime schema and derive its type fro
 
 ## Retained data and operational recovery
 
-Railway snapshot restore replaces the source volume and must never be used as
-harmless verification. The [shared recovery contract](../recovery-contract.md)
-defines supported evidence.
+Never use an in-place destructive snapshot restore as harmless verification.
+The [shared recovery contract](../recovery-contract.md) defines supported
+evidence.
 
 Data moves copy into fresh isolated targets and verify them before binding or
 consumer cutover; rollback targets are retained until a separate confirmed

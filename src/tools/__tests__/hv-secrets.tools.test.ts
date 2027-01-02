@@ -5,7 +5,6 @@ import { EnvironmentRepository } from '../../adapters/db/repositories/environmen
 import { ProjectRepository } from '../../adapters/db/repositories/project.repository.js';
 import { ServiceRepository } from '../../adapters/db/repositories/service.repository.js';
 import { CloudRunAdapter } from '../../adapters/providers/gcp/cloudrun.adapter.js';
-import { RailwayAdapter } from '../../adapters/providers/railway/railway.adapter.js';
 import { getSecretStore } from '../../adapters/secrets/secret-store.js';
 import type { ISecretManagerAdapter } from '../../domain/ports/secretmanager.port.js';
 import { secretManagerRegistry } from '../../domain/registry/secretmanager.registry.js';
@@ -235,17 +234,17 @@ describe('secret reads', () => {
   it('returns project-scoped hosting setup when its provider connection is unavailable', async () => {
     const project = new ProjectRepository().create({
       name: 'hosting-setup-app',
-      defaultPlatform: 'railway',
+      defaultPlatform: 'cloudrun',
       gitRemoteUrl: 'https://github.com/davejohnson/hosting-setup-app',
     });
     new EnvironmentRepository().create({
       projectId: project.id,
       name: 'staging',
       platformBindings: {
-        provider: 'railway',
-        projectId: 'railway-project',
-        environmentId: 'railway-environment',
-        services: { web: { serviceId: 'railway-service' } },
+        provider: 'cloudrun',
+        projectId: 'gcp-project',
+        environmentId: 'us-central1',
+        services: { web: { serviceId: 'web-service' } },
       },
     });
     new ServiceRepository().create({
@@ -264,20 +263,19 @@ describe('secret reads', () => {
 
     expect(result.error.code).toBe('MISSING_CONNECTION');
     expectActionableConnectionSetup(result.error.details.connectionSetup, {
-      provider: 'railway',
+      provider: 'cloudrun',
       project: project.name,
       scope: 'davejohnson/hosting-setup-app',
     });
     const automatic = await client.call('hv_secrets', { project: project.name, env: 'staging' });
     expect(automatic.error.message).toMatch(/selected web in staging automatically/i);
     expect(automatic.error.details.connectionSetup).toEqual(result.error.details.connectionSetup);
-    new ConnectionRepository().create({ provider: 'railway', scope: 'davejohnson/hosting-setup-app',
-      credentialsEncrypted: getSecretStore().encryptObject({ apiToken: 'fixture' }) });
+    new ConnectionRepository().create({ provider: 'cloudrun', scope: 'davejohnson/hosting-setup-app',
+      credentialsEncrypted: getSecretStore().encryptObject({ projectId: 'gcp-project', region: 'us-central1' }) });
     const pending = await client.call('hv_secrets', { project: project.name, env: 'staging' });
     expect(pending.error.code).toBe('MISSING_CONNECTION');
     expect(pending.error.message).toContain('action="verify"');
     expect(pending.error.details?.connectionSetup).toBeUndefined();
-    expect(JSON.stringify(pending)).not.toContain('railway.com/account/tokens');
     await client.close();
   });
 
@@ -397,15 +395,15 @@ describe('secret reads', () => {
   });
 
   it.each(['web', 'worker', undefined] as const)('asks before reading ambiguous services with workload kind %s', async workloadKind => {
-    const project = new ProjectRepository().create({ name: 'multiple', defaultPlatform: 'railway' });
+    const project = new ProjectRepository().create({ name: 'multiple', defaultPlatform: 'cloudrun' });
     const env = 'rehearsal';
     new EnvironmentRepository().create({ projectId: project.id, name: env, platformBindings: {
-      provider: 'railway', services: { checkout: { serviceId: 'checkout-id' }, web: { serviceId: 'other-id' }, future: {} },
+      provider: 'cloudrun', services: { checkout: { serviceId: 'checkout-id' }, web: { serviceId: 'other-id' }, future: {} },
     } });
     for (const name of ['checkout', 'web', 'future', 'elsewhere']) {
       new ServiceRepository().create({ projectId: project.id, name, buildConfig: { workloadKind } });
     }
-    const adapter = new RailwayAdapter();
+    const adapter = new CloudRunAdapter();
     vi.spyOn(adapter, 'readProviderEnvironmentVariables').mockResolvedValue({ success: true, variables: { APP_KEY: 'fixture' } });
     const provider = vi.spyOn(adapterFactory, 'getProviderAdapter').mockResolvedValue({ success: true, adapter });
     const client = await makeClient();
@@ -422,16 +420,16 @@ describe('secret reads', () => {
   });
 
   it('skips undeployed services when only the spec has service definitions', async () => {
-    const project = new ProjectRepository().create({ name: 'spec-app', defaultPlatform: 'railway' });
+    const project = new ProjectRepository().create({ name: 'spec-app', defaultPlatform: 'cloudrun' });
     new EnvironmentRepository().create({
       projectId: project.id, name: 'production',
-      platformBindings: { provider: 'railway', services: { api: {}, web: { serviceId: 'web-id' } } },
+      platformBindings: { provider: 'cloudrun', services: { api: {}, web: { serviceId: 'web-id' } } },
     });
     new SpecStore().replace(project, projectSpecSchema.parse({
       version: 1, project: project.name,
-      environments: { production: { hosting: { provider: 'railway' }, services: { api: {}, web: {} } } },
+      environments: { production: { hosting: { provider: 'cloudrun' }, services: { api: {}, web: {} } } },
     }));
-    const adapter = new RailwayAdapter();
+    const adapter = new CloudRunAdapter();
     vi.spyOn(adapter, 'readProviderEnvironmentVariables').mockResolvedValue({ success: true, variables: {} });
     vi.spyOn(adapterFactory, 'getProviderAdapter').mockResolvedValue({ success: true, adapter });
     const client = await makeClient();

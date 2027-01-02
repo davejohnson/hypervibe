@@ -11,7 +11,7 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { databaseExportScript, databaseManifestScript, databaseRestoreScript, databaseTransferScript, storageCheckScript, storageTransferScript } from '../migration-transfer-gcp.js';
+import { databaseManifestScript, databaseTransferScript, storageCheckScript, storageTransferScript } from '../migration-transfer-gcp.js';
 import { createdJobBody } from './transfer-job-body.js';
 
 const baselinePath = path.join(path.dirname(fileURLToPath(import.meta.url)), 'migration-transfer-output.baseline.json');
@@ -22,7 +22,7 @@ afterEach(() => { vi.unstubAllGlobals(); });
 describe('hv_migrate keeps generating exactly what it did', () => {
   it('every existing transfer script and the existing database copy job are unchanged', async () => {
     const observed = {
-      scripts: Object.fromEntries(Object.entries({ databaseTransferScript, databaseExportScript, databaseRestoreScript, databaseManifestScript, storageTransferScript, storageCheckScript })
+      scripts: Object.fromEntries(Object.entries({ databaseTransferScript, databaseManifestScript, storageTransferScript, storageCheckScript })
         .map(([name, build]) => [name, digest(build())])),
       databaseCopyJob: await createdJobBody({ purpose: 'database', image: 'postgres:16-alpine', script: 'echo synthetic', env: { PGTZ: 'UTC' }, sourceSecrets: {},
         secretRefs: { DATABASE_URL: { secretId: 'hv-production-database-url', version: '3' } }, cloudSqlConnectionName: 'demo-project:us-central1:hv-production-db-a1b2c3', timeoutSeconds: 3600 }),

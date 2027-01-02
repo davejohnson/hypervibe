@@ -105,7 +105,9 @@ export function withDefaultDatabaseProvider(environment: unknown): unknown {
   if (!database || typeof database !== 'object' || Array.isArray(database)) return environment;
   if ((database as { provider?: unknown }).provider !== undefined) return environment;
   const host = hosting && typeof hosting === 'object' ? (hosting as { provider?: unknown }).provider : undefined;
-  const provider = typeof host === 'string' ? nativeDatabaseProvider(host) : undefined;
+  const provider = typeof host === 'string'
+    ? (nativeDatabaseProvider(host) ?? (host === 'railway' ? 'railway' : undefined))
+    : undefined;
   return provider ? { ...environment, database: { ...database, provider } } : environment;
 }
 

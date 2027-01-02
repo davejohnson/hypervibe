@@ -1,4 +1,5 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, beforeAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { registerImperativeFixtureProvider, unregisterImperativeFixtureProvider } from '../../test/imperative-fixture-provider.js';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -10,12 +11,15 @@ import { SpecStore } from '../../domain/spec/spec.store.js';
 import { registerCoreTools } from '../core.tools.js';
 import { registerHvDeployTools } from '../hv-deploy.tools.js';
 
+beforeAll(() => { registerImperativeFixtureProvider('fixture-imperative'); });
+afterAll(() => { unregisterImperativeFixtureProvider('fixture-imperative'); });
+
 // Synthetic lifecycle state through the real command registry and persisted apply
 // boundary. These checks validate guidance, not a live provider's backup support.
 const gap = 'A fresh isolated restore is not verified for the current source.';
 const prerequisite = { category: 'prerequisite' as const, provider: 'hypervibe', policy: 'hard' as const,
   reason: `Backup readiness is incomplete. ${gap}` };
-const connection = { category: 'connection' as const, provider: 'railway', policy: 'hard' as const,
+const connection = { category: 'connection' as const, provider: 'fixture-imperative', policy: 'hard' as const,
   reason: 'A verified Railway connection is required.' };
 let directory: string;
 beforeEach(() => {
@@ -31,11 +35,11 @@ afterEach(() => {
 
 function setup(blocked: EnvironmentPlan['blocked'], scope: EnvironmentPlan['scope'] = 'full') {
   const ctx = createCommandContext();
-  const project = ctx.repos.projects.create({ name: 'guidance-app', defaultPlatform: 'railway' });
+  const project = ctx.repos.projects.create({ name: 'guidance-app', defaultPlatform: 'fixture-imperative' });
   const environment = ctx.repos.environments.create({ projectId: project.id, name: 'staging' });
   const store = new SpecStore();
   store.replace(project, { version: 1, project: project.name,
-    environments: { staging: { hosting: { provider: 'railway' }, services: { web: {} }, email: { enabled: false } } } });
+    environments: { staging: { hosting: { provider: 'fixture-imperative' }, services: { web: {} }, email: { enabled: false } } } });
   const spec = store.get(project)!;
   const run = ctx.repos.runs.create({ projectId: project.id, environmentId: environment.id, type: 'plan',
     plan: { kind: 'hv_plan', scope, environmentName: 'staging', specRevision: spec.revision,
@@ -74,7 +78,7 @@ for (const command of ['hv_plan', 'hv_apply', 'hv_deploy']) {
         expect(result.agentInstruction?.action).toBe('stop_and_report');
         expect(result.agentInstruction?.message).not.toContain('missing connection');
       } else {
-        expect(details.connectionSetup.map((entry: { provider: string }) => entry.provider)).toEqual(['railway']);
+        expect(details.connectionSetup.map((entry: { provider: string }) => entry.provider)).toEqual(['fixture-imperative']);
         expect(result.hint).toContain('connectionSetup');
         expect(result.next).toContain('hv_connections');
       }

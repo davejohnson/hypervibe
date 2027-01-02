@@ -12,7 +12,7 @@ Cloud, AWS, and Azure:
 | `cron` | Predictable scheduled batch tasks | Billed only while each scheduled run executes (avoid `* * * * *` cold container boots when an on-demand worker drain is cheaper) |
 
 Existing specs that omit `mode` keep their current behavior with zero surprise
-changes. Never add Railway-specific worker modes or infrastructure.
+changes.
 
 ## Portable Postgres-first worker contract
 

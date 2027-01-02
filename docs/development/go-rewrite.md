@@ -71,9 +71,7 @@ requires editing both interfaces.
   registered catalog and test its contents for a given installation. Avoid
   copying optional integrations into Go or freezing their count in tests.
   A missing required extension must block the affected plan.
-- Railway is outside the Go rewrite. Keep Railway account checks and provider
-  operations in TypeScript. Preserve existing apps and data when switching
-  callers to Go.
+- Railway has been removed from Hypervibe and is outside the Go rewrite.
 
 ## Run the read-only candidate
 
@@ -775,8 +773,7 @@ the same result after TypeScript upgrades the database.
 Its [receipt cases](../../test/runtime/runs.mjs) use the
 shipping run repository to replay failed attempts, interruptions and retries.
 The [checkout check](../../test/runtime/project.mjs) compares
-both interfaces with the TypeScript readers on a current multi-cloud project
-and an [unchanged Railway fixture](../../src/application/__tests__/fixtures/legacy-railway-app-v0.1.50/spec.json).
+both interfaces with the TypeScript readers on a current multi-cloud project.
 With repository dependencies and the candidate built, run
 
 ```sh

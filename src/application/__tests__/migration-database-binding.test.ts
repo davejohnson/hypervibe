@@ -1,4 +1,5 @@
-import { describe, expect, it, vi } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { registerImperativeFixtureProvider, unregisterImperativeFixtureProvider } from '../../test/imperative-fixture-provider.js';
 import '../providers.js';
 import { migrationDatabaseBindingConflict, migrationDatabaseComponentBindingConflict } from '../migration-database-binding.js';
 import type { CommandContext } from '../context.js';
@@ -6,6 +7,9 @@ import type { Component } from '../../domain/entities/component.entity.js';
 import type { Environment } from '../../domain/entities/environment.entity.js';
 import type { Project } from '../../domain/entities/project.entity.js';
 import type { ProjectSpec } from '../../domain/spec/spec.schema.js';
+
+beforeAll(() => { registerImperativeFixtureProvider('fixture-imperative'); });
+afterAll(() => { unregisterImperativeFixtureProvider('fixture-imperative'); });
 
 const project = { id: 'project', name: 'fixture' } as Project;
 const azureId = '/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/Databases/providers/Microsoft.DBforPostgreSQL/flexibleServers/App';
@@ -22,7 +26,7 @@ function fixture(provider: string, scope: Record<string, string>, externalId = '
 
 describe('persisted migration database identity veto', () => {
   it.each([
-    ['railway', { projectId: 'railway-project', environmentId: 'railway-environment' }, 'service'],
+    ['fixture-imperative', { projectId: 'railway-project', environmentId: 'railway-environment' }, 'service'],
     ['cloudsql', { projectId: 'gcp-project' }, 'instance'],
     ['rds', { accountId: '123456789012', region: 'us-east-1' }, 'instance'],
     ['azure-postgres', { subscriptionId: '11111111-1111-1111-1111-111111111111', resourceGroup: 'Databases' }, azureId],
@@ -35,7 +39,7 @@ describe('persisted migration database identity veto', () => {
   });
 
   it.each([
-    ['railway', { projectId: 'project', environmentId: 'one' }, 'environmentId', 'two'],
+    ['fixture-imperative', { projectId: 'project', environmentId: 'one' }, 'environmentId', 'two'],
     ['cloudsql', { projectId: 'one' }, 'projectId', 'two'],
     ['rds', { accountId: '123456789012', region: 'us-east-1' }, 'region', 'us-west-2'],
   ] as const)('does not equate %s identifiers in different native scopes', (provider, scope, key, value) => {
@@ -91,7 +95,7 @@ describe('persisted migration database identity veto', () => {
   });
 
   it.each([null, [], 'never-print-secret'])('handles malformed provider scope without throwing or exposing it', providerScope => {
-    const f = fixture('railway', { projectId: 'one', environmentId: 'one' });
+    const f = fixture('fixture-imperative', { projectId: 'one', environmentId: 'one' });
     f.components[0]!.bindings.providerScope = providerScope;
     expect(f.check()).toMatch(/identities conflict/);
     expect(f.check()).not.toContain('never-print-secret');

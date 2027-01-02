@@ -4,7 +4,6 @@
  */
 
 // Hosting platforms
-import '../adapters/providers/railway/railway.adapter.js';
 import '../adapters/providers/gcp/cloudrun.adapter.js';
 import '../adapters/providers/gcp/recaptcha-connection.js';
 import '../adapters/providers/azure/azure-postgres.adapter.js';
@@ -29,8 +28,3 @@ import './devops-providers.js';
 
 // Secret manager providers
 import '../adapters/providers/secretmanagers/aws-secrets.adapter.js';
-
-import { registerProviderImport } from './import-provider.js';
-import { importRailwayProvider } from './provider-imports/railway.js';
-
-registerProviderImport('railway', importRailwayProvider);

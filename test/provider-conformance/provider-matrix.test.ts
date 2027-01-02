@@ -67,7 +67,6 @@ describe('provider conformance matrix', () => {
         expect.objectContaining({ id: 'integrations' }),
       ]),
       documentationDomains: expect.arrayContaining([
-        'docs.railway.com',
         'cloud.google.com',
         'docs.aws.amazon.com',
         'learn.microsoft.com',
@@ -103,7 +102,7 @@ describe('provider conformance matrix', () => {
     }
     expect(providerRegistry.supports('github', 'hosting')).toBe(false);
     expect(hostingProviderContracts.filter((entry) => entry.customDomains === 'managed').map((entry) => entry.provider))
-      .toEqual(['railway']);
+      .toEqual([]);
   });
 
   it('pins exact hosting workload-kind support to provider lifecycle metadata', () => {
@@ -116,33 +115,12 @@ describe('provider conformance matrix', () => {
     expect(Object.fromEntries(
       hostingProviderContracts.map((entry) => [entry.provider, entry.workloadKinds])
     )).toEqual({
-      railway: ['web', 'worker', 'cron'],
       cloudrun: [],
     });
   });
 
-  it('keeps one isolated DNS-only domain fixture for every hosting provider', () => {
-    const fixture = projectSpecSchema.parse(JSON.parse(readFileSync(
-      path.resolve('test/provider-conformance/domain-lifecycle.spec.json'),
-      'utf8'
-    )));
-    const environments = Object.values(fixture.environments);
-
-    expect(environments.map((environment) => environment.hosting.provider)).toEqual(
-      hostingProviderContracts.filter(entry => entry.status !== 'planned').map((contract) => contract.provider)
-    );
-    expect(new Set(environments.map((environment) => environment.domain)).size).toBe(environments.length);
-    for (const environment of environments) {
-      expect(environment.domain).toMatch(/\.domain-test\.hypervibe\.dev$/);
-      expect(environment.domainProxy).toBe(false);
-      expect(environment.services.web).toMatchObject({ public: true });
-    }
-  });
-
   it('declares and enforces non-native source ownership for every applicable hosting provider', () => {
-    const expectedPolicies = {
-      railway: 'disconnect',
-    } as const;
+    const expectedPolicies: Record<string, 'disconnect' | 'block' | undefined> = {};
 
     for (const contract of hostingProviderContracts.filter(entry => entry.status !== 'planned')) {
       const metadata = providerRegistry.getMetadata(contract.provider);
@@ -202,7 +180,6 @@ describe('provider conformance matrix', () => {
   });
 
   it('models Redis separately from PostgreSQL databases', () => {
-    expect(cacheProviderContracts.length).toBeGreaterThan(0);
     expect(cacheProviderContracts.every((entry) => entry.engine === 'redis')).toBe(true);
     expect(databaseProviderContracts.some((entry) => entry.engine === 'redis')).toBe(false);
     expect(cacheProviderContracts.map((entry) => entry.provider).sort())

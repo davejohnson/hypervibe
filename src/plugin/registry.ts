@@ -158,7 +158,8 @@ const pluginServiceExtensions = new Map<string, { extension: HypervibePluginServ
 const pluginCommands = new Map<string, { command: HypervibePluginCommand; pluginName: string; allowedProviders: ReadonlySet<string>; allowAppStoreSubmit: boolean }>();
 const loadFailures: PluginLoadFailure[] = [];
 
-const VALID_EXTENSION_HOSTING_PROVIDERS = new Set<PluginHostingProvider>(['cloudrun', 'aws', 'azure', 'railway']);
+const VALID_EXTENSION_HOSTING_PROVIDERS = new Set<PluginHostingProvider>(['cloudrun', 'aws', 'azure']);
+const RETIRED_EXTENSION_HOSTING_PROVIDERS = new Set<string>(['railway']);
 
 /**
  * Convert a plugin log-source option schema into an optional, default-free schema
@@ -388,10 +389,16 @@ export function registerPlugin(plugin: HypervibePlugin, options: RegisterPluginO
     if (!Array.isArray(ext.hostingProviders) || ext.hostingProviders.length === 0) {
       throw new Error(`Plugin "${name}" service extension "${ext.name}" must declare at least one hosting provider.`);
     }
+    const activeHostingProviders: PluginHostingProvider[] = [];
     for (const provider of ext.hostingProviders) {
-      if (!VALID_EXTENSION_HOSTING_PROVIDERS.has(provider)) {
+      if (VALID_EXTENSION_HOSTING_PROVIDERS.has(provider)) {
+        activeHostingProviders.push(provider);
+      } else if (!RETIRED_EXTENSION_HOSTING_PROVIDERS.has(String(provider))) {
         throw new Error(`Plugin "${name}" service extension "${ext.name}" declared unsupported hosting provider "${String(provider)}".`);
       }
+    }
+    if (activeHostingProviders.length === 0) {
+      throw new Error(`Plugin "${name}" service extension "${ext.name}" only declared retired hosting providers (${ext.hostingProviders.join(', ')}).`);
     }
     if (!(ext.configSchema instanceof z.ZodType)) {
       throw new Error(`Plugin "${name}" service extension "${ext.name}" configSchema must be a Zod schema created with the provided SDK.`);
@@ -861,7 +868,13 @@ export function registerPlugin(plugin: HypervibePlugin, options: RegisterPluginO
     pluginLogSources.set(logSource.name, { source: logSource, pluginName: name, allowedProviders });
   }
   for (const ext of serviceExtensions) {
-    pluginServiceExtensions.set(ext.name, { extension: ext, pluginName: name });
+    const activeHostingProviders = ext.hostingProviders.filter((provider) =>
+      VALID_EXTENSION_HOSTING_PROVIDERS.has(provider)
+    );
+    pluginServiceExtensions.set(ext.name, {
+      extension: { ...ext, hostingProviders: activeHostingProviders },
+      pluginName: name,
+    });
   }
   for (const command of commands) {
     pluginCommands.set(command.name, {

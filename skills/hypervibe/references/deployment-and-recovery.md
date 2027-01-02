@@ -52,19 +52,6 @@ Production can release independently when the project also has staging. Set
 If an installed workflow already requires staging, explain the effect of
 removing that requirement in the workflow pull request.
 
-For an existing Railway app linked to a GitHub branch, keep `strategy="branch"`
-and `trigger="native"` to retain the source for manual releases. To turn off
-automatic releases before a policy change lands, run `hv_plan` with
-`scope="pause-autodeploy"` from the published production branch, review its
-service targets and apply that plan. Check the switches in
-`hv_status.deploySource.autoDeployByService`. Each service should read
-`false` before merging the policy change. Railway may omit the trigger branch
-after a pause. Use the explicit switch result. An unknown value needs a fresh
-provider check. Re-enabling pushes or releasing manually requires Railway to
-confirm the branch again. Set `deploy.autoDeploy=false` in the environment's published
-spec to keep this policy. A later explicit `hv_deploy` releases the reviewed
-branch commit for that environment.
-
 ### Change a setting without releasing new code
 
 Save the value first, then apply it. Non-secret values go in the environment's
@@ -73,21 +60,6 @@ Save the value first, then apply it. Non-secret values go in the environment's
 
 - Google Cloud, AWS and Azure: the apply restarts the services on the image that
   is already running. It never releases new commits, and no deploy is needed.
-- Managed-CI environments (existing Railway branch deploys): the value is saved,
-  but running services keep the old one until the next deployment. `hv_status`
-  reports `restartRequired`. To activate it without new commits, run
-  `hv_deploy env=<env> redeployCurrent=true`. It redeploys the exact verified
-  image already running through the reviewed workflow, with no build and no new
-  commits. The run is labelled as a rollback in the CI provider because it uses
-  the same verified restore. Follow it with `hv_ci_status`, then `hv_health`.
-  Do not dispatch an older `commit_sha` through `hv_ci_trigger` for this: a
-  forward deploy is blocked whenever the spec changed after that commit.
-
-The existing Railway rollback workflow refuses the release already running. Do not push a commit, re-run a provider deployment or use
-a provider console to force a restart. If the deploy workflow needs a sync first,
-the tools say so: merge the pull request and run `hv_plan`/`hv_apply` again to
-update the applied deployment contract before dispatching (`redeployCurrent=true`
-restarts the existing image without updating that contract marker).
 
 ### Roll back application code
 
@@ -162,7 +134,7 @@ disabled. That scoped proposal changes only its selected backup program. To
 retire a managed program, declare backups disabled and review a backup-scoped
 removal; retained data and native snapshots remain untouched.
 
-When the owner also wants an old Railway archive deleted, retire its backup
+When the owner also wants an old retained archive deleted, retire its backup
 workflow first. Remove the bucket from desired storage and set
 `backups.retireArchive` on the disabled policy to its bound `name`, `provider`,
 `externalId`, `projectId` and `environmentId`. The ordinary environment plan
@@ -236,9 +208,9 @@ its own Hypervibe plan and apply instead.
 Check the source with `hv_status scope="domain-adoption"` for its existing DNS
 receipt. A source already forwarding through a Worker can adopt the unchanged
 CNAME while keeping its existing domainTarget and maintenance settings.
-When Railway already serves the hostname but Hypervibe has no binding, inspect
-the exact Railway web attachment and Cloudflare traffic record. Set the
-hostname, zone, proxy setting and observed record ID and value in the source
+When a source hosting environment already serves the hostname but Hypervibe has
+no binding, inspect the exact web attachment and Cloudflare traffic record. Set
+the hostname, zone, proxy setting and observed record ID and value in the source
 spec. Use a source plan with `scope="domain-adoption"` to review the attachment
 and DNS import. Apply each reviewed stage until that scope verifies the route.
 For a target protected by staging promotion, configure the original public URL
@@ -272,25 +244,25 @@ After an uncertain routing result, preserve the requested page/target and saved
 transition state. Follow Hypervibe's recovery result before selecting another
 target or page; do not clear bindings or retry through Cloudflare directly.
 
-To retire Railway after forwarding has been verified, set `edgeDomain` on
-the Google Cloud target with `hostname`, `service` and `fromEnvironment`.
+To retire the source host after forwarding has been verified, set `edgeDomain`
+on the Google Cloud target with `hostname`, `service` and `fromEnvironment`.
 Use the target's `hv_plan scope="domain-handoff"` and review each saved step.
 Hypervibe updates the existing proxied CNAME, verifies the Worker through the
-public hostname, releases the Railway attachment, and records the target as
+public hostname, releases the source host attachment, and records the target as
 owner. Verify that the target serves the hostname before retiring the source.
 
-If the target needs repair before you request the Railway release, remove
+If the target needs repair before you request the source host release, remove
 only its `edgeDomain` with `hv_spec`. Keep the source paused and forwarding.
 If a handoff apply already started, run the same target handoff plan. Review
-and apply each step. Hypervibe verifies the original Railway attachment and
-Worker and, if needed, restores the same proxied CNAME to Railway before
-cancelling the transfer. The Worker continues forwarding to the Google target
-throughout. Plan the target repair normally after cancellation.
+and apply each step. Hypervibe verifies the original source attachment and
+Worker and, if needed, restores the same proxied CNAME to the source host
+before cancelling the transfer. The Worker continues forwarding to the Google
+target throughout. Plan the target repair normally after cancellation.
 
-Once Railway release has been requested, keep the target's original
-`edgeDomain` and review the handoff plan again. After Railway confirms the
-attachment is gone, Hypervibe can verify the same native Google service,
-Worker and DNS, remove the obsolete Railway verification records and finish
+Once source host release has been requested, keep the target's original
+`edgeDomain` and review the handoff plan again. After the source host confirms
+the attachment is gone, Hypervibe can verify the same native Google service,
+Worker and DNS, remove the obsolete source verification records and finish
 transferring ownership even if the app is unhealthy. Use `hv_status` to check
 the app and the ordinary target infrastructure plan for repairs. Verify a
 healthy public response before retiring the source. An unknown attachment or
@@ -518,8 +490,6 @@ and apply the reviewed removal.
 
 ## Diagnose, inspect, and adopt
 
-Before retiring a Railway source after a Google Cloud move, use `hv_migrate retirementStatus=true` with the project, source and target names. For each finding, identify which removal it affects and which service or data the owner wants to preserve. Carry accepted losses into the removal review. Skip optional checks that only prove a discarded feature still works. A required tool check still governs its operation. Continue independent approved removals.
-
 If the requested deletion is unsupported and the owner chooses to do it by hand, give them the exact provider resource link, the button to use and what it deletes. Check the scope first, especially when a project contains several environments. Report completion after there is evidence of deletion.
 
 Use `hv_status`, `hv_health`, `hv_logs`, `hv_ci_status`, or the appropriate current
@@ -564,37 +534,6 @@ Separately authorized `hv_db_query` diagnostics can check session identity, but
 its managed connection path may require temporary access authorization. Report
 that evidence separately from application authentication. Database names and
 schemas are distinct. Do not rename either as a credential fix.
-
-Railway database operations do not create public TCP proxies. Existing reachable
-endpoints and cleanup of access recorded by earlier operations remain supported.
-Without a verified private connection or reachable endpoint, report the access
-limitation rather than opening a public port.
-
-If the user explicitly authorizes a private diagnostic connection, an operator
-may use Railway CLI in their own terminal. Check `railway connect --help` for
-`--ssh`, `--project` and `--environment`; older versions require an upgrade.
-The [official CLI v5.27.0 source](https://github.com/railwayapp/cli/blob/v5.27.0/src/commands/connect.rs)
-supports this scoped command without changing the linked project:
-
-```sh
-railway connect '<verified-service-name>' --project '<project-id>' --environment '<environment-id>' --ssh
-```
-
-Independently match the current service name to the exact bound service first:
-this command accepts a name, not a service ID. Always pass `--ssh`; bare
-`connect` may choose a public proxy. Forced SSH errors do not fall back to public
-access. Use the CLI's own authorized session and an already registered local SSH
-key. [First-time key registration](https://docs.railway.com/cli/ssh) is a separate
-access grant, requiring its own authorization. Exit the database client to close
-the local tunnel. No public endpoint is created.
-
-Do not run `--tunnel-only` through agent-captured output: it
-[prints passwords and connection URLs](https://docs.railway.com/cli/connect).
-Keep this operator terminal workflow separate from Hypervibe automation; do not
-collect CLI output, process arguments or connection strings as evidence. A tunnel
-or administrative SQL login does not verify application credentials, deployment
-provenance or operation. This exception authorizes no SQL mutations, credential
-rotation, deployment or other infrastructure changes.
 
 Hypervibe has paused runtime secret age reports and managed password rotation
 on Google Cloud, AWS and Azure. Earlier specs may contain `secretRotation` or
@@ -689,12 +628,6 @@ for a private temporary copy of the backup.
 Use `hv_migrate` to move an app's data and settings between environments; it
 needs no separate transfer-access preparation.
 
-- **Inspecting a private Railway PostgreSQL source:** Call `hv_migrate` with
-  `inspectSource=true` (requires pre-registered SSH identity and trusted host
-  keys) to review one query returning PostgreSQL version, user-table count, and
-  estimated live rows. Works with any destination name, even undeclared. If the
-  source spec already records `database.version`, `hv_migrate` uses it directly
-  without SSH inspection.
 - **Target support:** New destinations default to OpenTofu-managed Google Cloud.
   At `needs_setup_approval`, show the target/version changes and confirm with
   `confirmSetup`. Empty first releases ask for `confirmRelease`. Existing AWS
@@ -705,11 +638,9 @@ needs no separate transfer-access preparation.
   live-verified; say so before relying on them. Before asking approval to copy,
   disclose in plain words that while the copy job runs, source access is held in
   a temporary secret in the target GCP project (which the app there could read)
-  and deleted when the job ends. Fresh post-copy comparison (`verifyOnly`) of a
-  private Railway database is refused; the copy's own check is its proof. Copy
-  and verification read objects across providers and can incur transfer charges.
-  A prior file receipt without byte verification needs a reviewed refresh before
-  release or cutover.
+  and deleted when the job ends. Copy and verification read objects across
+  providers and can incur transfer charges. A prior file receipt without byte
+  verification needs a reviewed refresh before release or cutover.
 - **Data-only rehearsal / refresh:** Use `hv_migrate` with `from`, `to`, and
   `copyOnly="preview"` on an existing Google Cloud destination. Review database,
   buckets, replacement, temporary access, and costs, then pass `confirmCopyOnly`.
@@ -719,9 +650,10 @@ needs no separate transfer-access preparation.
   `needs_secret_import` and `needs_copy_approval` while the source keeps serving.
   Pass `refreshData=true` only after approval to replace a verified copy, and
   `verifyOnly=true` where supported to compare rows/checksums/files. For
-  SendGrid Inbound Parse, check whether the callback targets Railway directly
-  (keeping the source needed) or moves with the public hostname (include its
-  downtime in the maintenance window and re-verify delivery after cutover). At
+  SendGrid Inbound Parse, check whether the callback targets the source host
+  directly (keeping the source needed) or moves with the public hostname
+  (include its downtime in the maintenance window and re-verify delivery after
+  cutover). At
   `needs_cutover_approval`, show the steps and maintenance window, then continue
   with `cutover=true` and `confirmCutover=true`.
 

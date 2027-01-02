@@ -18,12 +18,18 @@ import * as publishedSetup from '../../../application/production-git.js';
 import { parseCommittedProjectSpecV1 } from '../../../application/hosted/committed-spec-inspection.js';
 import { createHash } from 'node:crypto';
 import { admitEngineCiRelease } from '../engine-ci-binding.js';
+import {
+  registerImperativeFixtureProvider,
+  unregisterImperativeFixtureProvider,
+} from '../../../test/imperative-fixture-provider.js';
+
 import type { Project } from '../../entities/project.entity.js';
 
 let directory: string;
 let originalCwd: string;
 
 beforeEach(() => {
+  registerImperativeFixtureProvider();
   originalCwd = process.cwd();
   vi.stubEnv('HYPERVIBE_DISABLE_REPO_SPEC', '0');
   SqliteAdapter.resetInstance();
@@ -32,6 +38,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  unregisterImperativeFixtureProvider();
   vi.restoreAllMocks();
   vi.unstubAllEnvs();
   process.chdir(originalCwd);
@@ -88,9 +95,9 @@ function legacySpecDocument(projectName: string): Record<string, unknown> {
     environments: {
       staging: {
         production: false,
-        hosting: { provider: 'railway' },
+        hosting: { provider: 'fixture-hosting' },
         database: {
-          provider: 'railway',
+          provider: 'fixture-hosting',
           engine: 'postgres',
           credentialAliases: ['STAGING_DATABASE_URL'],
           freshInitialization: true,
@@ -154,7 +161,7 @@ describe('curated retired spec field tolerance', () => {
     expect(file).not.toBeNull();
     expect(file!.spec.project).toBe('hls-legacy');
     expect(file!.spec.environments.staging.database).toEqual({
-      provider: 'railway',
+      provider: 'fixture-hosting',
       engine: 'postgres',
     });
     expect(file!.spec.environments.staging.backups).toEqual({ mode: 'daily' });
@@ -193,7 +200,7 @@ describe('curated retired spec field tolerance', () => {
     const inspected = store.getForInspection(project);
     expect(inspected).not.toBeNull();
     expect(inspected!.spec.environments.staging.database).toEqual({
-      provider: 'railway',
+      provider: 'fixture-hosting',
       engine: 'postgres',
     });
 
@@ -407,7 +414,7 @@ describe('curated retired spec field tolerance', () => {
     const published = await publishedSetup.readPublishedSetup(workDir);
     expect(published.spec?.project).toBe('published-legacy');
     expect(published.spec?.environments.staging.database).toEqual({
-      provider: 'railway',
+      provider: 'fixture-hosting',
       engine: 'postgres',
     });
   });

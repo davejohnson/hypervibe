@@ -3,6 +3,10 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  registerImperativeFixtureProvider,
+  unregisterImperativeFixtureProvider,
+} from '../../test/imperative-fixture-provider.js';
 import { SqliteAdapter } from '../../adapters/db/sqlite.adapter.js';
 import { CloudRunAdapter } from '../../adapters/providers/gcp/cloudrun.adapter.js';
 import * as hostingEnv from '../../domain/services/hosting-env.service.js';
@@ -20,9 +24,11 @@ beforeEach(() => {
   directory = mkdtempSync(path.join(tmpdir(), 'hv-migrate-empty-'));
   SqliteAdapter.resetInstance();
   SqliteAdapter.getInstance(path.join(directory, 'state.db')).migrate();
+  registerImperativeFixtureProvider('fixture-imperative');
   vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('Unexpected provider request'));
 });
 afterEach(() => {
+  unregisterImperativeFixtureProvider('fixture-imperative');
   vi.restoreAllMocks();
   SqliteAdapter.resetInstance();
   rmSync(directory, { recursive: true, force: true });
@@ -30,23 +36,23 @@ afterEach(() => {
 
 function fixture(provider: 'cloudrun' | 'aws' | 'azure' = 'cloudrun', bucket = false) {
   const ctx = createCommandContext();
-  const project = ctx.repos.projects.create({ name: 'empty-selection', defaultPlatform: 'railway' });
+  const project = ctx.repos.projects.create({ name: 'empty-selection', defaultPlatform: 'cloudrun' });
   const services = { web: { workloadKind: 'web' }, worker: { workloadKind: 'worker' } };
   for (const name of Object.keys(services)) ctx.repos.services.create({ projectId: project.id, name });
   ctx.repos.environments.create({ projectId: project.id, name: 'source', platformBindings: bucket ? {
-    storage: { files: { provider: 's3', externalId: 'source-files', instanceScope: { accountId: 'fixture', region: 'us-east-1' } } },
+    storage: { files: { provider: 'fixture-imperative', externalId: 'source-files', instanceScope: { projectId: 'fixture', environmentId: 'source' } } },
   } : {} });
   const target = ctx.repos.environments.create({ projectId: project.id, name: 'target', platformBindings: {
     engine: { kind: 'opentofu', storage: bucket ? ['files'] : [] },
   } });
   new SpecStore().replace(project, { version: 1, project: project.name, environments: {
-    source: { hosting: { provider: 'railway' }, services,
-      ...(bucket && { storage: { files: { provider: 's3', type: 'bucket', region: 'us-east-1', injectInto: [] } } }) },
+    source: { hosting: { provider: 'fixture-imperative' }, services,
+      ...(bucket && { storage: { files: { provider: 'fixture-imperative', type: 'bucket', region: 'us-east-1', injectInto: [] } } }) },
     target: { hosting: { provider, engine: 'opentofu' }, services,
       ...(bucket && { storage: { files: { provider: 'gcs', type: 'bucket', region: 'us-central1', injectInto: [] } } }) },
   } });
   const read = vi.spyOn(hostingEnv, 'readHostingEnvVars').mockResolvedValue({
-    success: true, provider: 'railway', variables: { PORT: '3000', DATABASE_URL: 'postgres://private.example/source' },
+    success: true, provider: 'cloudrun', variables: { PORT: '3000', DATABASE_URL: 'postgres://private.example/source' },
   });
   const adapter = new CloudRunAdapter();
   const token = vi.spyOn(adapter, 'engineAccessToken').mockResolvedValue('token');

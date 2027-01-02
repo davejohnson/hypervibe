@@ -21,15 +21,3 @@ export function s3StorageRuntimeEnv(credentials: StorageCredentials): Record<str
     AWS_S3_URL_STYLE: credentials.urlStyle,
   };
 }
-
-export function railwayStorageRuntimeEnv(name: string, urlStyle: StorageCredentials['urlStyle']): Record<string, string> {
-  const ref = (key: string) => `\${{${name}.${key}}}`;
-  return {
-    AWS_ENDPOINT_URL: ref('ENDPOINT'),
-    AWS_ACCESS_KEY_ID: ref('ACCESS_KEY_ID'),
-    AWS_SECRET_ACCESS_KEY: ref('SECRET_ACCESS_KEY'),
-    AWS_S3_BUCKET_NAME: ref('BUCKET'),
-    AWS_DEFAULT_REGION: ref('REGION'),
-    AWS_S3_URL_STYLE: urlStyle,
-  };
-}

@@ -151,13 +151,6 @@ function storageIdentityMatches(binding: StorageBinding, item: NonNullable<Obser
     && scopesMatch(binding.instanceScope, item.instanceScope);
 }
 
-function selectedArchive(spec: EnvironmentSpec, name: string, binding: StorageBinding): boolean {
-  const selected = spec.backups?.mode === 'disabled' && spec.backups.retireArchive;
-  return Boolean(selected && selected.name === name && selected.provider === binding.provider && selected.externalId === binding.externalId
-    && scopesMatch(binding.instanceScope, { projectId: selected.projectId, environmentId: selected.environmentId })
-    && binding.purpose === 'backup' && binding.services.length === 0);
-}
-
 function exactRecoveredStorage(
   live: NonNullable<ObservedState['storage']>,
   recovery: StorageCreateRecovery,
@@ -612,13 +605,7 @@ export function planStorage(params: {
   for (const [name, binding] of Object.entries(bindings)) {
     if (desired[name]) continue;
     if (recoveries.parsed[name]) continue;
-    const retiringArchive = selectedArchive(params.environmentSpec, name, binding);
-    if (retiringArchive && (!params.observed || !storageObservationKnown(params.observed, binding.provider)
-      || live.filter(item => storageIdentityMatches(binding, item)).length !== 1)) {
-      warnings.push(`The selected archive "${name}" could not be identified in its exact provider environment. Re-observe it before deletion.`);
-      continue;
-    }
-    if (binding.purpose === 'backup' && !retiringArchive) {
+    if (binding.purpose === 'backup') {
       if (params.environmentSpec.storage?.[name]?.purpose === 'backup') continue;
       const reason = params.environmentSpec.backups?.mode === 'daily'
         ? 'it is not selected by the current backup policy'
@@ -661,12 +648,9 @@ export function planStorage(params: {
     actions.push(action({
       id: `storage:${name}:destroy`, type: 'destroy', name, provider: binding.provider,
       operation: STORAGE_OPERATIONS.destroy, verified: Boolean(observed), requiresConfirm: true,
-      reason: retiringArchive
-        ? `Permanently remove historical backup archive "${name}" and all its recovery files from Railway environment ${binding.instanceScope!.environmentId}. The owner selected this archive for deletion.`
-        : `Storage "${name}" was removed from the spec; deleting it loses all stored objects`,
+      reason: `Storage "${name}" was removed from the spec; deleting it loses all stored objects`,
       dependsOn: binding.services.map((serviceName) => `storage:${name}:unwiring:${serviceName}`),
       metadata: {
-        ...(retiringArchive ? { retireArchive: true } : {}),
         externalId: binding.externalId,
         instanceScope: binding.instanceScope ?? null,
         region: binding.region,
@@ -1141,10 +1125,7 @@ export async function applyStorageAction(params: {
               ? !desired
                 && binding?.provider === params.action.resource.provider
                 && params.action.metadata?.externalId === binding.externalId
-                && (binding.purpose === 'backup' || params.action.metadata?.retireArchive === true
-                  ? params.action.metadata?.retireArchive === true && params.action.requiresConfirm === true
-                    && params.action.verified === true && selectedArchive(params.environmentSpec, name, binding)
-                  : true)
+                && binding.purpose !== 'backup'
                 && plannedInstanceScopeMatches
               : false
     );

@@ -29,8 +29,8 @@ Terraform, cloud CLIs or Docker. The current npm installation requires Node.js
 and npm. GCP selects the managed engine automatically; do not offer an engine
 choice. Keep installation and live-verification limits explicit.
 
-Focus new cloud work on GCP, AWS and Azure. Preserve Railway for existing apps.
-New infrastructure uses the managed engine. Removing obsolete implementation or
+Focus all cloud work on GCP, AWS and Azure through the managed OpenTofu engine.
+Railway support has been removed. Removing obsolete implementation or
 documentation does not authorize moving existing apps or discarding state or data.
 
 Choose the smallest complete journey before expanding the feature list: inspect
@@ -387,10 +387,10 @@ never widen a sending key to satisfy management or diagnostic checks.
 
 ## DG-132
 
-The one GitHub key a person still creates is the `read:packages` key an app
-hosted on Railway needs to pull its private image. Offer it only for such a
-host, with a pre-filled creation URL carrying its known description and
-permission, plus regression coverage. A generic token-settings page is not
+The one GitHub key a person still creates is the `read:packages` key a host
+with `requiresGitHubPackagePull` needs to pull its private image. Offer it only
+for such a host, with a pre-filled creation URL carrying its known description
+and permission, plus regression coverage. A generic token-settings page is not
 sufficient guidance.
 
 ## DG-133

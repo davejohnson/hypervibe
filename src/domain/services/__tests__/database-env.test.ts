@@ -28,7 +28,6 @@ describe('database runtime projection registry', () => {
     expect(providers).toEqual([
       'azure-postgres',
       'cloudsql',
-      'railway',
       'rds',
     ]);
     for (const provider of providers) {
@@ -60,22 +59,6 @@ describe('database runtime projection registry', () => {
       });
       expect(env.DATABASE_SSL, provider).toBeUndefined();
     }
-  });
-
-  it('keeps Railway legacy plugin references inside Railway runtime projection', () => {
-    const projection = buildDatabaseEnvVarsFromComponent(component('railway', {
-      pluginName: 'primary-postgres',
-      connectionUrl: '${{primary-postgres.DATABASE_URL}}',
-      username: 'ignored-for-legacy-reference',
-    }));
-
-    expect(projection).toEqual({
-      envVars: {
-        DATABASE_URL: '${{primary-postgres.DATABASE_URL}}',
-        DIRECT_URL: '${{primary-postgres.DATABASE_PRIVATE_URL}}',
-      },
-      connectionUrl: '${{primary-postgres.DATABASE_URL}}',
-    });
   });
 });
 

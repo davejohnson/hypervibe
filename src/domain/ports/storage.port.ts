@@ -61,7 +61,7 @@ export interface StorageObjectClient {
 
 /**
  * Opaque, non-secret provider coordinates required to address one storage
- * instance. Adapters own the field names (for example Railway project and
+ * instance. Adapters own the field names (for example project and
  * environment ids, or a cloud account/project plus region).
  */
 export type StorageContext = Record<string, string>;

@@ -1,5 +1,5 @@
-import { describe, expect, it } from 'vitest';
-import '../../adapters/providers/railway/railway.adapter.js';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { registerImperativeFixtureProvider, unregisterImperativeFixtureProvider } from '../../test/imperative-fixture-provider.js';
 import type { PlanAction, PlanActionType, PlanResourceKind } from '../../domain/plan/plan.types.js';
 import { HOSTING_ENVIRONMENT_ENSURE_OPERATION } from '../../domain/plan/plan.service.js';
 import { planRunDocumentSchema } from '../../domain/plan/converge.executor.js';
@@ -35,6 +35,9 @@ import {
   type PlanMutationCapability,
 } from '../../domain/plan/action-authority.js';
 
+beforeAll(() => { registerImperativeFixtureProvider('fixture-imperative'); });
+afterAll(() => { unregisterImperativeFixtureProvider('fixture-imperative'); });
+
 function action(params: {
   id?: string;
   type?: PlanActionType;
@@ -53,7 +56,7 @@ function action(params: {
     resource: {
       kind: params.kind ?? 'service',
       name: params.name ?? 'web',
-      provider: params.provider ?? 'railway',
+      provider: params.provider ?? 'fixture-imperative',
     },
     verified: true,
     reason: 'contract fixture',
@@ -131,7 +134,7 @@ const authorized: AuthorizedCase[] = [
       operation: GITHUB_ACTIONS_ROLLBACK_OPERATION,
       metadata: {
         repository: 'owner/repo',
-        workflow: '.github/workflows/deploy-railway-production.yml',
+        workflow: '.github/workflows/deploy-fixture-imperative-production.yml',
         ref: 'main',
         targetSha: 'a'.repeat(40),
         targetArtifactId: 17,
@@ -153,7 +156,7 @@ const authorized: AuthorizedCase[] = [
       metadata: {
         repository: 'owner/repo',
         environmentName: 'production',
-        workflow: '.github/workflows/deploy-railway-production.yml',
+        workflow: '.github/workflows/deploy-fixture-imperative-production.yml',
         ref: 'main',
         targetSha: 'a'.repeat(40),
       },
@@ -303,7 +306,7 @@ const authorized: AuthorizedCase[] = [
           : 'update',
       kind: 'storage',
       name: 'documents',
-      provider: 'railway',
+      provider: 'fixture-imperative',
       operation,
       billable: operation === STORAGE_OPERATIONS.ensure,
       dataBearing: operation === STORAGE_OPERATIONS.destroy,
@@ -321,7 +324,7 @@ const authorized: AuthorizedCase[] = [
           ? {
               instanceScope: { projectId: 'railway-project', environmentId: 'railway-environment' },
               storageCreateRecovery: {
-                provider: 'railway', operation: 'create', resourceName: 'documents',
+                provider: 'fixture-imperative', operation: 'create', resourceName: 'documents',
                 providerScope: { projectId: 'railway-project', environmentId: 'railway-environment' },
                 state: 'unresolved',
               },
@@ -333,7 +336,7 @@ const authorized: AuthorizedCase[] = [
               region: 'sjc',
               instanceScope: { projectId: 'railway-project', environmentId: 'railway-environment' },
               storageCreateRecovery: {
-                provider: 'railway', operation: 'create', resourceName: 'documents',
+                provider: 'fixture-imperative', operation: 'create', resourceName: 'documents',
                 providerScope: { projectId: 'railway-project', environmentId: 'railway-environment' },
                 state: 'identified', externalId: 'bucket-1', returnedName: 'documents',
               },
@@ -522,7 +525,7 @@ const authorized: AuthorizedCase[] = [
   {
     label: 'database provision',
     capability: 'database.provision',
-    action: action({ id: 'database:railway', type: 'create', kind: 'database', name: 'postgres', billable: true }),
+    action: action({ id: 'database:fixture-imperative', type: 'create', kind: 'database', name: 'postgres', billable: true }),
   },
   {
     label: 'database availability configure',
@@ -567,7 +570,7 @@ const authorized: AuthorizedCase[] = [
     label: 'database seed',
     capability: 'database.seed',
     action: action({
-      id: 'database:railway:seed',
+      id: 'database:fixture-imperative:seed',
       type: 'update',
       kind: 'database',
       name: 'seed',
@@ -579,7 +582,7 @@ const authorized: AuthorizedCase[] = [
     label: 'database destroy',
     capability: 'database.destroy',
     action: action({
-      id: 'database:railway:destroy', type: 'destroy', kind: 'database', name: 'postgres',
+      id: 'database:fixture-imperative:destroy', type: 'destroy', kind: 'database', name: 'postgres',
       dataBearing: true, requiresConfirm: true,
       metadata: {
         externalId: 'database-1',
@@ -649,7 +652,7 @@ const authorized: AuthorizedCase[] = [
       requiresConfirm: true,
       metadata: {
         cleanupBoundary: 'services',
-        previousProvider: 'railway',
+        previousProvider: 'fixture-imperative',
         serviceId: 'service-1',
         externalId: 'service-1',
         deleteScope: 'project',
@@ -666,7 +669,7 @@ const authorized: AuthorizedCase[] = [
       kind: 'environment',
       name: 'production',
       operation: 'previousHostingDestroy',
-      metadata: { cleanupBoundary: 'environment', previousProvider: 'railway', projectId: 'project-1', environmentId: 'environment-1' },
+      metadata: { cleanupBoundary: 'environment', previousProvider: 'fixture-imperative', projectId: 'project-1', environmentId: 'environment-1' },
     }),
   },
   {
@@ -747,7 +750,7 @@ const authorized: AuthorizedCase[] = [
       id: 'email:runtime',
       kind: 'email',
       name: 'production',
-      provider: 'railway',
+      provider: 'fixture-imperative',
       operation: 'emailRuntimeSync',
       metadata: { services: ['web'] },
     }),
@@ -817,7 +820,7 @@ const authorized: AuthorizedCase[] = [
   {
     label: 'hosting project ensure',
     capability: 'hosting.project.ensure',
-    action: action({ id: 'project:railway', type: 'create', kind: 'project', name: 'production' }),
+    action: action({ id: 'project:fixture-imperative', type: 'create', kind: 'project', name: 'production' }),
   },
   {
     label: 'hosting service converge',

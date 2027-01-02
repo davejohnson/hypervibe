@@ -1,7 +1,11 @@
-import { describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import '../../../application/providers.js';
 import { projectSpecSchema } from '../../spec/spec.schema.js';
 import { providerRegistry } from '../../registry/provider.registry.js';
+import {
+  registerImperativeFixtureProvider,
+  unregisterImperativeFixtureProvider,
+} from '../../../test/imperative-fixture-provider.js';
 import {
   firstProviderSpecValidationFailure,
   introducedProviderSpecValidationFailure,
@@ -10,9 +14,16 @@ import {
 
 // Synthetic metadata exercises the generic workload validator independently of clouds.
 const hostingFixture = providerRegistry.get('cloudrun')!;
-providerRegistry.register({ ...hostingFixture, metadata: { ...hostingFixture.metadata, name: 'fixture-web-hosting',
-  lifecycle: { hosting: { workloadKinds: ['web'], customDomains: 'unsupported', teardownBoundary: 'services' } },
-  maturity: { lifecycle: { hosting: { status: 'ready-for-live' } } } } });
+beforeAll(() => {
+  registerImperativeFixtureProvider('fixture-hosting');
+  providerRegistry.register({ ...hostingFixture, metadata: { ...hostingFixture.metadata, name: 'fixture-web-hosting',
+    lifecycle: { hosting: { workloadKinds: ['web'], customDomains: 'unsupported', teardownBoundary: 'services' } },
+    maturity: { lifecycle: { hosting: { status: 'ready-for-live' } } } } });
+});
+afterAll(() => {
+  unregisterImperativeFixtureProvider('fixture-hosting');
+  providerRegistry.unregister('fixture-web-hosting');
+});
 
 function spec(hosting: string, database?: string, cache?: string) {
   return projectSpecSchema.parse({
@@ -35,13 +46,13 @@ function storageSpec(provider: string) {
     project: 'provider-storage-contract',
     environments: {
       staging: {
-        hosting: { provider: 'railway' },
+        hosting: { provider: 'fixture-hosting' },
         services: {},
         storage: {
           uploads: {
             provider,
             type: 'bucket',
-            region: provider === 'railway' ? 'iad' : 'us-east-1',
+            region: 'us-east-1',
             injectInto: [],
           },
         },
@@ -61,8 +72,8 @@ function infrastructureSpec(params: { hosting: string; queues?: boolean }) {
           api: { workloadKind: 'web', public: true },
           fallback: { workloadKind: 'web', public: true },
         },
-        ...(params.queues && params.hosting === 'railway'
-          ? { database: { provider: 'railway' } }
+        ...(params.queues && params.hosting === 'fixture-hosting'
+          ? { database: { provider: 'fixture-hosting' } }
           : {}),
         ...(params.queues ? { queues: { jobs: {} } } : {}),
       },
@@ -94,7 +105,7 @@ describe('validateProjectSpecProviders', () => {
   it('rejects spec writes only for environments the write changes', () => {
     const write = (environments: Record<string, unknown>) =>
       projectSpecSchema.parse({ version: 1, project: 'provider-contract', environments });
-    const production = { hosting: { provider: 'railway' }, services: {} };
+    const production = { hosting: { provider: 'fixture-hosting' }, services: {} };
     const aws = { hosting: { provider: 'not-a-provider' }, services: {} };
     const previous = write({ production, aws });
     const editProduction = write({ production: { ...production, domain: 'app.example.com' }, aws });
@@ -107,27 +118,27 @@ describe('validateProjectSpecProviders', () => {
   });
   it('scopes validation to the requested environment so another environment cannot block it', () => {
     const candidate = projectSpecSchema.parse({ version: 1, project: 'provider-contract', environments: {
-      production: { hosting: { provider: 'railway' }, services: {} },
+      production: { hosting: { provider: 'fixture-hosting' }, services: {} },
       aws: { hosting: { provider: 'not-a-provider' }, services: {} },
     } });
     expect(firstProviderSpecValidationFailure(candidate)).toMatchObject({ details: { path: 'environments.aws.hosting.provider' } });
     expect(firstProviderSpecValidationFailure(candidate, 'production')).toBeUndefined();
     expect(firstProviderSpecValidationFailure(candidate, 'aws')).toMatchObject({ details: { path: 'environments.aws.hosting.provider' } });
   });
-  it('keeps Railway volume lifecycle available while cloud provisioning awaits the engine', () => {
-    expect(providerRegistry.namesFor('hosting').filter(name => name !== 'fixture-web-hosting')).toEqual(['railway']);
-    const candidate = workloadSpec('railway', 'web');
+  it('validates retain-only volume lifecycle through hosting metadata', () => {
+    expect(providerRegistry.namesFor('hosting').filter(name => name !== 'fixture-web-hosting')).toEqual(['fixture-hosting']);
+    const candidate = workloadSpec('fixture-hosting', 'web');
     candidate.environments.staging.services.processor.volume = { mountPath: '/data' };
     expect(firstProviderSpecValidationFailure(candidate)).toBeUndefined();
   });
 
-  it('accepts Railway primary and derived lifecycle adapters', () => {
-    expect(validateProjectSpecProviders(spec('railway', 'railway', 'railway'))).toEqual([]);
+  it('accepts primary and derived lifecycle adapters', () => {
+    expect(validateProjectSpecProviders(spec('fixture-hosting', 'fixture-hosting', 'fixture-hosting'))).toEqual([]);
   });
 
-  it('accepts all retained Railway workload kinds', () => {
+  it('accepts all declared workload kinds', () => {
     for (const kind of ['web', 'worker', 'cron'] as const) {
-      expect(validateProjectSpecProviders(workloadSpec('railway', kind))).toEqual([]);
+      expect(validateProjectSpecProviders(workloadSpec('fixture-hosting', kind))).toEqual([]);
     }
   });
 
@@ -157,19 +168,19 @@ describe('validateProjectSpecProviders', () => {
         capability: 'cache',
       }),
     ]);
-    expect(issues[0].available).toContain('railway');
-    expect(issues[1].available).toContain('railway');
-    expect(issues[2].available).toContain('railway');
+    expect(issues[0].available).toContain('fixture-hosting');
+    expect(issues[1].available).toContain('fixture-hosting');
+    expect(issues[2].available).toContain('fixture-hosting');
   });
 
-  it('enforces Railway datastore hosting boundaries', () => {
+  it('enforces datastore hosting boundaries', () => {
     for (const capability of ['database', 'cache'] as const) {
-      const candidate = capability === 'database' ? spec('fixture-web-hosting', 'railway') : spec('fixture-web-hosting', undefined, 'railway');
+      const candidate = capability === 'database' ? spec('fixture-web-hosting', 'fixture-hosting') : spec('fixture-web-hosting', undefined, 'fixture-hosting');
       expect(validateProjectSpecProviders(candidate)).toContainEqual(expect.objectContaining({
-        field: capability + '.provider', provider: 'railway', capability, incompatibleHostingProvider: 'fixture-web-hosting', available: ['railway'],
+        field: capability + '.provider', provider: 'fixture-hosting', capability, incompatibleHostingProvider: 'fixture-web-hosting', available: ['fixture-hosting'],
       }));
     }
-    expect(validateProjectSpecProviders(spec('railway', 'railway', 'railway'))).toEqual([]);
+    expect(validateProjectSpecProviders(spec('fixture-hosting', 'fixture-hosting', 'fixture-hosting'))).toEqual([]);
   });
 
   it('validates storage provider lifecycle maturity', () => {
@@ -185,7 +196,7 @@ describe('validateProjectSpecProviders', () => {
 
   it('validates queue lifecycle through hosting-provider metadata', () => {
     expect(validateProjectSpecProviders(infrastructureSpec({ hosting: 'cloudrun', queues: true }))).toEqual([]);
-    expect(validateProjectSpecProviders(infrastructureSpec({ hosting: 'railway', queues: true }))).toEqual([]);
+    expect(validateProjectSpecProviders(infrastructureSpec({ hosting: 'fixture-hosting', queues: true }))).toEqual([]);
   });
 
   it('enforces application-managed PostgreSQL queue constraints through lifecycle metadata', () => {
@@ -194,7 +205,7 @@ describe('validateProjectSpecProviders', () => {
       project: 'postgres-queue-without-database',
       environments: {
         staging: {
-          hosting: { provider: 'railway' },
+          hosting: { provider: 'fixture-hosting' },
           services: {},
           queues: { jobs: {} },
         },
@@ -213,8 +224,8 @@ describe('validateProjectSpecProviders', () => {
       project: 'postgres-queue-ack-deadline',
       environments: {
         staging: {
-          hosting: { provider: 'railway' },
-          database: { provider: 'railway' },
+          hosting: { provider: 'fixture-hosting' },
+          database: { provider: 'fixture-hosting' },
           services: {},
           queues: { jobs: { ackDeadlineSeconds: 120 } },
         },

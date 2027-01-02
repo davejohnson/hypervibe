@@ -11,7 +11,6 @@ const profiles = {
   'aws-collaboration': { file: 'collaboration-engine.live.test.ts', selector: 'HYPERVIBE_LIVE_COLLABORATION' },
   'azure-collaboration': { file: 'collaboration-engine.live.test.ts', selector: 'HYPERVIBE_LIVE_COLLABORATION' },
   'verify-existing': { file: 'engine-environment.live.test.ts', selector: 'HYPERVIBE_LIVE_ENGINE_ENVIRONMENT' },
-  railway: { file: 'provider-managed-workflow.live.test.ts', selector: 'HYPERVIBE_LIVE_MANAGED_HOSTING' },
 };
 const id = process.env.HYPERVIBE_LIVE_PROFILE?.trim();
 const profile = id && profiles[id];
@@ -46,7 +45,7 @@ if (id === 'cloud-journey') {
     process.exitCode = 1;
   }
 } else if (!profile) {
-  process.stderr.write('Select HYPERVIBE_LIVE_PROFILE=cloud-journey, gcp-engine, gcp-environment, aws-engine, azure-engine, gcp-collaboration, aws-collaboration, azure-collaboration, verify-existing or railway. Cloud SQL recovery has no live profile; it cannot count as a pass.\n');
+  process.stderr.write('Select HYPERVIBE_LIVE_PROFILE=cloud-journey, gcp-engine, gcp-environment, aws-engine, azure-engine, gcp-collaboration, aws-collaboration, azure-collaboration, or verify-existing. Cloud SQL recovery has no live profile; it cannot count as a pass.\n');
   process.exitCode = 1;
 } else {
   const env = { ...process.env, [profile.selector]: id };

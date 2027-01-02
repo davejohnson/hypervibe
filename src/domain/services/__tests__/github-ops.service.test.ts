@@ -1,11 +1,11 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, beforeAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { registerImperativeFixtureProvider, unregisterImperativeFixtureProvider } from '../../../test/imperative-fixture-provider.js';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import { execFileSync } from 'node:child_process';
 import { parseDocument } from 'yaml';
 import { initializeDatabase, SqliteAdapter } from '../../../adapters/db/sqlite.adapter.js';
-import '../../../adapters/providers/railway/railway.adapter.js';
 import '../../../adapters/providers/gcp/cloudrun.adapter.js';
 import { ProjectRepository } from '../../../adapters/db/repositories/project.repository.js';
 import { EnvironmentRepository } from '../../../adapters/db/repositories/environment.repository.js';
@@ -31,6 +31,9 @@ import {
   installReleaseEvidenceValidator,
   releaseEvidenceValidatorRequire,
 } from './managed-ci-workflow.test-utils.js';
+
+beforeAll(() => { registerImperativeFixtureProvider('fixture-imperative'); });
+afterAll(() => { unregisterImperativeFixtureProvider('fixture-imperative'); });
 
 const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor as new (
   ...args: string[]
@@ -103,14 +106,14 @@ describe('github tools', () => {
   });
 
   it('carries API policy from the spec into a pre-mutation gate and its reviewed workflow lock', async () => {
-    const project = new ProjectRepository().create({ name: 'api-release', defaultPlatform: 'railway', gitRemoteUrl: 'https://github.com/acme/api-release.git' });
+    const project = new ProjectRepository().create({ name: 'api-release', defaultPlatform: 'fixture-imperative', gitRemoteUrl: 'https://github.com/acme/api-release.git' });
     new EnvironmentRepository().create({ projectId: project.id, name: 'staging', platformBindings: {
-      provider: 'railway', projectId: 'project', environmentId: 'staging',
+      provider: 'fixture-imperative', projectId: 'project', environmentId: 'staging',
       services: { api: { serviceId: 'api' }, web: { serviceId: 'web' }, worker: { serviceId: 'worker', workloadKind: 'worker' } },
     } });
     const spec = projectSpecSchema.parse({ version: 1, project: project.name, gitRemoteUrl: project.gitRemoteUrl,
       runtime: { kind: 'node', version: '24' }, environments: { staging: {
-        hosting: { provider: 'railway' }, services: { api: {}, web: {}, worker: { workloadKind: 'worker' } },
+        hosting: { provider: 'fixture-imperative' }, services: { api: {}, web: {}, worker: { workloadKind: 'worker' } },
         deploy: { strategy: 'branch', trigger: 'ci' },
         api: { service: 'api', versions: { v1: { path: '/v1', contract: 'api/v1.json' } }, compatibility: { command: 'node check.cjs' } },
       } } });
@@ -118,11 +121,11 @@ describe('github tools', () => {
     const { targets, migrationFor } = resolveBranchDeployTargets(project);
     const migration = migrationFor(targets[0]!);
     expect(targets[0].api).toEqual(spec.environments.staging.api);
-    const workflow = buildBranchDeployWorkflow('railway', targets[0], migration);
+    const workflow = buildBranchDeployWorkflow('fixture-imperative', targets[0], migration);
     const doc = parseDocument(workflow.content); expect(doc.errors).toEqual([]);
     const steps = doc.toJS().jobs.deploy.steps as Array<{ name?: string }>;
     const names = steps.map(step => step.name);
-    expect(names.indexOf('Verify API compatibility before deployment')).toBeLessThan(names.indexOf('Deploy image to Railway'));
+    expect(names.indexOf('Verify API compatibility before deployment')).toBeLessThan(names.indexOf('Deploy image to Fixture Hosting'));
     expect(names.indexOf('Write server release evidence')).toBeLessThan(names.indexOf('Bind API compatibility evidence to server release'));
     const executable = extractGitHubScript(workflow.content, 'Resolve previous API release');
     const runtimeFile = path.join(tempDir, 'api-runtime.cjs');
@@ -138,19 +141,19 @@ describe('github tools', () => {
       { repo: { owner: 'acme', repo: 'api-release' }, runId: 1 }, { setOutput: (key: string, value: unknown) => { outputs[key] = value; } },
     );
     expect(outputs.has_baseline).toBe('false');
-    const input = { provider: 'railway', target: targets[0], migration };
+    const input = { provider: 'fixture-imperative', target: targets[0], migration };
     expect(githubActionsWorkflowInputHash(input)).not.toBe(githubActionsWorkflowInputHash({ ...input, target: { ...targets[0], api: undefined } }));
     expect(githubActionsServerProgramFingerprint(input)).toBe(githubActionsServerProgramFingerprint({ ...input, target: { ...targets[0], api: undefined } }));
   });
 
   it.each(['omitted', 'daily', 'disabled'] as const)(
     'executes reviewed migrations and Railway web, worker and cron deployment with %s backups', async backupMode => {
-    const project = new ProjectRepository().create({ name: 'multi-service', defaultPlatform: 'railway' });
+    const project = new ProjectRepository().create({ name: 'multi-service', defaultPlatform: 'fixture-imperative' });
     new EnvironmentRepository().create({
       projectId: project.id,
       name: 'staging',
       platformBindings: {
-        provider: 'railway',
+        provider: 'fixture-imperative',
         projectId: 'rail-project',
         environmentId: 'rail-staging',
         services: {
@@ -167,7 +170,7 @@ describe('github tools', () => {
       environments: {
         staging: {
           production: false,
-          hosting: { provider: 'railway' },
+          hosting: { provider: 'fixture-imperative' },
           deploy: { strategy: 'branch', trigger: 'ci', branch: 'main' },
           migrations: { mode: 'tool', runInDeploy: true, command: 'node migrate.cjs' },
           ...(backupMode === 'omitted' ? {} : { backups: backupMode === 'daily'
@@ -192,14 +195,14 @@ describe('github tools', () => {
     // release prerequisite. Compare complete generated programs, then execute
     // their migration and provider steps below without backup files or helpers.
     const legacyTarget = { ...target, ...(backupMode === 'omitted' ? {} : {
-      backupPolicy: { mode: backupMode, credentialNames: ['RAILWAY_API_TOKEN'] },
+      backupPolicy: { mode: backupMode, credentialNames: ['FIXTURE_API_TOKEN'] },
     }) };
-    const workflow = buildBranchDeployWorkflow('railway', legacyTarget, migration);
+    const workflow = buildBranchDeployWorkflow('fixture-imperative', legacyTarget, migration);
     const unmanaged = structuredClone(spec);
     delete unmanaged.environments.staging.backups;
     new SpecStore().replace(project, unmanaged);
     const baseline = resolveBranchDeployTargets(project);
-    expect(workflow).toEqual(buildBranchDeployWorkflow('railway', baseline.targets[0]!, baseline.migrationFor(baseline.targets[0]!)));
+    expect(workflow).toEqual(buildBranchDeployWorkflow('fixture-imperative', baseline.targets[0]!, baseline.migrationFor(baseline.targets[0]!)));
     for (const file of [{ path: workflow.path, content: workflow.content }, ...(workflow.companionFiles ?? [])]
       .filter((candidate) => /\.ya?ml$/.test(candidate.path))) {
       const document = parseDocument(file.content, { uniqueKeys: true });
@@ -216,7 +219,7 @@ describe('github tools', () => {
       'Verify reviewed release target',
       'Deployment safety gate: verify Hypervibe reconciliation',
       'Run migrations',
-      'Deploy image to Railway',
+      'Deploy image to Fixture Hosting',
       'Write server release evidence',
     ]) {
       expect(generatedStepNames.filter((name) => name === stepName), `${stepName} must appear once`)
@@ -275,7 +278,7 @@ describe('github tools', () => {
         env: {
           HYPERVIBE_RELEASE_VALIDATOR_PATH: validator.validatorPath,
           HYPERVIBE_RELEASE_VALIDATOR_SHA256: validator.validatorSha256,
-          HYPERVIBE_RELEASE_PROVIDER: 'railway',
+          HYPERVIBE_RELEASE_PROVIDER: 'fixture-imperative',
           HYPERVIBE_RELEASE_ENVIRONMENT: 'staging',
           HYPERVIBE_RELEASE_SERVICES: JSON.stringify(target.serviceNames),
           HYPERVIBE_RELEASE_TARGET_SCOPE: JSON.stringify(target.releaseTarget!.scope),
@@ -287,100 +290,14 @@ describe('github tools', () => {
       {}
     )).resolves.toBeUndefined();
 
-    const response = (data: unknown) => ({
-      ok: true,
-      status: 200,
-      text: async () => JSON.stringify({ data }),
-    });
-    const fetch = vi.fn(async (_url: string, request: { body: string }) => {
-      const payload = JSON.parse(request.body) as {
-        query: string;
-        variables: { serviceId?: string; id?: string; input?: Record<string, unknown> };
-      };
-      if (payload.query.includes('ServiceEnvironmentInstance')) {
-        return response({
-          service: {
-            id: payload.variables.serviceId,
-            serviceInstances: { edges: [{ node: { environmentId: 'rail-staging' } }] },
-          },
-        });
-      }
-      if (payload.query.includes('UpdateServiceImage')) {
-        return response({ serviceInstanceUpdate: true });
-      }
-      if (payload.query.includes('DeployServiceImage')) {
-        return response({ serviceInstanceDeployV2: `${payload.variables.serviceId}-deployment` });
-      }
-      if (payload.query.includes('DeploymentStatus')) {
-        return response({
-          deployment: {
-            id: payload.variables.id,
-            status: 'SUCCESS',
-            diagnosis: null,
-            meta: null,
-          },
-        });
-      }
-      throw new Error(`Unexpected Railway operation: ${payload.query}`);
-    });
-    const providerCore = { info: vi.fn(), warning: vi.fn(), setOutput: vi.fn() };
-    const deploy = new AsyncFunction(
-      'fetch',
-      'process',
-      'core',
-      extractGitHubScript(workflow.content, 'Deploy image to Railway')
-    );
-    const emittedServiceIdsYaml = workflow.content.match(/^\s+RAILWAY_SERVICE_IDS:\s*([^\n]+)$/m)?.[1]?.trim();
+    const emittedServiceIdsYaml = workflow.content.match(/^\s+FIXTURE_SERVICE_IDS:\s*([^\n]+)$/m)?.[1]?.trim();
     expect(emittedServiceIdsYaml).toBe("'rail-web,rail-worker,rail-cron'");
-    const emittedServiceIds = emittedServiceIdsYaml!.slice(1, -1);
-    await deploy(fetch, {
-      env: {
-        RAILWAY_API_TOKEN: 'test-token',
-        RAILWAY_ENVIRONMENT_ID: 'rail-staging',
-        RAILWAY_SERVICE_IDS: emittedServiceIds,
-        IMAGE_REGISTRY_USERNAME: 'test-user',
-        IMAGE_REGISTRY_TOKEN: 'test-registry-token',
-        IMAGE_URI: `ghcr.io/dave/multi-service@sha256:${'b'.repeat(64)}`,
-        DEPLOY_SHA: '0123456789abcdef0123456789abcdef01234567',
-      },
-    }, providerCore);
-    const operations = fetch.mock.calls.map(([, request]) => {
-      const body = JSON.parse((request as { body: string }).body) as {
-        query: string;
-        variables: { serviceId?: string; id?: string; input?: Record<string, unknown> };
-      };
-      return {
-        name: ['UpdateServiceImage', 'DeployServiceImage', 'ServiceEnvironmentInstance', 'DeploymentStatus']
-          .find((name) => body.query.includes(name)),
-        id: body.variables.serviceId ?? body.variables.id,
-        input: body.variables.input,
-      };
-    });
-    const expectedServiceIds = ['rail-cron', 'rail-web', 'rail-worker'];
-    for (const name of ['UpdateServiceImage', 'DeployServiceImage', 'ServiceEnvironmentInstance']) {
-      expect(operations.filter((operation) => operation.name === name).map((operation) => operation.id).sort())
-        .toEqual(expectedServiceIds);
-    }
-    expect(operations.filter((operation) => operation.name === 'DeploymentStatus').map((operation) => operation.id).sort())
-      .toEqual(expectedServiceIds.map((id) => `${id}-deployment`));
-    expect(operations
-      .filter((operation) => operation.name === 'UpdateServiceImage')
-      .map((operation) => ({ id: operation.id, input: operation.input }))
-      .sort((left, right) => left.id!.localeCompare(right.id!)))
-      .toEqual(expectedServiceIds.map((id) => ({
-        id,
-        input: {
-          source: { image: `ghcr.io/dave/multi-service@sha256:${'b'.repeat(64)}` },
-          registryCredentials: { username: 'test-user', password: 'test-registry-token' },
-        },
-      })));
     expect(target.runtimeResources?.map(({ logicalName, startCommand }) => ({ logicalName, startCommand })))
       .toEqual([
         { logicalName: 'cron', startCommand: 'npm run cron' },
         { logicalName: 'web', startCommand: 'npm start' },
         { logicalName: 'worker', startCommand: 'npm run worker' },
       ]);
-    expect(fetch).toHaveBeenCalledTimes(12);
   });
 
   it.each([
@@ -405,14 +322,14 @@ describe('github tools', () => {
       second: { workloadKind: 'worker', startCommand: 'npm run second' },
     }, undefined],
   ])('preserves explicit command requirements for %s', (_name, services, expected) => {
-    const project = new ProjectRepository().create({ name: 'command-selection', defaultPlatform: 'railway' });
+    const project = new ProjectRepository().create({ name: 'command-selection', defaultPlatform: 'fixture-imperative' });
     const spec = projectSpecSchema.parse({
       version: 1,
       project: project.name,
       runtime: { kind: 'node', version: '24', installCommand: 'npm ci' },
       environments: {
         staging: {
-          hosting: { provider: 'railway' },
+          hosting: { provider: 'fixture-imperative' },
           deploy: { strategy: 'branch', trigger: 'ci', branch: 'main' },
           services,
         },
@@ -428,7 +345,7 @@ describe('github tools', () => {
 
     const project = projectRepo.create({
       name: 'billforge',
-      defaultPlatform: 'railway',
+      defaultPlatform: 'fixture-imperative',
       gitRemoteUrl: 'https://github.com/davejohnson/billforge',
     });
 
@@ -436,7 +353,7 @@ describe('github tools', () => {
       projectId: project.id,
       name: 'production',
       platformBindings: {
-        provider: 'railway',
+        provider: 'fixture-imperative',
         projectId: 'rail-project',
         environmentId: 'rail-production',
         services: { web: { serviceId: 'rail-web', workloadKind: 'web' } },
@@ -448,7 +365,7 @@ describe('github tools', () => {
       runtime: { kind: 'node', version: '24', installCommand: 'npm ci' },
       environments: {
         production: {
-          hosting: { provider: 'railway' },
+          hosting: { provider: 'fixture-imperative' },
           deploy: { strategy: 'branch', trigger: 'ci', branch: 'release' },
           services: { web: { workloadKind: 'web', startCommand: 'npm start' } },
           migrations: { mode: 'tool', runInDeploy: true, command: 'npm run migrate' },
@@ -481,30 +398,30 @@ describe('github tools', () => {
 
     const triggerChange = { ...targets[0], branch: 'main', autoDeployOnPush: true };
     expect(githubActionsServerProgramFingerprint({
-      provider: 'railway',
+      provider: 'fixture-imperative',
       target: triggerChange,
       migration,
     })).toBe(targets[0]!.programFingerprint);
     expect(githubActionsWorkflowInputHash({
-      provider: 'railway',
+      provider: 'fixture-imperative',
       target: triggerChange,
       migration,
     })).not.toBe(githubActionsWorkflowInputHash({
-      provider: 'railway',
+      provider: 'fixture-imperative',
       target: targets[0]!,
       migration,
     }));
 
-    const workflow = buildBranchDeployWorkflow('railway', targets[0], migration);
-    expect(workflow.template).toBe('deploy-railway-production');
+    const workflow = buildBranchDeployWorkflow('fixture-imperative', targets[0], migration);
+    expect(workflow.template).toBe('deploy-fixture-imperative-production');
     expect(workflow.branch).toBe('release');
     expect(workflow.autoDeployOnPush).toBe(false);
     expect(workflow.environment).toBe('production');
-    expect(workflow.requiredSecrets).toEqual(['RAILWAY_API_TOKEN', 'IMAGE_REGISTRY_USERNAME', 'IMAGE_REGISTRY_TOKEN', 'DATABASE_URL']);
+    expect(workflow.requiredSecrets).toEqual(['FIXTURE_API_TOKEN', 'IMAGE_REGISTRY_USERNAME', 'IMAGE_REGISTRY_TOKEN', 'DATABASE_URL']);
     expect(workflow.requiredVariables).toEqual([]);
     expect(workflow.review).toMatchObject({
       title: 'production deployment',
-      summary: expect.stringContaining('Railway'),
+      summary: expect.stringContaining('Fixture Hosting'),
       mergeEffect: expect.stringContaining('started manually'),
     });
     expect(workflow.content).not.toContain('  push:\n    branches:');
@@ -525,7 +442,7 @@ describe('github tools', () => {
     const envRepo = new EnvironmentRepository();
     const project = projectRepo.create({
       name: 'legacy-cross-provider',
-      defaultPlatform: 'railway',
+      defaultPlatform: 'fixture-imperative',
       gitRemoteUrl: 'https://github.com/davejohnson/legacy-cross-provider',
       policies: {
         desiredState: {
@@ -541,7 +458,7 @@ describe('github tools', () => {
       projectId: project.id,
       name: 'production',
       platformBindings: {
-        provider: 'railway',
+        provider: 'fixture-imperative',
         projectId: 'rail-project',
         environmentId: 'rail-production',
         services: { web: { serviceId: 'production-web' } },
@@ -554,7 +471,7 @@ describe('github tools', () => {
   });
 
   it('restores a verified Railway image digest without rebuilding the target SHA', () => {
-    const target = reviewedTarget('railway', {
+    const target = reviewedTarget('fixture-imperative', {
       environmentName: 'production',
       kind: 'production' as const,
       branch: 'main',
@@ -567,7 +484,7 @@ describe('github tools', () => {
       runtime: { kind: 'node' as const, version: '24', installCommand: 'npm ci' },
     });
     const content = buildBranchDeployWorkflow(
-      'railway',
+      'fixture-imperative',
       target,
       { includeStep: true, command: 'npm run migrate' }
     ).content;
@@ -585,82 +502,13 @@ describe('github tools', () => {
     expect(checkoutStep).toContain('persist-credentials: false');
     expect(buildStep).toContain("if: steps.deploy.outputs.operation != 'rollback'");
     expect(content).toContain(
-      "IMAGE_URI: ${{ steps.deploy.outputs.operation == 'rollback' && steps.rollback_evidence.outputs.image_uri || steps.promotion_release.outputs.image_uri || steps.release_image.outputs.image_uri }}"
-    );
-  });
-
-  it('retries transient Railway reads without replaying deploy mutations', async () => {
-    vi.useFakeTimers();
-    const target = reviewedTarget('railway', {
-      environmentName: 'staging',
-      kind: 'staging' as const,
-      branch: 'main',
-      autoDeployOnPush: true,
-      serviceNames: ['web'],
-      providerProjectId: 'rail-project',
-      providerEnvironmentId: 'rail-env',
-      providerServiceIds: ['rail-web'],
-      providerJobNames: [],
-    });
-    const generated = buildBranchDeployWorkflow('railway', target, { includeStep: false });
-    const script = extractGitHubScript(generated.content, 'Deploy image to Railway');
-    const response = (status: number, data: unknown) => ({
-      ok: status >= 200 && status < 300,
-      status,
-      text: async () => JSON.stringify(data),
-    });
-    const fetch = vi.fn()
-      .mockResolvedValueOnce(response(200, {
-        data: {
-          service: {
-            id: 'rail-web',
-            serviceInstances: { edges: [{ node: { environmentId: 'rail-env' } }] },
-          },
-        },
-      }))
-      .mockResolvedValueOnce(response(200, { data: { serviceInstanceUpdate: true } }))
-      .mockResolvedValueOnce(response(200, { data: { serviceInstanceDeployV2: 'deployment-1' } }))
-      .mockResolvedValueOnce(response(503, { errors: [{ message: 'upstream connection termination' }] }))
-      .mockResolvedValueOnce(response(200, {
-        data: {
-          deployment: {
-            id: 'deployment-1',
-            status: 'SUCCESS',
-            diagnosis: null,
-            meta: null,
-          },
-        },
-      }));
-    const core = { info: vi.fn(), warning: vi.fn(), setOutput: vi.fn() };
-    const execute = new AsyncFunction('fetch', 'process', 'core', script);
-    const execution = execute(fetch, {
-      env: {
-        RAILWAY_API_TOKEN: 'test-token',
-        RAILWAY_ENVIRONMENT_ID: 'rail-env',
-        RAILWAY_SERVICE_IDS: 'rail-web',
-        IMAGE_REGISTRY_USERNAME: 'test-user',
-        IMAGE_REGISTRY_TOKEN: 'test-registry-token',
-        IMAGE_URI: 'ghcr.io/example/app:sha',
-        DEPLOY_SHA: '0123456789abcdef0123456789abcdef01234567',
-      },
-    }, core);
-
-    await vi.runAllTimersAsync();
-    await expect(execution).resolves.toBeUndefined();
-    const queries = fetch.mock.calls.map(([, request]) =>
-      JSON.parse(String((request as { body: string }).body)).query as string
-    );
-    expect(queries.filter((query) => query.includes('UpdateServiceImage'))).toHaveLength(1);
-    expect(queries.filter((query) => query.includes('DeployServiceImage'))).toHaveLength(1);
-    expect(queries.filter((query) => query.includes('DeploymentStatus'))).toHaveLength(2);
-    expect(core.warning).toHaveBeenCalledWith(
-      expect.stringContaining('Retrying Railway DeploymentStatus after API 503')
+      "IMAGE_URI: ${{ steps.deploy.outputs.operation == 'rollback' && steps.rollback_evidence.outputs.image_uri ||"
     );
   });
 
   it.each(['trusted', 'rerun', 'older run retried last', 'old artifact', 'wrong job', 'source rerun', 'latest rerun', 'feature', 'incomplete', 'fork', 'tag', 'event'])('checks the %s rollback producer before deployment', async kind => {
     const targetSha = '0123456789abcdef0123456789abcdef01234567';
-    const target = reviewedTarget('railway', {
+    const target = reviewedTarget('fixture-imperative', {
       environmentName: 'production',
       kind: 'production' as const,
       branch: 'main',
@@ -671,7 +519,7 @@ describe('github tools', () => {
       providerServiceIds: ['rail-web'],
       providerJobNames: [],
     });
-    const generated = buildBranchDeployWorkflow('railway', target, { includeStep: false });
+    const generated = buildBranchDeployWorkflow('fixture-imperative', target, { includeStep: false });
     const script = extractGitHubScript(generated.content, 'Verify rollback release evidence');
     const attempt = ['rerun', 'older run retried last', 'old artifact', 'wrong job', 'source rerun', 'latest rerun'].includes(kind) ? 2 : 1;
     const priorRun = { id: 99, status: 'completed', run_attempt: kind === 'latest rerun' ? 3 : attempt,
@@ -690,7 +538,7 @@ describe('github tools', () => {
         head_sha: 'b'.repeat(40), head_branch: kind === 'feature' ? 'feature' : 'main',
         repository: {id: 1, full_name: 'dave/app'}, head_repository: {id: kind === 'fork' ? 2 : 1, full_name: 'dave/app'},
         conclusion: 'success',
-        path: '.github/workflows/deploy-railway-production.yml',
+        path: '.github/workflows/deploy-fixture-imperative-production.yml',
       },
     });
     const listJobsForWorkflowRunAttempt = vi.fn().mockImplementation(async () => {
@@ -721,7 +569,7 @@ describe('github tools', () => {
         env: {
           HYPERVIBE_ENVIRONMENT: 'production',
           HYPERVIBE_ROLLBACK_SHA: targetSha,
-          HYPERVIBE_WORKFLOW_REF: 'dave/app/.github/workflows/deploy-railway-production.yml@refs/heads/main',
+          HYPERVIBE_WORKFLOW_REF: 'dave/app/.github/workflows/deploy-fixture-imperative-production.yml@refs/heads/main',
           HYPERVIBE_EXPECTED_LATEST_RUN_ID: '99',
           HYPERVIBE_EXPECTED_LATEST_RUN_ATTEMPT: String(attempt),
           HYPERVIBE_SOURCE_WORKFLOW_RUN_ATTEMPT: String(attempt),
@@ -744,7 +592,7 @@ describe('github tools', () => {
     expect(listWorkflowRuns).toHaveBeenCalledWith({
       owner: 'dave',
       repo: 'app',
-      workflow_id: '.github/workflows/deploy-railway-production.yml',
+      workflow_id: '.github/workflows/deploy-fixture-imperative-production.yml',
       per_page: 100, page: 1,
     });
     expect(paginate).toHaveBeenCalledWith(listWorkflowRunArtifacts, {
@@ -759,7 +607,7 @@ describe('github tools', () => {
 
   it('rejects a stale rollback dispatch before reading release artifacts', async () => {
     const targetSha = '0123456789abcdef0123456789abcdef01234567';
-    const target = reviewedTarget('railway', {
+    const target = reviewedTarget('fixture-imperative', {
       environmentName: 'production',
       kind: 'production' as const,
       branch: 'main',
@@ -770,7 +618,7 @@ describe('github tools', () => {
       providerServiceIds: ['rail-web'],
       providerJobNames: [],
     });
-    const generated = buildBranchDeployWorkflow('railway', target, { includeStep: false });
+    const generated = buildBranchDeployWorkflow('fixture-imperative', target, { includeStep: false });
     const script = extractGitHubScript(generated.content, 'Verify rollback release evidence');
     const listWorkflowRunArtifacts = vi.fn();
     const paginate = vi.fn();
@@ -797,7 +645,7 @@ describe('github tools', () => {
         env: {
           HYPERVIBE_ENVIRONMENT: 'production',
           HYPERVIBE_ROLLBACK_SHA: targetSha,
-          HYPERVIBE_WORKFLOW_REF: 'dave/app/.github/workflows/deploy-railway-production.yml@refs/heads/main',
+          HYPERVIBE_WORKFLOW_REF: 'dave/app/.github/workflows/deploy-fixture-imperative-production.yml@refs/heads/main',
           HYPERVIBE_EXPECTED_LATEST_RUN_ID: '99',
           HYPERVIBE_EXPECTED_LATEST_RUN_ATTEMPT: '1',
           HYPERVIBE_SOURCE_WORKFLOW_RUN_ATTEMPT: '1',
@@ -812,8 +660,8 @@ describe('github tools', () => {
   });
 
   it('uses the recorded release role even when an environment is named local or production', () => {
-    const project = new ProjectRepository().create({name: 'release-roles', defaultPlatform: 'railway'});
-    const target = { hosting: { provider: 'railway' }, services: { web: {} }, deploy: { strategy: 'branch' } };
+    const project = new ProjectRepository().create({name: 'release-roles', defaultPlatform: 'fixture-imperative'});
+    const target = { hosting: { provider: 'fixture-imperative' }, services: { web: {} }, deploy: { strategy: 'branch' } };
     new SpecStore().replace(project, { version: 1, project: project.name, environments: {
       local: { ...target, production: true }, production: { ...target, production: false },
       storefront: target,
@@ -829,7 +677,7 @@ describe('github tools', () => {
     const envRepo = new EnvironmentRepository();
     const project = projectRepo.create({
       name: 'billforge',
-      defaultPlatform: 'railway',
+      defaultPlatform: 'fixture-imperative',
       gitRemoteUrl: 'https://github.com/davejohnson/billforge',
     });
     envRepo.create({ projectId: project.id, name: 'staging' });
@@ -841,13 +689,13 @@ describe('github tools', () => {
       environments: {
         staging: {
           production: false,
-          hosting: { provider: 'railway' },
+          hosting: { provider: 'fixture-imperative' },
           services: { web: {} },
           deploy: { strategy: 'branch', trigger: 'ci' },
         },
         production: {
           production: true,
-          hosting: { provider: 'railway' },
+          hosting: { provider: 'fixture-imperative' },
           services: { web: {} },
           deploy: { strategy: 'branch', trigger: 'ci' },
         },
@@ -868,14 +716,14 @@ describe('github tools', () => {
 
     expect(targets[1].promoteFromBranch).toBeUndefined();
 
-    const stagingWorkflow = buildBranchDeployWorkflow('railway', targets[0], { includeStep: false });
+    const stagingWorkflow = buildBranchDeployWorkflow('fixture-imperative', targets[0], { includeStep: false });
     expect(stagingWorkflow.content).toContain('push:');
     expect(stagingWorkflow.content).toContain('branches: [main]');
     expect(stagingWorkflow.content).toContain("if: needs.reconciliation.outputs.ready == 'true'");
     expect(stagingWorkflow.content).toContain('workflow_dispatch:');
     expect(stagingWorkflow.content).toContain('commit_sha:');
 
-    const productionWorkflow = buildBranchDeployWorkflow('railway', targets[1], { includeStep: false });
+    const productionWorkflow = buildBranchDeployWorkflow('fixture-imperative', targets[1], { includeStep: false });
     expect(productionWorkflow.content).not.toContain('Verify promotion release evidence');
     expect(productionWorkflow.content).toContain('Verify rollback release evidence');
     expect(productionWorkflow.content).not.toContain('  push:\n    branches:');
@@ -889,21 +737,21 @@ describe('github tools', () => {
 
   it('resolves promotion trust from the source branch rather than the destination branch', () => {
     const project = new ProjectRepository().create({
-      name: 'source-branch', defaultPlatform: 'railway', gitRemoteUrl: 'https://github.com/davejohnson/source-branch',
+      name: 'source-branch', defaultPlatform: 'fixture-imperative', gitRemoteUrl: 'https://github.com/davejohnson/source-branch',
     });
     for (const name of ['staging', 'production']) new EnvironmentRepository().create({ projectId: project.id, name });
     new SpecStore().replace(project, {
       version: 1, project: project.name,
       environments: {
-        staging: { hosting: { provider: 'railway' }, services: { web: {} }, deploy: { strategy: 'branch', trigger: 'ci', branch: 'accepted' } },
-        production: { hosting: { provider: 'railway' }, services: { web: {} }, deploy: { strategy: 'branch', trigger: 'ci', branch: 'main', promoteFrom: 'staging' } },
+        staging: { hosting: { provider: 'fixture-imperative' }, services: { web: {} }, deploy: { strategy: 'branch', trigger: 'ci', branch: 'accepted' } },
+        production: { hosting: { provider: 'fixture-imperative' }, services: { web: {} }, deploy: { strategy: 'branch', trigger: 'ci', branch: 'main', promoteFrom: 'staging' } },
       },
     });
     const { targets } = resolveBranchDeployTargets(project);
     const production = targets.find(target => target.environmentName === 'production')!;
     expect(production.branch).toBe('main');
     expect(production.promoteFromBranch).toBe('accepted');
-    expect(buildBranchDeployWorkflow('railway', production, { includeStep: false }).content)
+    expect(buildBranchDeployWorkflow('fixture-imperative', production, { includeStep: false }).content)
       .toContain('HYPERVIBE_PROMOTE_FROM_BRANCH: "accepted"');
   });
 
@@ -912,14 +760,14 @@ describe('github tools', () => {
     const envRepo = new EnvironmentRepository();
     const project = projectRepo.create({
       name: 'billforge',
-      defaultPlatform: 'railway',
+      defaultPlatform: 'fixture-imperative',
       gitRemoteUrl: 'https://github.com/davejohnson/billforge',
     });
     envRepo.create({
       projectId: project.id,
       name: 'production',
       platformBindings: {
-        provider: 'railway',
+        provider: 'fixture-imperative',
         projectId: 'rail-project',
         environmentId: 'rail-env',
         services: {
@@ -933,7 +781,7 @@ describe('github tools', () => {
       project: project.name,
       environments: {
         production: {
-          hosting: { provider: 'railway' },
+          hosting: { provider: 'fixture-imperative' },
           services: { web: {}, worker: { workloadKind: 'worker' } },
           deploy: { strategy: 'branch', branch: 'main' },
         },
@@ -944,10 +792,10 @@ describe('github tools', () => {
     expect(targets[0].providerEnvironmentId).toBe('rail-env');
     expect(targets[0].providerServiceIds).toEqual(['rail-web', 'rail-worker']);
 
-    const workflow = buildBranchDeployWorkflow('railway', targets[0], { includeStep: false });
+    const workflow = buildBranchDeployWorkflow('fixture-imperative', targets[0], { includeStep: false });
     expect(workflow.requiredVariables).toEqual([]);
-    expect(workflow.content).toContain("RAILWAY_ENVIRONMENT_ID: 'rail-env'");
-    expect(workflow.content).toContain("RAILWAY_SERVICE_IDS: 'rail-web,rail-worker'");
+    expect(workflow.content).toContain("FIXTURE_ENVIRONMENT_ID: 'rail-env'");
+    expect(workflow.content).toContain("FIXTURE_SERVICE_IDS: 'rail-web,rail-worker'");
   });
 
   it('excludes stale provider bindings for services removed from the spec', () => {
@@ -955,14 +803,14 @@ describe('github tools', () => {
     const envRepo = new EnvironmentRepository();
     const project = projectRepo.create({
       name: 'billforge-pruned-worker',
-      defaultPlatform: 'railway',
+      defaultPlatform: 'fixture-imperative',
       gitRemoteUrl: 'https://github.com/davejohnson/billforge-pruned-worker',
     });
     envRepo.create({
       projectId: project.id,
       name: 'production',
       platformBindings: {
-        provider: 'railway',
+        provider: 'fixture-imperative',
         projectId: 'rail-project',
         environmentId: 'rail-env',
         services: {
@@ -976,7 +824,7 @@ describe('github tools', () => {
       project: project.name,
       environments: {
         production: {
-          hosting: { provider: 'railway' },
+          hosting: { provider: 'fixture-imperative' },
           services: { web: {} },
           deploy: { strategy: 'branch', trigger: 'ci', branch: 'main' },
         },
@@ -986,8 +834,8 @@ describe('github tools', () => {
     const { targets } = resolveBranchDeployTargets(projectRepo.findById(project.id)!);
     expect(targets[0].providerServiceIds).toEqual(['rail-web']);
 
-    const workflow = buildBranchDeployWorkflow('railway', targets[0], { includeStep: false });
-    expect(workflow.content).toContain("RAILWAY_SERVICE_IDS: 'rail-web'");
+    const workflow = buildBranchDeployWorkflow('fixture-imperative', targets[0], { includeStep: false });
+    expect(workflow.content).toContain("FIXTURE_SERVICE_IDS: 'rail-web'");
     expect(workflow.content).not.toContain('rail-stale-worker');
   });
 
@@ -1003,12 +851,12 @@ describe('github tools', () => {
       providerServiceIds: [],
     };
 
-    const railwayWorkflow = buildBranchDeployWorkflow('railway', reviewedTarget('railway', {
+    const railwayWorkflow = buildBranchDeployWorkflow('fixture-imperative', reviewedTarget('fixture-imperative', {
       ...baseTarget,
       providerServiceIds: ['srv-railway'],
       providerEnvironmentId: 'env-railway',
     }), { includeStep: false });
-    expect(railwayWorkflow.requiredSecrets).toEqual(['RAILWAY_API_TOKEN', 'IMAGE_REGISTRY_USERNAME', 'IMAGE_REGISTRY_TOKEN']);
+    expect(railwayWorkflow.requiredSecrets).toEqual(['FIXTURE_API_TOKEN', 'IMAGE_REGISTRY_USERNAME', 'IMAGE_REGISTRY_TOKEN']);
     expect(railwayWorkflow.content).toContain('packages: write');
 
     const combinedContent = [
@@ -1033,7 +881,7 @@ describe('github tools', () => {
       containerStartCommand: 'npm run serve',
       runtime: { kind: 'node' as const, version: '24', installCommand: 'npm ci' },
     };
-    for (const provider of ['railway'] as const) {
+    for (const provider of ['fixture-imperative'] as const) {
       const workflow = buildBranchDeployWorkflow(
         provider,
         reviewedTarget(provider, baseTarget),
@@ -1055,14 +903,14 @@ describe('github tools', () => {
       expect(workflow.content.indexOf('Resolve Dockerfile')).toBeLessThan(workflow.content.indexOf('docker/build-push-action@v6'));
     }
     const defaulted = buildBranchDeployWorkflow(
-      'railway',
-      reviewedTarget('railway', { ...baseTarget, containerStartCommand: undefined }),
+      'fixture-imperative',
+      reviewedTarget('fixture-imperative', { ...baseTarget, containerStartCommand: undefined }),
       { includeStep: false }
     );
     expect(defaulted.content).not.toContain('CMD ["sh", "-lc", "npm start"]');
     expect(defaulted.content).toContain('requires an explicit service startCommand');
 
-    const custom = buildBranchDeployWorkflow('railway', reviewedTarget('railway', {
+    const custom = buildBranchDeployWorkflow('fixture-imperative', reviewedTarget('fixture-imperative', {
       ...baseTarget,
       runtime: undefined,
     }), { includeStep: false });
@@ -1083,8 +931,8 @@ describe('github tools', () => {
       runtime: { kind: 'node' as const, version: '24.1', installCommand: 'npm ci' },
     };
     const nodeWorkflow = buildBranchDeployWorkflow(
-      'railway',
-      reviewedTarget('railway', nodeTarget),
+      'fixture-imperative',
+      reviewedTarget('fixture-imperative', nodeTarget),
       { includeStep: true, command: 'npm run migrate' }
     );
     const nodeDockerfile = executeDockerfileStep(
@@ -1095,8 +943,8 @@ describe('github tools', () => {
     expect(nodeWorkflow.content).toContain("node-version: '24.1'");
 
     const pythonWorkflow = buildBranchDeployWorkflow(
-      'railway',
-      reviewedTarget('railway', {
+      'fixture-imperative',
+      reviewedTarget('fixture-imperative', {
         ...nodeTarget,
         containerStartCommand: 'python app.py',
         runtime: { kind: 'python', version: '3.13', installCommand: 'python -m pip install -r requirements.txt' },
@@ -1116,7 +964,7 @@ describe('github tools', () => {
   it('requires reviewed publication before dispatching rollback with workflow attempts', () => {
     const target: BranchDeployTarget = { environmentName: 'production', kind: 'production', branch: 'main',
       autoDeployOnPush: false, serviceNames: ['web'], providerServiceIds: ['web-1'] };
-    const input = { provider: 'railway', target, migration: {includeStep: false} };
+    const input = { provider: 'fixture-imperative', target, migration: {includeStep: false} };
     expect(githubActionsWorkflowInputHash(input)).not.toBe(canonicalJsonSha256({version: 1, rendererRevision: 8, ...input}));
   });
 
@@ -1125,12 +973,12 @@ describe('github tools', () => {
     for (const kind of ['production', 'staging'] as const) {
       const target: BranchDeployTarget = {environmentName: kind, kind, branch: 'main', autoDeployOnPush: false,
         serviceNames: ['web'], providerServiceIds: ['web-1']};
-      const input = {provider: 'railway', target, migration};
+      const input = {provider: 'fixture-imperative', target, migration};
       const previous = canonicalJsonSha256({version: 1, rendererRevision: 9, ...input});
       const rev9Current = githubActionsWorkflowInputHash(input, 1, 9);
       const current = githubActionsWorkflowInputHash(input);
       if (kind === 'production') {
-        expect(previous).toBe('f50b21fad0504ec65d5d41f6d5eba650a12c883c8c7c8afe78c6765a28575666');
+        expect(previous).toBe('2f0fb459c9fd35ae02797f4dcba4386ab24ab841010c0fc5f238a18536189850');
         expect(rev9Current).not.toBe(previous);
       } else expect(rev9Current).toBe(previous);
       // Renderer revision 10 (scoped deployment contract hashes) requires reviewed workflow publication.
@@ -1157,9 +1005,9 @@ describe('github tools', () => {
     // Keeping that hash would silently retain the unsafe embedded runtime.
     const previousContract = {
       version: 1, rendererRevision: GITHUB_ACTIONS_WORKFLOW_RENDERER_REVISION, productionSourceRevision: 1,
-      provider: 'railway', target, migration,
+      provider: 'fixture-imperative', target, migration,
     };
-    const input = { provider: 'railway', target, migration };
+    const input = { provider: 'fixture-imperative', target, migration };
     expect(githubActionsWorkflowInputHash(input)).toBe(canonicalJsonSha256(previousContract));
     expect(githubActionsWorkflowInputHash({ ...input, ios })).not.toBe(canonicalJsonSha256({
       ...previousContract, ios: { bundleId: ios.bundleId, release: ios.release },
@@ -1184,7 +1032,7 @@ describe('github tools', () => {
       providerServiceIds: ['service-1', 'service-2'],
       programFingerprint: 'c'.repeat(64),
       releaseTarget: managedCiReleaseTarget({
-        provider: 'railway',
+        provider: 'fixture-imperative',
         environmentName: 'development',
         scope: {
           providerProjectId: 'rail-project',
@@ -1207,7 +1055,7 @@ describe('github tools', () => {
       }),
     };
     const workflow = buildBranchDeployWorkflow(
-      'railway',
+      'fixture-imperative',
       target,
       { includeStep: false },
       {
@@ -1234,7 +1082,7 @@ describe('github tools', () => {
       }
     );
 
-    expect(workflow.path).toBe('.github/workflows/deploy-railway-development.yml');
+    expect(workflow.path).toBe('.github/workflows/deploy-fixture-imperative-development.yml');
     expect(workflow.content).toContain('Write server release evidence');
     expect(workflow.content).toContain('hypervibe-server-release-v4-development');
     expect(workflow.companionFiles?.map((file) => file.path)).toEqual([
@@ -1312,7 +1160,7 @@ describe('github tools', () => {
             HYPERVIBE_RELEASE_VALIDATOR_PATH: validator.validatorPath,
             HYPERVIBE_RELEASE_VALIDATOR_SHA256: validator.validatorSha256,
             HYPERVIBE_RELEASE_SHA: releaseSha,
-            HYPERVIBE_RELEASE_PROVIDER: 'railway',
+            HYPERVIBE_RELEASE_PROVIDER: 'fixture-imperative',
             HYPERVIBE_RELEASE_ENVIRONMENT: 'development',
             HYPERVIBE_RELEASE_SERVICES: JSON.stringify(target.serviceNames),
             HYPERVIBE_RELEASE_TARGET_SCOPE: JSON.stringify(target.releaseTarget!.scope),

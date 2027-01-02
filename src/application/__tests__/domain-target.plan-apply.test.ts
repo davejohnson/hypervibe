@@ -1,4 +1,5 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, beforeAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { registerImperativeFixtureProvider, unregisterImperativeFixtureProvider } from '../../test/imperative-fixture-provider.js';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -21,6 +22,9 @@ import { createCommandContext, type CommandContext } from '../context.js';
 import { executePlanApply } from '../apply-plan.js';
 import { runWithWorkspaceDirectories } from '../../lib/workspace-context.js';
 import '../providers.js';
+
+beforeAll(() => { registerImperativeFixtureProvider('fixture-imperative'); });
+afterAll(() => { unregisterImperativeFixtureProvider('fixture-imperative'); });
 
 // Synthetic shared-provider contract: the reviewed environment has one public
 // web workload. The reported staging counterexample bound cron, worker, then
@@ -62,10 +66,10 @@ describe('custom domain desired service plan/apply boundary', () => {
   });
 
   function fixture(options: { services?: Record<string, unknown>; owner?: string; boundDomain?: boolean; order?: string[]; recreateRevision?: string; email?: boolean } = {}) {
-    const project = ctx.repos.projects.create({ name: 'domain-target', defaultPlatform: 'railway' });
+    const project = ctx.repos.projects.create({ name: 'domain-target', defaultPlatform: 'fixture-imperative' });
     const spec = new SpecStore().replace(project, {
       version: 1, project: project.name,
-      environments: { staging: { hosting: { provider: 'railway' }, envFile: { mode: 'off' },
+      environments: { staging: { hosting: { provider: 'fixture-imperative' }, envFile: { mode: 'off' },
         services: options.services ?? desiredServices, domain: hostname, domainProxy: false,
         ...(options.email ? { email: { enabled: true, inbound: {
           hostname: `inbound.${hostname}`, service: 'web', path: '/webhooks/inbound',
@@ -74,7 +78,7 @@ describe('custom domain desired service plan/apply boundary', () => {
     });
     const order = options.order ?? ['cron', 'worker', 'web'];
     const environment = ctx.repos.environments.create({ projectId: project.id, name: 'staging', platformBindings: {
-      provider: 'railway', projectId: 'project-id', environmentId: 'staging-id',
+      provider: 'fixture-imperative', projectId: 'project-id', environmentId: 'staging-id',
       services: Object.fromEntries(order.map(name => [name, { serviceId: `service-${name}`,
         ...(name === options.owner ? { customDomains: [hostname] } : {}) }])),
       ...(options.boundDomain ? { domainDns: oldDomain, dnsEngine: { version: 1,
@@ -84,7 +88,7 @@ describe('custom domain desired service plan/apply boundary', () => {
       } } : {}),
     } });
     const observed: ObservedState = {
-      provider: 'railway', observedAt: new Date().toISOString(), projectExists: true,
+      provider: 'fixture-imperative', observedAt: new Date().toISOString(), projectExists: true,
       projectId: 'project-id', environmentId: 'staging-id', partial: false, warnings: [], databases: [],
       completeness: { project: 'complete', environment: 'complete', services: 'complete', databases: 'complete' },
       services: order.map(name => ({ name, externalId: `service-${name}`,
@@ -108,7 +112,7 @@ describe('custom domain desired service plan/apply boundary', () => {
       for (const service of observed.services) { service.customDomains = []; service.customDomainStatus = {}; }
       return { success: true, message: 'Exact attachment absent', data: { customDomainId: 'domain-cron' } };
     });
-    const adapter = { name: 'railway', capabilities: { supportsObserve: true },
+    const adapter = { name: 'fixture-imperative', capabilities: { supportsObserve: true },
       observe: vi.fn(async () => observed), attachCustomDomain: attach, detachCustomDomain: detach,
       recreateCustomDomain: vi.fn(attach) };
     vi.spyOn(adapterFactory, 'getProviderAdapter').mockResolvedValue({ success: true, adapter: adapter as never });
@@ -588,7 +592,7 @@ describe('custom domain desired service plan/apply boundary', () => {
   it('admits retarget only for explicitly reviewed hosting provider contracts', () => {
     const hosting = providerRegistry.all().map(provider => provider.metadata).filter(provider => provider.lifecycle?.hosting);
     expect(hosting.filter(provider => provider.lifecycle!.hosting!.customDomainRetarget === 'managed').map(provider => provider.name))
-      .toEqual(['railway']);
+      .toEqual(['fixture-imperative']);
     expect(hosting.map(provider => provider.name)).not.toEqual(expect.arrayContaining(['digitalocean', 'vercel', 'fly']));
   });
 });

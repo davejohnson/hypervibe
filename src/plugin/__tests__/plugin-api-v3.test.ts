@@ -43,6 +43,7 @@ import {
   type HypervibePlugin,
 } from '../index.js';
 import { registerAppStorePluginForTest } from '../../test/appstore-plugin-fixture.js';
+import { registerImperativeFixtureProvider } from '../../test/imperative-fixture-provider.js';
 
 let directory: string;
 
@@ -474,7 +475,9 @@ describe('Plugin API v3: iOS action validation, scoped contexts, and missing-plu
     expect(getConnectionGuidance('appstoreconnect')).toBeUndefined();
 
     const ctx = createCommandContext();
-    const project = ctx.repos.projects.create({ name: 'ios-app', defaultPlatform: 'railway' });
+    const unregisterFixture = registerImperativeFixtureProvider();
+    try {
+    const project = ctx.repos.projects.create({ name: 'ios-app', defaultPlatform: 'fixture-hosting' });
     const env = ctx.repos.environments.create({ projectId: project.id, name: 'staging' });
     // Even if a verified App Store Connect credential is stored in SQLite, missing plugin must report plugin_missing.
     const conn = ctx.repos.connections.create({
@@ -485,7 +488,7 @@ describe('Plugin API v3: iOS action validation, scoped contexts, and missing-plu
     ctx.repos.connections.updateStatus(conn.id, 'verified');
 
     const envSpec = environmentSpecSchema.parse({
-      hosting: { provider: 'railway' },
+      hosting: { provider: 'fixture-hosting' },
       deploy: { strategy: 'branch', branch: 'main', trigger: 'ci' },
       services: { web: {} },
       ios: {
@@ -517,7 +520,7 @@ describe('Plugin API v3: iOS action validation, scoped contexts, and missing-plu
     // hv_status reports unknown/plugin_missing instead of bundleIdRegistered:false or inSync:true
     vi.spyOn(PlanService.prototype, 'observeEnvironment').mockResolvedValueOnce({
       observed: {
-        provider: 'railway',
+        provider: 'fixture-hosting',
         observedAt: '2026-12-29T00:00:00.000Z',
         projectExists: true,
         services: [{
@@ -663,6 +666,9 @@ describe('Plugin API v3: iOS action validation, scoped contexts, and missing-plu
       error: expect.stringContaining(`hypervibe plugin add ${APPSTORE_PLUGIN_PACKAGE}`),
     });
     expect(registerSpy).not.toHaveBeenCalled();
+    } finally {
+      unregisterFixture();
+    }
   });
 
   it('installs, loads, exposes commands, and cleanly removes the built plugins/appstoreconnect package', async () => {

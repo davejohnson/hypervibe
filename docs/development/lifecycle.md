@@ -224,7 +224,7 @@ A committed Git revert can restore an earlier desired setup. A new clone can imp
 
 Track publication separately for each environment. When a private update leaves the environment’s public values unchanged, keep its previous publication evidence, including any pending export. A change to the exported identities invalidates that baseline even if an older checkout happens to match the new values. Matching the recorded values with the published bindings establishes it again.
 
-On an existing checkout, compare or import only the selected environment’s bindings and those it depends on for independent inspections, direct releases, rollbacks and local archive imports. Include the source of an inherited Google project and members of a shared Aurora cluster. Always validate the whole file, repository owner and shared state identities. Keep the full comparison when planning across environments, selecting a shared Railway project or checking a hostname transfer. Health can report other verified deployments. Show conflicting ones as unknown without contacting them.
+On an existing checkout, compare or import only the selected environment’s bindings and those it depends on for independent inspections, direct releases, rollbacks and local archive imports. Include the source of an inherited Google project and members of a shared Aurora cluster. Always validate the whole file, repository owner and shared state identities. Keep the full comparison when planning across environments, selecting a shared hosting project or checking a hostname transfer. Health can report other verified deployments. Show conflicting ones as unknown without contacting them.
 
 When a teammate has since published a replacement, the device can also verify that its last exported values for that environment appeared as a change in Git after both the recorded source and the checkout used for export. If the export was interrupted or those commits cannot be ordered, keep the local identities until publication can be verified. Status can inspect recorded workloads when their published resource identities agree. File modification times play no part in choosing which resource to manage.
 
@@ -242,7 +242,7 @@ This covers the record of a moved address on Google Cloud ([data migration](../d
 
 ## Runtime configuration ownership
 
-Existing Railway services can retire specific names with `services.<name>.removeEnvVars`. Shared configuration still applies to other services. A filtered plan may retire only the names explicitly selected for its services. Review and confirm retirement after a compatible release is running. OpenTofu-managed clouds currently block service-specific retirement.
+Imperative services can retire specific names with `services.<name>.removeEnvVars`. Shared configuration still applies to other services. A filtered plan may retire only the names explicitly selected for its services. Review and confirm retirement after a compatible release is running. OpenTofu-managed clouds currently block service-specific retirement.
 
 Ordinary environment configuration is additive and preserve-only. Omission is
 not deletion. Explicit `removeEnvVars` tombstones need exact confirmation and
@@ -256,40 +256,15 @@ Preserve the provider's explicit rollout requirement and exact post-write
 baseline; pending activation keeps status out of sync. An ordinary rollout needs
 a different successful deployment identity.
 
-## Existing Railway data resources
+## Retained data resources
 
-Preserve Railway's exact environment-scoped instances, database references and
-persistent volumes. A project-level bucket definition does not establish an
-instance in another environment. Reusing that definition may create only the
+Preserve exact environment-scoped instances, database references and persistent
+volumes. A project-level bucket definition does not establish an instance in
+another environment. Reusing that definition may create only the
 confirmed-absent target instance through its reviewed action; do not duplicate
-it or adopt a data instance by name.
-
-Database creation uses the official PostgreSQL template and verifies exact
-service, environment, image and volume evidence. Unknown
-creation outcomes retain recovery identity and block another create. Missing or
-ambiguous persistence must never trigger replacement, restart or an empty-volume
-repair.
-
-Railway can detach a datastore volume when its service is deleted. A reviewed
-PostgreSQL or Redis teardown can resume using the bound volume ID after verifying
-service absence, the original project, environment and mount, and an explicit
-null service ID. Check every project environment for other active instances
-before deleting that disk. Verify the project no longer lists the exact disk
-before reporting completion. A retained datastore or saved volume target without
-a disk ID cannot establish which disk the teardown covers. Preserve its binding
-and service until the original disk identity is recorded and reviewed.
-
-After a partial database teardown, `hv_status` checks the bound disk without a
-provider write. An explicit deletion marker on its recorded instance proves
-pending deletion. A remaining project disk without an active instance has no
-project-level deletion status. Railway documents a recoverable deletion window
-of up to 48 hours. Neither the missing instance nor elapsed time proves the disk
-is gone or establishes its billing status. Once the project confirms disk
-absence and the service is gone, a new plan can clear the local record.
-Applying that plan rechecks both identities without another provider delete.
-An older plan that did not review disk deletion requires a fresh plan before
-a Railway database teardown can delete a recorded disk.
-[Railway volume deletion and restoration](https://docs.railway.com/volumes/reference#deletion-and-restoration)
+it or adopt a data instance by name. Unknown creation outcomes retain recovery
+identity and block another create. Missing or ambiguous persistence must never
+trigger replacement, restart or an empty-volume repair.
 
 Keep database issuer references intact and reconcile missing legacy identity
 metadata through the isolated reviewed repair, preserving every recorded field.
@@ -331,8 +306,8 @@ reviewing its name, mode and hostname changes. Send the widget's other live
 settings back unchanged on an update. Disallow destroy and replacement. Reviews
 read the widget list, which omits secrets. The private read of the secret and
 its installation into the two declared runtime slots have separate approvals.
-Only Google Cloud, AWS and Azure environments are served; Railway is refused
-before any Cloudflare request. See the
+Only Google Cloud, AWS and Azure environments are served; non-engine
+environments are refused before any Cloudflare request. See the
 [customer workflow](../../skills/hypervibe/references/onboarding-and-connections.md#cloudflare-turnstile-for-a-website).
 
 Stripe price replacement must move declared consumers to the new price before

@@ -4,10 +4,8 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { assertFixtureHttpResponse, readFixtureJournal, runDisposableFixture, saveFixtureJournal, type FixtureJournal, type LifecycleFixtureDriver, type NativeFixtureResource } from './lifecycle-live-harness.js';
 import { liveFixtureCoverage, liveFixtureProfiles, selectLiveFixtureProfile } from './live-fixture-profiles.js';
-import { observeGcpFixtureResource, plannedGcpServiceIdentities, projectGcpFixtureState, projectRailwayFixtureInventory, readRailwayFixtureInventory, RAILWAY_FIXTURE_INVENTORY_QUERY, gcpFixtureConfigurationScope, assertGcpFixtureContinuationScope, assertGcpFixtureInventoryScope } from './fixture-native-inventory.js';
-import { buildSchema, parse, validate } from 'graphql';
+import { observeGcpFixtureResource, plannedGcpServiceIdentities, projectGcpFixtureState, gcpFixtureConfigurationScope, assertGcpFixtureContinuationScope, assertGcpFixtureInventoryScope } from './fixture-native-inventory.js';
 import { assertFixtureContinuation, assertFixtureLifecycleConsent, assertFixtureTarget, fixturePreview, verifiedGcpFixtureCredentials } from './fixture-authorization.js';
-import { hostingProviderContracts } from './provider-matrix.js';
 
 const resource: NativeFixtureResource = { provider: 'gcp', type: 'google_cloud_run_v2_service', address: 'google_cloud_run_v2_service.web', id: 'projects/test-project/locations/us-central1/services/web' };
 const fresh = (): FixtureJournal => ({ version: 1, profile: 'gcp-engine', project: 'hv-conformance-test', environment: 'fixture', phase: 'prepared', resources: [], checks: { created: false, updated: false, noop: false, absent: false } });
@@ -137,15 +135,6 @@ describe('dedicated fixture authorization', () => {
     expect(() => assertFixtureContinuation(preview, scope, 'newer-plan')).toThrow();
     expect(() => assertFixtureContinuation(preview, { ...scope, environment: 'production' }, 'saved-plan')).toThrow();
   });
-  it('does not claim Railway datastore coverage without declaring those resources', () => {
-    const profile = liveFixtureProfiles.find((entry) => entry.id === 'railway')!;
-    const fixture = hostingProviderContracts.find((entry) => entry.provider === 'railway')!.managedWorkflow!;
-    expect(profile.capabilities).toContain('database:railway'); expect(fixture.database?.provider).toBe('railway');
-    expect(profile.capabilities).toContain('cache:railway'); expect(fixture.cache?.provider).toBe('railway');
-    expect(profile.capabilities).toContain('storage:railway'); expect(Object.values(fixture.storage ?? {}).every((item) => item.provider === 'railway')).toBe(true);
-    expect(profile.capabilities).toContain('queue:railway'); expect(Object.keys(fixture.queues ?? {})).toEqual(['jobs']);
-    expect(fixture.workflow).toBe('deploy-railway-production.yml');
-  });
   it('uses only an exact verified repository connection matching the native project and runtime identity', () => {
     const expected = { repository: 'owner/fixture', nativeProjectId: 'fixture-project', runtimeServiceAccountEmail: 'runtime@fixture-project.iam.gserviceaccount.com' };
     const saved = { provider: 'cloudrun', scope: expected.repository, status: 'verified', credentials_encrypted: 'ciphertext' };
@@ -213,23 +202,6 @@ describe('native absence readers', () => {
     const expanded = structuredClone(configuration);
     Object.assign(expanded.files['cloudrun.tf.json'].resource.google_cloud_run_v2_service, { surprise: { ...expanded.files['cloudrun.tf.json'].resource.google_cloud_run_v2_service.web, name: 'surprise' } });
     expect(() => plannedGcpServiceIdentities(expanded, 'test-project', 'us-central1')).toThrow(/one web service/);
-  });
-
-  it('validates Railway diagnostic queries against the pinned official schema', () => {
-    const schema = buildSchema(readFileSync(new URL('../provider-contracts/railway/schema.graphql', import.meta.url), 'utf8'));
-    expect(validate(schema, parse(RAILWAY_FIXTURE_INVENTORY_QUERY))).toEqual([]);
-  });
-
-  it('requires complete exact Railway project inventory, including volumes and buckets', async () => {
-    const page = (id: string) => ({ pageInfo: { hasNextPage: false }, edges: [{ node: { id } }] });
-    const data = { data: { project: { id: 'native-project', services: page('service-1'), volumes: page('volume-1'), buckets: page('bucket-1') } } };
-    const transport = vi.fn(async () => Response.json(data));
-    const inventory = await readRailwayFixtureInventory('private-token', 'native-project', transport);
-    expect(inventory.map((entry) => entry.id)).toEqual(['service-1', 'volume-1', 'bucket-1']);
-    expect(JSON.parse(String(transport.mock.calls[0][1]?.body)).variables).toEqual({ projectId: 'native-project' });
-    expect(() => projectRailwayFixtureInventory({ data: { project: null } }, 'native-project')).toThrow();
-    data.data.project.volumes.pageInfo.hasNextPage = true;
-    expect(() => projectRailwayFixtureInventory(data, 'native-project')).toThrow(/partial/);
   });
 });
 

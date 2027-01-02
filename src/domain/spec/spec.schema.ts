@@ -1116,7 +1116,7 @@ const geminiFederationConfigSchema = z.object({
 const federatedCommonFields = {
   /** Non-secret OIDC federation identifiers; injected as non-secret env vars (cloud runtime) or Actions variables (GitHub). */
   ownership: z.literal('federated'),
-  /** Cloud runtime environments (Google Cloud, AWS, or Azure; not Railway) that receive these non-secret federation env vars. */
+  /** Cloud runtime environments (Google Cloud, AWS, or Azure) that receive these non-secret federation env vars. */
   environments: z.array(z.string().min(1)).default([]),
   /** Limit runtime injection to named services instead of every service in each environment. */
   services: secretServicesSchema.optional(),
@@ -1413,7 +1413,7 @@ export const iosSpecSchema = z.object({
 
 /**
  * A named message queue. Backend follows the hosting provider: Cloud Run
- * environments get real Pub/Sub topics + subscriptions; Railway environments
+ * environments get real Pub/Sub topics + subscriptions; non-engine environments
  * are postgres-backed (pg-boss model — queues ride the declared database,
  * hypervibe wires env vars and apps own the tables).
  */
@@ -1457,14 +1457,6 @@ export const storageSpecSchema = z.object({
 }).strict().superRefine((storage, ctx) => {
   if (storage.purpose === 'backup' && storage.injectInto.length) ctx.addIssue({ code: z.ZodIssueCode.custom,
     path: ['injectInto'], message: 'Backup storage cannot be injected into application services.' });
-  const railwayRegions = ['sjc', 'iad', 'ams', 'sin'];
-  if (storage.provider === 'railway' && !railwayRegions.includes(storage.region)) {
-    ctx.addIssue({
-      code: z.ZodIssueCode.custom,
-      message: `Railway bucket region must be one of: ${railwayRegions.join(', ')}`,
-      path: ['region'],
-    });
-  }
 });
 
 /** Hosting whose managed engine applies auto-tiering to each storage provider. Anything else would ignore the setting. */
@@ -1951,10 +1943,6 @@ export const environmentSpecSchema = z.preprocess((environment) => withDefaultDa
     }).strict(),
     z.object({
       mode: z.literal('disabled'), reason: z.string().trim().min(1).max(500),
-      retireArchive: z.object({
-        name: z.string().regex(/^[a-z][a-z0-9-]{0,60}$/), provider: z.literal('railway'),
-        externalId: z.string().trim().min(1), projectId: z.string().trim().min(1), environmentId: z.string().trim().min(1),
-      }).strict().optional(),
     }).strict(),
   ]).optional(),
   cache: cacheSpecSchema.optional(),
@@ -2051,14 +2039,14 @@ export const environmentSpecSchema = z.preprocess((environment) => withDefaultDa
     ctx.addIssue({ code: 'custom', path: ['database', 'connections'],
       message: 'database.connections applies only to a database on the app\'s shared Cloud SQL server (placement "app"). A dedicated server, a database hosted on another environment\'s server, AWS and Azure do not take this setting.' });
   }
-  if (restore && (environment.hosting.provider === 'railway' ||
+  if (restore && (
     environment.database?.provider !== nativeDatabaseProvider(environment.hosting.provider) ||
     ('backupRunId' in restore && environment.hosting.provider !== 'cloudrun'))) {
     ctx.addIssue({ code: 'custom', path: ['database', 'restoreCopy'],
       message: 'A recovery copy requires the hosting cloud’s PostgreSQL database. Only Cloud SQL accepts a backup run ID.' });
   }
-  if (environment.database?.automatedBackups && (environment.hosting.provider === 'railway'
-    || environment.database.provider !== nativeDatabaseProvider(environment.hosting.provider))) {
+  if (environment.database?.automatedBackups
+    && environment.database.provider !== nativeDatabaseProvider(environment.hosting.provider)) {
     ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['database', 'automatedBackups'],
       message: 'Automated database backups require the native PostgreSQL database on Google Cloud, AWS or Azure.' });
   }
@@ -2125,9 +2113,6 @@ export const environmentSpecSchema = z.preprocess((environment) => withDefaultDa
   if (environment.database?.credentialAliases !== undefined) {
     ctx.addIssue({ code: 'custom', path: ['database', 'credentialAliases'],
       message: 'database.credentialAliases has been removed. Remove it from the database declaration.' });
-  }
-  if (environment.backups?.mode === 'disabled' && environment.backups.retireArchive && environment.storage?.[environment.backups.retireArchive.name]) {
-    ctx.addIssue({ code: 'custom', path: ['backups', 'retireArchive'], message: 'Remove the retiring archive from desired storage before requesting deletion.' });
   }
   if (environment.backups?.mode === 'daily') {
     for (const field of ['destination', 'runnerImage', 'fileReferenceQueries'] as const) {
@@ -2876,7 +2861,7 @@ export const currentProjectSpecSchema = projectSpecFieldsSchema.superRefine((spe
     const release = environment.ios?.release;
     if (release?.serverEnvironment) {
       const server = spec.environments[release.serverEnvironment];
-      if (environment.hosting.provider !== 'railway' || release.serverEnvironment === environmentName || server?.hosting.provider !== 'cloudrun'
+      if (release.serverEnvironment === environmentName || server?.hosting.provider !== 'cloudrun'
         || server.deploy?.strategy !== 'branch' || server.deploy.trigger === 'native'
         || release.services.some(service => !Object.hasOwn(server.services, service))) {
         ctx.addIssue({ code: 'custom', path: ['environments', environmentName, 'ios', 'release', 'serverEnvironment'],

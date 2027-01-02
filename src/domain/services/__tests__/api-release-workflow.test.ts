@@ -3,21 +3,24 @@ import os from 'node:os';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { parseDocument } from 'yaml';
-import '../../../adapters/providers/railway/railway.adapter.js';
 import { buildBranchDeployWorkflow } from '../github-ops.service.js';
 import { canonicalJsonSha256 } from '../../../lib/canonical-json.js';
 import { environmentDeploymentContractHash } from '../deployment-contract.service.js';
 import { createRequire } from 'node:module';
 import { execFileSync } from 'node:child_process';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, beforeAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { registerImperativeFixtureProvider, unregisterImperativeFixtureProvider } from '../../../test/imperative-fixture-provider.js';
 import type { ApiReleaseSpec } from '../../spec/spec.schema.js';
 import { API_RELEASE_RUNTIME_SOURCE, API_RELEASE_RUNTIME_SHA256, API_RELEASE_EVIDENCE_FILE, API_RELEASE_MAX_BYTES, API_RELEASE_MAX_VERSIONS, buildApiReleaseWorkflowSteps, validateApiReleaseEvidence } from '../api-release-workflow.js';
 import { extractGitHubScript, extractWorkflowShell, installReleaseEvidenceValidator } from './managed-ci-workflow.test-utils.js';
 
+beforeAll(() => { registerImperativeFixtureProvider('fixture-imperative'); });
+afterAll(() => { unregisterImperativeFixtureProvider('fixture-imperative'); });
+
 const sha = 'a'.repeat(40), oldSha = 'b'.repeat(40);
 const identity = {repository: 'owner/app', environment: 'production', sha, runId: 20, workflow: '.github/workflows/deploy.yml'};
 const oldIdentity = {...identity, sha: oldSha, runId: 10};
-const serverValidation = {loader: 'const validatorModule = {exports: {}};', sha256: 'd'.repeat(64), expected: {provider: 'railway', environment: 'production', programFingerprint: 'e'.repeat(64), target: {scope: {}, resources: [], bindingsFingerprint: 'f'.repeat(64)}, requireImmutableImage: true}};
+const serverValidation = {loader: 'const validatorModule = {exports: {}};', sha256: 'd'.repeat(64), expected: {provider: 'fixture-imperative', environment: 'production', programFingerprint: 'e'.repeat(64), target: {scope: {}, resources: [], bindingsFingerprint: 'f'.repeat(64)}, requireImmutableImage: true}};
 const policy = (): ApiReleaseSpec => ({service: 'api', versions: {v1: {path: '/v1', contract: 'api/v1.json', status: 'supported'}}, consumers: {ios: {versions: ['v1']}}, compatibility: {command: 'node check.cjs', workingDirectory: '.'}});
 const server = (value = identity) => ({version: 4, source: {repository: value.repository, sha: value.sha}, environment: value.environment, target: {resources: [{logicalName: 'api'}]}, deploymentContractFingerprint: 'c'.repeat(64)});
 
@@ -204,11 +207,11 @@ describe('emitted API release compatibility runtime', () => {
   it('executes the API gate with real shared server evidence producer/validator and historical policy provenance', async () => {
     const scope = {providerProjectId: 'project-id', providerEnvironmentId: 'production-id'};
     const resources = [{logicalName: 'api', workloadKind: 'web' as const, providerResourceType: 'service' as const, providerResourceId: 'service-id'}];
-    const bindingsFingerprint = canonicalJsonSha256({version: 1, provider: 'railway', environment: 'production', scope, resources});
+    const bindingsFingerprint = canonicalJsonSha256({version: 1, provider: 'fixture-imperative', environment: 'production', scope, resources});
     const projectRuntime = {kind: 'node' as const, version: '24', installCommand: 'true'};
     const currentPolicy = policy(); currentPolicy.versions.v2 = {path: '/v2', contract: 'api/v2.json', status: 'supported'};
     fs.writeFileSync(path.join(workspace, 'api/v2.json'), '{}');
-    const workflow = buildBranchDeployWorkflow('railway', {environmentName: 'production', kind: 'production', branch: 'main', autoDeployOnPush: false, serviceNames: ['api'], providerProjectId: scope.providerProjectId, providerEnvironmentId: scope.providerEnvironmentId, providerServiceIds: ['service-id'], releaseTarget: {scope, resources, bindingsFingerprint}, programFingerprint: 'a'.repeat(64), runtime: projectRuntime, api: currentPolicy}, {includeStep: false});
+    const workflow = buildBranchDeployWorkflow('fixture-imperative', {environmentName: 'production', kind: 'production', branch: 'main', autoDeployOnPush: false, serviceNames: ['api'], providerProjectId: scope.providerProjectId, providerEnvironmentId: scope.providerEnvironmentId, providerServiceIds: ['service-id'], releaseTarget: {scope, resources, bindingsFingerprint}, programFingerprint: 'a'.repeat(64), runtime: projectRuntime, api: currentPolicy}, {includeStep: false});
     const validator = installReleaseEvidenceValidator(workflow.content, dir);
     const steps = parseDocument(workflow.content).toJS().jobs.deploy.steps;
     const sourceIdentity = {...oldIdentity, workflow: workflow.path};

@@ -649,8 +649,6 @@ enum HypervibeResponseMapper {
             switch environment.hosting.provider {
             case "cloudrun":
                 provider = "gcp-pubsub"
-            case "railway":
-                provider = environment.database?.provider ?? "postgres"
             default:
                 provider = environment.hosting.provider
             }

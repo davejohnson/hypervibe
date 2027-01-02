@@ -121,7 +121,7 @@ const accessFields = (access: GitHubAccess) => ({ apiToken: access.accessToken, 
   accessExpiresAt: access.accessExpiresAt, refreshExpiresAt: access.refreshExpiresAt });
 
 /**
- * The read:packages key Railway needs is pasted separately onto this connection. A new sign-in keeps it only for
+ * Any read:packages key is pasted separately onto this connection. A new sign-in keeps it only for
  * the same GitHub account, judged by GitHub's number for it: a name can be renamed and claimed by someone else.
  * A saved sign-in with no recorded number cannot prove whose key it is, so the key is not carried over.
  */

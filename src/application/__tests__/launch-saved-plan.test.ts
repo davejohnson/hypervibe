@@ -15,6 +15,10 @@ import { OPENTOFU_VERSION } from '../../adapters/engine/opentofu/versions.js';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  registerImperativeFixtureProvider,
+  unregisterImperativeFixtureProvider,
+} from '../../test/imperative-fixture-provider.js';
 import { SqliteAdapter } from '../../adapters/db/sqlite.adapter.js';
 import { ProjectSpecRepository } from '../../adapters/db/repositories/spec.repository.js';
 import { createCommandContext } from '../context.js';
@@ -828,36 +832,38 @@ describe('launch exact saved-plan approval', () => {
 
 
   it('routes a source cutover approval to its saved source artifact before planning', async () => {
-    const f = fixture();
-    const source = f.ctx.repos.environments.findByProjectAndName(f.project.id, 'staging')!;
-    const target = f.ctx.repos.environments.create({ projectId: f.project.id, name: 'gcp', platformBindings: { engine: {
-      kind: 'opentofu', importedSecrets: [], migration: { from: 'staging', copiedAt: '2026-01-01T00:00:00Z' },
-    } } });
-    const spec = projectSpecSchema.parse({ version: 1, project: f.project.name, environments: {
-      staging: { hosting: { provider: 'railway' }, services: { web: {} }, domain: 'app.example.com',
-        domainTarget: { environment: 'gcp', service: 'web' }, maintenance: { enabled: true, mode: 'application', page: 'off' } },
-      gcp: { hosting: { provider: 'cloudrun' }, services: { web: {} } },
-    } });
-    new ProjectSpecRepository().insert(f.project.id, 2, spec);
-    const domain = 'app.example.com';
-    const edge = { hostname: domain, accountId: 'account', zoneId: 'zone', routeId: 'route', scriptName: 'maintenance', contentHash: 'marker' };
-    const workloads = { web: { serviceId: 'web-id', workloadKind: 'web' } };
-    const updatedAt = '2026-01-01T00:00:00Z', copiedAt = '2026-01-01T00:01:00Z';
-    f.ctx.repos.environments.updatePlatformBindings(source.id, { maintenance: { mode: 'application', state: 'active', updatedAt, edge, workloads } });
-    f.ctx.repos.environments.updatePlatformBindings(target.id, { engine: { kind: 'opentofu', importedSecrets: [], migration: {
-      from: 'staging', copiedAt, copyAttempt: { id: 'final-attempt', startedAt: updatedAt, status: 'complete' }, storage: [],
-      finalCopy: { sourceEnvironmentId: source.id, targetEnvironmentId: target.id, domain, targetService: 'web', copiedAt, copyAttemptId: 'final-attempt',
-        pauseFingerprint: canonicalJsonSha256({ source: source.id, updatedAt, edge, workloads }), dataFingerprint: canonicalJsonSha256({ storage: [] }) },
-    } } });
-    const action: PlanAction = { id: 'maintenance:staging:traffic', type: 'update', resource: { kind: 'maintenance', name: domain, provider: 'cloudflare' },
-      verified: true, requiresConfirm: true, reason: 'Reviewed traffic route', metadata: { operation: 'maintenanceEdgeRoute', hostname: domain, targetEnvironment: 'gcp', targetService: 'web' } };
-    let routed = false;
-    vi.spyOn(PlanService.prototype, 'plan').mockImplementation(async () => ({ blocked: [], actions: [
-      { id: 'maintenance:staging:edge', type: 'noop', verified: true, resource: { kind: 'maintenance', name: domain, provider: 'cloudflare' },
-        metadata: { operation: 'maintenanceEdgeEnable', hostname: domain } },
-      { id: 'maintenance:staging:workload:web', type: 'noop', verified: true, resource: { kind: 'maintenance', name: 'web', provider: 'railway' },
-        metadata: { operation: 'maintenanceWorkloadSuspend', serviceId: 'web-id', workloadKind: 'web' } }, { ...action, type: routed ? 'noop' : 'update' },
-    ] } as never));
+    registerImperativeFixtureProvider('fixture-imperative');
+    try {
+      const f = fixture();
+      const source = f.ctx.repos.environments.findByProjectAndName(f.project.id, 'staging')!;
+      const target = f.ctx.repos.environments.create({ projectId: f.project.id, name: 'gcp', platformBindings: { engine: {
+        kind: 'opentofu', importedSecrets: [], migration: { from: 'staging', copiedAt: '2026-01-01T00:00:00Z' },
+      } } });
+      const spec = projectSpecSchema.parse({ version: 1, project: f.project.name, environments: {
+        staging: { hosting: { provider: 'fixture-imperative' }, services: { web: {} }, domain: 'app.example.com',
+          domainTarget: { environment: 'gcp', service: 'web' }, maintenance: { enabled: true, mode: 'application', page: 'off' } },
+        gcp: { hosting: { provider: 'cloudrun' }, services: { web: {} } },
+      } });
+      new ProjectSpecRepository().insert(f.project.id, 2, spec);
+      const domain = 'app.example.com';
+      const edge = { hostname: domain, accountId: 'account', zoneId: 'zone', routeId: 'route', scriptName: 'maintenance', contentHash: 'marker' };
+      const workloads = { web: { serviceId: 'web-id', workloadKind: 'web' } };
+      const updatedAt = '2026-01-01T00:00:00Z', copiedAt = '2026-01-01T00:01:00Z';
+      f.ctx.repos.environments.updatePlatformBindings(source.id, { maintenance: { mode: 'application', state: 'active', updatedAt, edge, workloads } });
+      f.ctx.repos.environments.updatePlatformBindings(target.id, { engine: { kind: 'opentofu', importedSecrets: [], migration: {
+        from: 'staging', copiedAt, copyAttempt: { id: 'final-attempt', startedAt: updatedAt, status: 'complete' }, storage: [],
+        finalCopy: { sourceEnvironmentId: source.id, targetEnvironmentId: target.id, domain, targetService: 'web', copiedAt, copyAttemptId: 'final-attempt',
+          pauseFingerprint: canonicalJsonSha256({ source: source.id, updatedAt, edge, workloads }), dataFingerprint: canonicalJsonSha256({ storage: [] }) },
+      } } });
+      const action: PlanAction = { id: 'maintenance:staging:traffic', type: 'update', resource: { kind: 'maintenance', name: domain, provider: 'cloudflare' },
+        verified: true, requiresConfirm: true, reason: 'Reviewed traffic route', metadata: { operation: 'maintenanceEdgeRoute', hostname: domain, targetEnvironment: 'gcp', targetService: 'web' } };
+      let routed = false;
+      vi.spyOn(PlanService.prototype, 'plan').mockImplementation(async () => ({ blocked: [], actions: [
+        { id: 'maintenance:staging:edge', type: 'noop', verified: true, resource: { kind: 'maintenance', name: domain, provider: 'cloudflare' },
+          metadata: { operation: 'maintenanceEdgeEnable', hostname: domain } },
+        { id: 'maintenance:staging:workload:web', type: 'noop', verified: true, resource: { kind: 'maintenance', name: 'web', provider: 'fixture-imperative' },
+          metadata: { operation: 'maintenanceWorkloadSuspend', serviceId: 'web-id', workloadKind: 'web' } }, { ...action, type: routed ? 'noop' : 'update' },
+      ] } as never));
     const saved = f.ctx.repos.runs.create({ projectId: f.project.id, environmentId: source.id, type: 'plan', plan: {
       kind: 'hv_plan', scope: 'full', environmentName: 'staging', specRevision: 2, observedFingerprint: null, actions: [action],
     } });
@@ -875,6 +881,9 @@ describe('launch exact saved-plan approval', () => {
     expect(sourceApply).toHaveBeenCalledWith({ project: f.project.id, planId: saved.id, confirmActions: [action.id] });
     expect(sourceApply.mock.invocationCallOrder[0]).toBeLessThan(sourcePlan.mock.invocationCallOrder[0]!);
     expect(f.apply).not.toHaveBeenCalled();
+    } finally {
+      unregisterImperativeFixtureProvider('fixture-imperative');
+    }
   });
 
   it('batches DNS zone discovery across multiple hostnames in one needs_dns response', async () => {

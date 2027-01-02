@@ -1,4 +1,5 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, beforeAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { registerImperativeFixtureProvider, unregisterImperativeFixtureProvider } from '../../test/imperative-fixture-provider.js';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -10,19 +11,22 @@ import { PlanService } from '../../domain/plan/plan.service.js';
 import { SpecStore } from '../../domain/spec/spec.store.js';
 import type { Project } from '../../domain/entities/project.entity.js';
 
+beforeAll(() => { registerImperativeFixtureProvider('fixture-imperative'); });
+afterAll(() => { unregisterImperativeFixtureProvider('fixture-imperative'); });
+
 // User policy evidence: retained API versions must not disappear with a spec edit,
 // and retirement must require exact action confirmation before any provider work.
 describe('API policy through ordinary plan and apply', () => {
   let directory: string; let ctx: CommandContext; let project: Project;
   const desired = () => ({ version: 1, project: project.name, gitRemoteUrl: project.gitRemoteUrl,
     runtime: { kind: 'node', version: '24' }, environments: { production: {
-      hosting: { provider: 'railway' }, services: { api: {} }, deploy: { strategy: 'branch', trigger: 'ci', autoDeploy: false },
+      hosting: { provider: 'fixture-imperative' }, services: { api: {} }, deploy: { strategy: 'branch', trigger: 'ci', autoDeploy: false },
       api: { service: 'api', versions: { v1: { path: '/v1', contract: 'api/v1.json' } }, compatibility: { command: 'npm test' } },
     } } });
   beforeEach(() => {
     directory = mkdtempSync(path.join(tmpdir(), 'hv-api-policy-'));
     SqliteAdapter.resetInstance(); SqliteAdapter.getInstance(path.join(directory, 'test.db')).migrate();
-    ctx = createCommandContext(); project = ctx.repos.projects.create({ name: 'api-policy', defaultPlatform: 'railway', gitRemoteUrl: 'https://github.com/acme/api-policy.git' });
+    ctx = createCommandContext(); project = ctx.repos.projects.create({ name: 'api-policy', defaultPlatform: 'fixture-imperative', gitRemoteUrl: 'https://github.com/acme/api-policy.git' });
     vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('No provider request is authorized in policy acceptance'));
   });
   afterEach(() => { vi.restoreAllMocks(); SqliteAdapter.resetInstance(); rmSync(directory, { recursive: true, force: true }); });
@@ -50,7 +54,7 @@ describe('API policy through ordinary plan and apply', () => {
   it('rejects a policy plan from another project even when desired hashes and revisions match', async () => {
     const store = new SpecStore(); store.replace(project, desired());
     const first = await plan();
-    const other = ctx.repos.projects.create({ name: 'other-app', defaultPlatform: 'railway', gitRemoteUrl: 'https://github.com/acme/other-app.git' });
+    const other = ctx.repos.projects.create({ name: 'other-app', defaultPlatform: 'fixture-imperative', gitRemoteUrl: 'https://github.com/acme/other-app.git' });
     const otherSpec = store.replace(other, { ...desired(), project: other.name, gitRemoteUrl: other.gitRemoteUrl });
     const otherEnv = ctx.repos.environments.create({ projectId: other.id, name: 'production' });
     const outcome = await executePlanApply(ctx, { project: other, spec: otherSpec.spec, specRevision: otherSpec.revision, planId: first.planRunId, confirmActions: [first.actions[0].id] });

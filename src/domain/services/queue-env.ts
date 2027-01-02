@@ -11,7 +11,7 @@ export { queueEnvVarSuffix } from './gcp-runtime-env.js';
  * Env var contract for spec queues, mirroring database-env.ts. Every
  * environment with queues gets QUEUE_BACKEND and QUEUE_NAMES; Pub/Sub
  * environments additionally get fully-qualified topic/subscription
- * resource names per queue. Postgres-backed queues (Railway) need
+ * resource names per queue. Postgres-backed queues need
  * nothing further — DATABASE_URL is already injected and libraries
  * like pg-boss/graphile-worker ride it.
  *

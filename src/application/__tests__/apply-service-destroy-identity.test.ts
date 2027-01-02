@@ -1,4 +1,5 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, beforeAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { registerImperativeFixtureProvider, unregisterImperativeFixtureProvider } from '../../test/imperative-fixture-provider.js';
 import { mkdtempSync, rmSync } from 'fs';
 import { tmpdir } from 'os';
 import path from 'path';
@@ -22,6 +23,9 @@ import { bindingIdentityFingerprint } from '../../domain/services/binding-identi
 import { providerRegistry } from '../../domain/registry/provider.registry.js';
 import { z } from 'zod';
 
+beforeAll(() => { registerImperativeFixtureProvider('fixture-imperative'); });
+afterAll(() => { unregisterImperativeFixtureProvider('fixture-imperative'); });
+
 // Synthetic lifecycle owners exercise shared safety without restoring cloud CRUD.
 for (const [name, teardownBoundary] of [['fixture-hosting', 'services'], ['fixture-regional-hosting', 'project']] as const) {
   providerRegistry.register({
@@ -40,7 +44,7 @@ for (const [name, teardownBoundary] of [['fixture-hosting', 'services'], ['fixtu
 }
 
 const target = {
-  provider: 'railway',
+  provider: 'fixture-imperative',
   projectId: 'rail-project',
   environmentId: 'rail-environment',
   serviceName: 'web',
@@ -60,7 +64,7 @@ function projectSpec(): ProjectSpec {
     project: 'service-destroy-identity',
     environments: {
       staging: {
-        hosting: { provider: 'railway' },
+        hosting: { provider: 'fixture-imperative' },
         services: {},
       },
     },

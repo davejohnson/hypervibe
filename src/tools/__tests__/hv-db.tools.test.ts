@@ -14,7 +14,6 @@ import { ComponentRepository } from '../../adapters/db/repositories/component.re
 import { ConnectionRepository } from '../../adapters/db/repositories/connection.repository.js';
 import { AuditRepository } from '../../adapters/db/repositories/audit.repository.js';
 import { getSecretStore } from '../../adapters/secrets/secret-store.js';
-import { RailwayAdapter } from '../../adapters/providers/railway/railway.adapter.js';
 import { CloudSqlAdapter } from '../../adapters/providers/gcp/cloudsql.adapter.js';
 import { RdsAdapter } from '../../adapters/providers/aws/rds.adapter.js';
 import { DatabaseAdapter } from '../../adapters/providers/database/database.adapter.js';
@@ -62,42 +61,29 @@ function seedDbProject() {
   new ComponentRepository().create({
     environmentId: environment.id,
     type: 'postgres',
-    bindings: { provider: 'railway', connectionString: 'postgres://user:secretpw@db.example.com:5432/app' },
+    bindings: { provider: 'cloudsql', connectionString: 'postgres://user:secretpw@db.example.com:5432/app' },
     externalId: 'db-1',
   });
   return { project, environment };
 }
 
-function seedInternalRailwayDbProject() {
-  const project = new ProjectRepository().create({ name: 'rail-db-app', defaultPlatform: 'railway' });
+function seedMissingConnectionCloudSqlProject() {
+  const project = new ProjectRepository().create({ name: 'cloudsql-missing-app', defaultPlatform: 'cloudrun' });
   const environment = new EnvironmentRepository().create({
     projectId: project.id,
     name: 'production',
-    platformBindings: {
-      provider: 'railway',
-      projectId: 'rail-proj-1',
-      environmentId: 'rail-env-1',
-    },
+    platformBindings: { provider: 'cloudrun', projectId: 'gcp-project' },
   });
   new ComponentRepository().create({
     environmentId: environment.id,
     type: 'postgres',
-    externalId: 'rail-db-svc-1',
+    externalId: 'production-postgres',
     bindings: {
-      provider: 'railway',
-      projectId: 'rail-proj-1',
-      connectionUrl: '${{Postgres.DATABASE_URL}}',
+      provider: 'cloudsql',
+      connectionName: 'gcp-project:us-central1:production-postgres',
     },
   });
   return { project, environment };
-}
-
-function seedVerifiedRailwayConnection() {
-  const connection = new ConnectionRepository().create({
-    provider: 'railway',
-    credentialsEncrypted: getSecretStore().encryptObject({ apiToken: 'railway-token' }),
-  });
-  new ConnectionRepository().updateStatus(connection.id, 'verified');
 }
 
 function seedCloudSqlDbProject() {
@@ -220,24 +206,24 @@ describe('hv_db_query', () => {
     await t.close();
   });
 
-  it('returns hosting-provider setup when managed database access lacks a connection', async () => {
-    seedInternalRailwayDbProject();
-    const readVariables = vi.spyOn(RailwayAdapter.prototype, 'getServiceVariables').mockResolvedValue({});
+  it('returns database-provider setup when managed database access lacks a connection', async () => {
+    seedMissingConnectionCloudSqlProject();
+    const acquire = vi.spyOn(CloudSqlAdapter.prototype, 'acquireTemporaryDatabaseAccess');
     const query = vi.spyOn(DatabaseAdapter.prototype, 'query');
     const t = await makeClient();
     const result = await t.call('hv_db_query', {
-      project: 'rail-db-app',
+      project: 'cloudsql-missing-app',
       env: 'production',
       sql: 'SELECT 1',
     });
 
     expect(result.error.code).toBe('MISSING_CONNECTION');
     expectActionableConnectionSetup(result.error.details.connectionSetup, {
-      provider: 'railway',
-      project: 'rail-db-app',
+      provider: 'cloudsql',
+      project: 'cloudsql-missing-app',
     });
     expect(result.next).toEqual(['hv_connections']);
-    expect(readVariables).not.toHaveBeenCalled();
+    expect(acquire).not.toHaveBeenCalled();
     expect(query).not.toHaveBeenCalled();
     await t.close();
   });
@@ -251,15 +237,18 @@ describe('hv_db_query', () => {
     await t.close();
   });
 
-  it('rejects private provider hosts passed as direct query URLs', async () => {
+  it('rejects private provider hosts, trailing-dot internal hosts, and malformed Postgres URLs', async () => {
     const t = await makeClient();
-    const result = await t.call('hv_db_query', {
-      connectionUrl: 'postgresql://user:pw@postgres.railway.internal:5432/app',
-      sql: 'SELECT 1',
-    });
-    expect(result.ok).toBe(false);
-    expect(result.error.code).toBe('VALIDATION');
-    expect(result.error.message).toContain('not externally reachable');
+    for (const connectionUrl of [
+      'postgresql://user:pw@postgres.railway.internal:5432/app',
+      'postgresql://user:pw@postgres.railway.internal.:5432/app',
+      'postgresql://user:pw@bad host:5432/app',
+    ]) {
+      const result = await t.call('hv_db_query', { connectionUrl, sql: 'SELECT 1' });
+      expect(result.ok).toBe(false);
+      expect(result.error.code).toBe('VALIDATION');
+      expect(result.error.message).toContain('not externally reachable');
+    }
     await t.close();
   });
 
@@ -286,37 +275,6 @@ describe('hv_db_query', () => {
     const result = await t.call('hv_db_query', { connectionUrl: URL, sql: '/* hi */ DROP TABLE users' });
     expect(result.ok).toBe(false);
     expect(result.error.code).toBe('CONFIRM_REQUIRED');
-    await t.close();
-  });
-
-  it('blocks a private Railway database query without creating public access', async () => {
-    seedInternalRailwayDbProject();
-    seedVerifiedRailwayConnection();
-    vi.spyOn(RailwayAdapter.prototype, 'getServiceVariables').mockResolvedValue({
-      PGUSER: 'postgres',
-      POSTGRES_PASSWORD: 'secret',
-      PGDATABASE: 'app',
-      DATABASE_URL: 'postgresql://postgres:secret@postgres.railway.internal:5432/app',
-    });
-    vi.spyOn(RailwayAdapter.prototype, 'getTcpProxy').mockResolvedValue(null);
-    const deleteProxy = vi.spyOn(RailwayAdapter.prototype, 'deleteTcpProxy').mockResolvedValue();
-    const query = vi.spyOn(DatabaseAdapter.prototype, 'query');
-    const t = await makeClient();
-    const result = await t.call('hv_db_query', { project: 'rail-db-app', env: 'production', sql: 'SELECT 1' });
-
-    expect(result.ok).toBe(false);
-    expect(result.error).toMatchObject({
-      code: 'NOT_FOUND',
-      details: {
-        provider: 'railway',
-        resourceCreated: false,
-        cleanup: 'not_needed',
-      },
-    });
-    expect(result.hint).toContain('--ssh');
-    expect(JSON.stringify(result)).not.toContain('secret');
-    expect(query).not.toHaveBeenCalled();
-    expect(deleteProxy).not.toHaveBeenCalled();
     await t.close();
   });
 
@@ -388,19 +346,18 @@ describe('hv_db_query', () => {
   });
 
   it('rejects unsafe SQL before reading provider configuration or querying the database', async () => {
-    seedInternalRailwayDbProject();
-    seedVerifiedRailwayConnection();
-    const readVariables = vi.spyOn(RailwayAdapter.prototype, 'getServiceVariables').mockResolvedValue({});
+    seedCloudSqlDbProject();
+    const acquire = vi.spyOn(CloudSqlAdapter.prototype, 'acquireTemporaryDatabaseAccess');
     const query = vi.spyOn(DatabaseAdapter.prototype, 'query');
     const t = await makeClient();
 
     const result = await t.call('hv_db_query', {
-      project: 'rail-db-app', env: 'production', sql: 'SELECT 1; DROP TABLE users',
+      project: 'cloudsql-db-app', env: 'production', sql: 'SELECT 1; DROP TABLE users',
     });
 
     expect(result.ok).toBe(false);
     expect(result.error.code).toBe('VALIDATION');
-    expect(readVariables).not.toHaveBeenCalled();
+    expect(acquire).not.toHaveBeenCalled();
     expect(query).not.toHaveBeenCalled();
     await t.close();
   });
@@ -499,7 +456,7 @@ describe('hv_db_query', () => {
 
     expect(result.ok).toBe(true);
     expect(result.data.access).toMatchObject({
-      provider: 'railway',
+      provider: 'cloudsql',
       mode: 'existing',
       leaseCreated: false,
       cleanup: 'no_op',

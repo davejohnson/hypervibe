@@ -330,7 +330,7 @@ export async function applyMaintenanceAction(params: {
       // may be stopped only by a plan reviewed for its own deployment identity.
       const deploymentId = stringField(params.action, 'deploymentId');
       const environmentId = stringField(params.action, 'providerEnvironmentId');
-      if (deploymentId && (params.environmentSpec.hosting.provider !== 'railway' || !environmentId
+      if (deploymentId && (!environmentId
         || observed.environmentId !== environmentId || snapshot.serviceId !== serviceId
         || (snapshot.environmentId && snapshot.environmentId !== environmentId)
         || (observed.state === 'running' && observed.deploymentId !== deploymentId))) {

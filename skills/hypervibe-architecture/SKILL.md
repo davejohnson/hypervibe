@@ -171,7 +171,7 @@ Read only the references relevant to the current task:
 
 - **Background workers & wake contract** (`mode: "on-demand"` vs `continuous` vs `cron`, portable `/_hypervibe/drain` contract, Node.js and Python wake helpers):
   [references/workers.md](references/workers.md)
-- **Migrations, consolidation & zero-downtime cutovers** (tracing live routes, existing-app inspection, Railway-to-cloud data moves, HTTPS certificate continuity, retiring old resources):
+- **Migrations, consolidation & zero-downtime cutovers** (tracing live routes, existing-app inspection, environment data moves, HTTPS certificate continuity, retiring old resources):
   [references/migrations.md](references/migrations.md)
 - **Cloud architecture sheets** (read the target cloud's sheet before finalizing topology, costs, or limits):
   - [Google Cloud reference](references/gcp.md)

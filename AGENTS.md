@@ -32,8 +32,7 @@ chains of checks that verify one another.
   secret import and apply approvals distinct. Preserve secret redaction and
   credential scope, including in plans, state and diagnostics. Follow the
   [managed secret rules](docs/development/connections.md#managed-runtime-secrets).
-- Hypervibe manages private, pinned OpenTofu for GCP, AWS and Azure. Preserve
-  existing Railway apps and data. Keep MCP and CLI thin over `src/application`
+- Hypervibe manages private, pinned OpenTofu for GCP, AWS and Azure. Keep MCP and CLI thin over `src/application`
   and provider behavior behind registered capabilities. [Architecture](ARCHITECTURE.md)
 
 <a id="read-the-relevant-contracts"></a>

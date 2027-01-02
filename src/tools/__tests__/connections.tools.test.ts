@@ -17,7 +17,6 @@ import { AuditRepository } from '../../adapters/db/repositories/audit.repository
 import { getSecretStore } from '../../adapters/secrets/secret-store.js';
 import * as envParser from '../../utils/env-parser.js';
 // Importing adapters registers providers in the registry.
-import { RailwayAdapter } from '../../adapters/providers/railway/railway.adapter.js';
 import { GitHubAdapter } from '../../adapters/providers/github/github.adapter.js';
 import {
   registerCloudflarePluginForTest,
@@ -34,7 +33,7 @@ import {
   type StripePluginModule,
 } from '../../test/stripe-plugin-fixture.js';
 import { S3StorageAdapter } from '../../adapters/providers/aws/s3.adapter.js';
-import '../../adapters/providers/gcp/cloudrun.adapter.js';
+import { registerImperativeFixtureProvider } from '../../test/imperative-fixture-provider.js';
 
 vi.mock('../../domain/services/gcp-bootstrap.service.js', async (original) => {
   const actual = await original<typeof import('../../domain/services/gcp-bootstrap.service.js')>();
@@ -91,7 +90,7 @@ afterEach(() => {
   vi.mocked(runGcpProjectRemoval).mockReset();
   vi.mocked(runAwsSetupRemoval).mockReset();
   vi.mocked(runAzureSetupRemoval).mockReset();
-  delete process.env.HV_TEST_RAILWAY_TOKEN;
+  delete process.env.HV_TEST_CLOUDFLARE_TOKEN;
   for (const name of githubTokenEnvironmentNames) {
     const original = originalGitHubTokenEnvironment[name];
     if (original === undefined) {
@@ -397,24 +396,29 @@ describe('hv_connections', () => {
   });
 
   it('returns an exact token label and read-only package permissions for a single missing GitHub role', async () => {
-    const project = new ProjectRepository().create({ name: 'package-app', defaultPlatform: 'railway' });
-    new ProjectSpecRepository().insert(project.id, 1, projectSpecSchema.parse({ version: 1, project: project.name,
-      gitRemoteUrl: 'https://github.com/acme/example', environments: {
-        staging: { hosting: { provider: 'railway' }, services: { web: {} }, deploy: { strategy: 'branch', trigger: 'ci', branch: 'main' } },
-      } }));
-    const t = await makeClient();
-    const input = { provider: 'github', action: 'describe', role: 'packageReadToken', project: project.name, environment: 'staging' };
-    const described = await t.call('hv_connections', input);
-    expect(described.agentInstruction?.message).toContain('Never use browser automation');
-    const setup = described.data.connectionSetup;
-    expect(setup.roles).toHaveLength(1);
-    expect(setup.tokenType).not.toMatch(/repo|workflow/i);
-    expect(setup.requiredPermissions).toEqual(['read:packages']);
-    expect(setup.roles[0].tokenLabel).toBe('package-app / staging: HYPERVIBE_GITHUB_PACKAGES_TOKEN (read:packages)');
-    expect(new URL(setup.recommendedSetupUrl).searchParams.get('description')).toBe(setup.roles[0].tokenLabel);
-    expect(new URL(setup.recommendedSetupUrl).searchParams.get('scopes')).toBe('read:packages');
-    expect((await t.call('hv_connections', input)).data.connectionSetup).toEqual(setup);
-    await t.close();
+    const unregister = registerImperativeFixtureProvider();
+    try {
+      const project = new ProjectRepository().create({ name: 'package-app', defaultPlatform: 'fixture-hosting' });
+      new ProjectSpecRepository().insert(project.id, 1, projectSpecSchema.parse({ version: 1, project: project.name,
+        gitRemoteUrl: 'https://github.com/acme/example', environments: {
+          staging: { hosting: { provider: 'fixture-hosting' }, services: { web: {} }, deploy: { strategy: 'branch', trigger: 'ci', branch: 'main' } },
+        } }));
+      const t = await makeClient();
+      const input = { provider: 'github', action: 'describe', role: 'packageReadToken', project: project.name, environment: 'staging' };
+      const described = await t.call('hv_connections', input);
+      expect(described.agentInstruction?.message).toContain('Never use browser automation');
+      const setup = described.data.connectionSetup;
+      expect(setup.roles).toHaveLength(1);
+      expect(setup.tokenType).not.toMatch(/repo|workflow/i);
+      expect(setup.requiredPermissions).toEqual(['read:packages']);
+      expect(setup.roles[0].tokenLabel).toBe('package-app / staging: HYPERVIBE_GITHUB_PACKAGES_TOKEN (read:packages)');
+      expect(new URL(setup.recommendedSetupUrl).searchParams.get('description')).toBe(setup.roles[0].tokenLabel);
+      expect(new URL(setup.recommendedSetupUrl).searchParams.get('scopes')).toBe('read:packages');
+      expect((await t.call('hv_connections', input)).data.connectionSetup).toEqual(setup);
+      await t.close();
+    } finally {
+      unregister();
+    }
   });
 
   it('still answers setup requests that name GitHub\'s old roles, with the sign-in', async () => {
@@ -547,14 +551,14 @@ describe('hv_connections', () => {
   it('rejects fields for a different connection action before any mutation', async () => {
     const t = await makeClient();
     const cases = [
-      { provider: 'railway', action: 'verify', credentials: { apiToken: 'do-not-save' } },
-      { provider: 'railway', action: 'remove', adminAccessTokenRef: 'env:ADMIN_TOKEN' },
-      { provider: 'railway', action: 'add', gcpProjectId: 'wrong-mode' },
-      { provider: 'railway', action: 'add', gcsAccess: 'inspect' },
-      { provider: 'railway', action: 'add', memorystoreAccess: 'inspect' },
-      { provider: 'railway', action: 'add', queueAccess: 'lifecycle' },
-      { provider: 'railway', action: 'add', adminAuth: 'default' },
-      { provider: 'railway', action: 'prepare', credentialsRef: 'env:RAILWAY_TOKEN' },
+      { provider: 'cloudflare', action: 'verify', credentials: { apiToken: 'do-not-save' } },
+      { provider: 'cloudflare', action: 'remove', adminAccessTokenRef: 'env:ADMIN_TOKEN' },
+      { provider: 'cloudflare', action: 'add', gcpProjectId: 'wrong-mode' },
+      { provider: 'cloudflare', action: 'add', gcsAccess: 'inspect' },
+      { provider: 'cloudflare', action: 'add', memorystoreAccess: 'inspect' },
+      { provider: 'cloudflare', action: 'add', queueAccess: 'lifecycle' },
+      { provider: 'cloudflare', action: 'add', adminAuth: 'default' },
+      { provider: 'cloudflare', action: 'prepare', credentialsRef: 'env:CLOUDFLARE_TOKEN' },
       { provider: 'cloudrun', action: 'bootstrap', gcpProjectId: 'vibe-project', credentials: {} },
       { provider: 'cloudrun', action: 'bootstrap', gcpProjectId: 'vibe-project', adminAccessTokenRef: 'env:ADMIN_TOKEN' },
     ];
@@ -940,7 +944,7 @@ describe('hv_connections', () => {
       { queueAccess: 'lifecycle' },
     ]) {
       const result = await t.call('hv_connections', {
-        provider: 'railway',
+        provider: 'cloudflare',
         action: 'prepare',
         ...capability,
       });
@@ -1089,7 +1093,7 @@ describe('hv_connections', () => {
 
   it('still requires credentials for providers without a native CLI credential chain', async () => {
     const t = await makeClient();
-    const result = await t.call('hv_connections', { provider: 'railway' });
+    const result = await t.call('hv_connections', { provider: 'cloudflare' });
 
     expect(result.ok).toBe(false);
     expect(result.error.message).toContain('credentials are required');
@@ -1097,14 +1101,14 @@ describe('hv_connections', () => {
   });
 
   it('accepts explicit project context for add and returns it without changing provider scope', async () => {
-    const project = new ProjectRepository().create({ name: 'connection-app', defaultPlatform: 'railway' });
-    vi.spyOn(RailwayAdapter.prototype, 'connect').mockResolvedValue();
-    vi.spyOn(RailwayAdapter.prototype, 'verify').mockResolvedValue({ success: true });
+    const project = new ProjectRepository().create({ name: 'connection-app', defaultPlatform: 'cloudrun' });
+    vi.spyOn(cloudflarePlugin.CloudflareAdapter.prototype, 'connect').mockImplementation(() => undefined);
+    vi.spyOn(cloudflarePlugin.CloudflareAdapter.prototype, 'verify').mockResolvedValue({ success: true });
 
     const t = await makeClient();
     const result = await t.call('hv_connections', {
       project: project.name,
-      provider: 'railway',
+      provider: 'cloudflare',
       credentials: { apiToken: 'token-123' },
     });
 
@@ -1115,16 +1119,15 @@ describe('hv_connections', () => {
   });
 
   it('add stores credentials and auto-verifies in one call', async () => {
-    vi.spyOn(RailwayAdapter.prototype, 'connect').mockResolvedValue();
-    vi.spyOn(RailwayAdapter.prototype, 'verify').mockResolvedValue({
+    vi.spyOn(cloudflarePlugin.CloudflareAdapter.prototype, 'connect').mockImplementation(() => undefined);
+    vi.spyOn(cloudflarePlugin.CloudflareAdapter.prototype, 'verify').mockResolvedValue({
       success: true,
       email: 'dev@example.com',
-      workspaceId: 'ws-1',
     });
 
     const t = await makeClient();
     const result = await t.call('hv_connections', {
-      provider: 'railway',
+      provider: 'cloudflare',
       credentials: { apiToken: 'token-123' },
     });
 
@@ -1132,20 +1135,20 @@ describe('hv_connections', () => {
     expect(result.data.status).toBe('verified');
     expect(result.data.email).toBe('dev@example.com');
 
-    const connection = new ConnectionRepository().findByProvider('railway');
+    const connection = new ConnectionRepository().findByProvider('cloudflare');
     expect(connection?.status).toBe('verified');
     await t.close();
   });
 
   it('add can resolve a token from a local env ref without echoing it', async () => {
-    process.env.HV_TEST_RAILWAY_TOKEN = 'token-from-env-ref';
-    vi.spyOn(RailwayAdapter.prototype, 'connect').mockResolvedValue();
-    vi.spyOn(RailwayAdapter.prototype, 'verify').mockResolvedValue({ success: true });
+    process.env.HV_TEST_CLOUDFLARE_TOKEN = 'token-from-env-ref';
+    vi.spyOn(cloudflarePlugin.CloudflareAdapter.prototype, 'connect').mockImplementation(() => undefined);
+    vi.spyOn(cloudflarePlugin.CloudflareAdapter.prototype, 'verify').mockResolvedValue({ success: true });
 
     const t = await makeClient();
     const result = await t.call('hv_connections', {
-      provider: 'railway',
-      credentialsRef: 'env:HV_TEST_RAILWAY_TOKEN',
+      provider: 'cloudflare',
+      credentialsRef: 'env:HV_TEST_CLOUDFLARE_TOKEN',
       credentialsKey: 'apiToken',
     });
 
@@ -1154,16 +1157,16 @@ describe('hv_connections', () => {
     expect(result.data.credentialsSource).toBe('env');
     expect(JSON.stringify(result)).not.toContain('token-from-env-ref');
 
-    const connection = new ConnectionRepository().findByProvider('railway')!;
+    const connection = new ConnectionRepository().findByProvider('cloudflare')!;
     const decrypted = getSecretStore().decryptObject<{ apiToken: string }>(connection.credentialsEncrypted);
     expect(decrypted.apiToken).toBe('token-from-env-ref');
     expect(new AuditRepository().findByAction('connection.created')[0]?.details).toEqual({
-      provider: 'railway',
+      provider: 'cloudflare',
       scope: null,
       credentialsSource: 'env',
-      credentialsRef: 'env:HV_TEST_RAILWAY_TOKEN',
+      credentialsRef: 'env:HV_TEST_CLOUDFLARE_TOKEN',
       credentialsKey: 'apiToken',
-      credentialsResolution: { apiToken: { resolvedRef: 'env:HV_TEST_RAILWAY_TOKEN', sourceKey: 'HV_TEST_RAILWAY_TOKEN' } },
+      credentialsResolution: { apiToken: { resolvedRef: 'env:HV_TEST_CLOUDFLARE_TOKEN', sourceKey: 'HV_TEST_CLOUDFLARE_TOKEN' } },
     });
     await t.close();
   });
@@ -1172,16 +1175,16 @@ describe('hv_connections', () => {
     const envPath = path.join(tempDir, '.env');
     writeFileSync(envPath, [
       '# local provider tokens',
-      'export HYPERVIBE_RAILWAY_TOKEN=token-from-dotenv-ref',
+      'export HYPERVIBE_CLOUDFLARE_TOKEN=token-from-dotenv-ref',
       '',
     ].join('\n'));
-    vi.spyOn(RailwayAdapter.prototype, 'connect').mockResolvedValue();
-    vi.spyOn(RailwayAdapter.prototype, 'verify').mockResolvedValue({ success: true });
+    vi.spyOn(cloudflarePlugin.CloudflareAdapter.prototype, 'connect').mockImplementation(() => undefined);
+    vi.spyOn(cloudflarePlugin.CloudflareAdapter.prototype, 'verify').mockResolvedValue({ success: true });
 
     const t = await makeClient();
     const result = await t.call('hv_connections', {
-      provider: 'railway',
-      credentialsRef: `dotenv:${envPath}#HYPERVIBE_RAILWAY_TOKEN`,
+      provider: 'cloudflare',
+      credentialsRef: `dotenv:${envPath}#HYPERVIBE_CLOUDFLARE_TOKEN`,
     });
 
     expect(result.ok).toBe(true);
@@ -1189,10 +1192,10 @@ describe('hv_connections', () => {
     expect(result.data.credentialsSource).toBe('dotenv');
     expect(JSON.stringify(result)).not.toContain('token-from-dotenv-ref');
 
-    const connection = new ConnectionRepository().findByProvider('railway')!;
+    const connection = new ConnectionRepository().findByProvider('cloudflare')!;
     const decrypted = getSecretStore().decryptObject<{ apiToken: string }>(connection.credentialsEncrypted);
     expect(decrypted.apiToken).toBe('token-from-dotenv-ref');
-    expect(new AuditRepository().findByAction('connection.created')[0]?.details).toMatchObject({ credentialsRef: `dotenv:${envPath}#HYPERVIBE_RAILWAY_TOKEN` });
+    expect(new AuditRepository().findByAction('connection.created')[0]?.details).toMatchObject({ credentialsRef: `dotenv:${envPath}#HYPERVIBE_CLOUDFLARE_TOKEN` });
     await t.close();
   });
 
@@ -1310,29 +1313,29 @@ describe('hv_connections', () => {
   });
 
   it('does not expose malformed private JSON in credential-reference parse diagnostics', async () => {
-    process.env.HV_TEST_RAILWAY_TOKEN = '{private-malformed-json';
+    process.env.HV_TEST_CLOUDFLARE_TOKEN = '{private-malformed-json';
     const t = await makeClient();
-    const result = await t.call('hv_connections', { provider: 'railway', credentialsRef: 'env:HV_TEST_RAILWAY_TOKEN' });
+    const result = await t.call('hv_connections', { provider: 'cloudflare', credentialsRef: 'env:HV_TEST_CLOUDFLARE_TOKEN' });
     expect(result.ok).toBe(false);
     expect(result.error.message).toBe('credentialsRef JSON must resolve to a valid object.');
     expect(JSON.stringify(result)).not.toContain('private-malformed-json');
-    expect(new ConnectionRepository().findByProvider('railway')).toBeNull();
+    expect(new ConnectionRepository().findByProvider('cloudflare')).toBeNull();
     expect(new AuditRepository().findByAction('connection.created')).toEqual([]);
     await t.close();
   });
 
   it('scrubs exact credential values from declared and resolved source metadata before auditing', async () => {
-    process.env.HV_TEST_RAILWAY_TOKEN = 'HV_TEST_RAILWAY_TOKEN';
-    vi.spyOn(RailwayAdapter.prototype, 'connect').mockResolvedValue();
-    vi.spyOn(RailwayAdapter.prototype, 'verify').mockResolvedValue({ success: true });
+    process.env.HV_TEST_CLOUDFLARE_TOKEN = 'HV_TEST_CLOUDFLARE_TOKEN';
+    vi.spyOn(cloudflarePlugin.CloudflareAdapter.prototype, 'connect').mockImplementation(() => undefined);
+    vi.spyOn(cloudflarePlugin.CloudflareAdapter.prototype, 'verify').mockResolvedValue({ success: true });
     const t = await makeClient();
-    const result = await t.call('hv_connections', { provider: 'railway', credentialsRef: 'env:HV_TEST_RAILWAY_TOKEN' });
+    const result = await t.call('hv_connections', { provider: 'cloudflare', credentialsRef: 'env:HV_TEST_CLOUDFLARE_TOKEN' });
     expect(result.ok).toBe(true);
     const details = new AuditRepository().findByAction('connection.created')[0]?.details;
     expect(details).toMatchObject({ credentialsRef: 'env:[redacted]',
       credentialsResolution: { apiToken: { resolvedRef: 'env:[redacted]', sourceKey: '[redacted]' } } });
-    expect(JSON.stringify(details)).not.toContain('HV_TEST_RAILWAY_TOKEN');
-    expect(JSON.stringify(result)).not.toContain('HV_TEST_RAILWAY_TOKEN');
+    expect(JSON.stringify(details)).not.toContain('HV_TEST_CLOUDFLARE_TOKEN');
+    expect(JSON.stringify(result)).not.toContain('HV_TEST_CLOUDFLARE_TOKEN');
     await t.close();
   });
 
@@ -1450,15 +1453,15 @@ describe('hv_connections', () => {
   });
 
   it('add keeps the connection but returns PROVIDER_ERROR when verification fails', async () => {
-    vi.spyOn(RailwayAdapter.prototype, 'connect').mockResolvedValue();
-    vi.spyOn(RailwayAdapter.prototype, 'verify').mockResolvedValue({
+    vi.spyOn(cloudflarePlugin.CloudflareAdapter.prototype, 'connect').mockImplementation(() => undefined);
+    vi.spyOn(cloudflarePlugin.CloudflareAdapter.prototype, 'verify').mockResolvedValue({
       success: false,
       error: 'invalid token',
     });
 
     const t = await makeClient();
     const result = await t.call('hv_connections', {
-      provider: 'railway',
+      provider: 'cloudflare',
       credentials: { apiToken: 'bad-token' },
     });
 
@@ -1466,10 +1469,10 @@ describe('hv_connections', () => {
     expect(result.error.code).toBe('PROVIDER_ERROR');
     expect(result.error.message).toContain('invalid token');
     expect(result.hint).toContain('saved');
-    expect(result.hint).toContain('Railway Account API token');
-    expect(result.hint).toContain('https://railway.com/account/tokens');
+    expect(result.hint).toContain('Cloudflare Account API Token');
+    expect(result.hint).toContain('https://dash.cloudflare.com/');
 
-    const connection = new ConnectionRepository().findByProvider('railway');
+    const connection = new ConnectionRepository().findByProvider('cloudflare');
     expect(connection).not.toBeNull();
     expect(connection?.status).toBe('failed');
     await t.close();
@@ -1478,26 +1481,26 @@ describe('hv_connections', () => {
   it('rejects add without credentials and rejects invalid credential shapes', async () => {
     const t = await makeClient();
 
-    const missing = await t.call('hv_connections', { provider: 'railway' });
+    const missing = await t.call('hv_connections', { provider: 'cloudflare' });
     expect(missing.ok).toBe(false);
     expect(missing.error.code).toBe('VALIDATION');
-    expect(missing.hint).toContain('Railway Account API token');
-    expect(missing.hint).toContain('https://railway.com/account/tokens');
+    expect(missing.hint).toContain('Cloudflare Account API Token');
+    expect(missing.hint).toContain('https://dash.cloudflare.com/');
 
-    const invalid = await t.call('hv_connections', { provider: 'railway', credentials: { nope: true } });
+    const invalid = await t.call('hv_connections', { provider: 'cloudflare', credentials: { nope: true } });
     expect(invalid.ok).toBe(false);
     expect(invalid.error.code).toBe('VALIDATION');
-    expect(invalid.hint).toContain('Railway Account API token');
+    expect(invalid.hint).toContain('Cloudflare Account API Token');
     await t.close();
   });
 
   it('verify returns NOT_FOUND when no connection exists', async () => {
     const t = await makeClient();
-    const result = await t.call('hv_connections', { provider: 'railway', action: 'verify' });
+    const result = await t.call('hv_connections', { provider: 'cloudflare', action: 'verify' });
     expect(result.ok).toBe(false);
     expect(result.error.code).toBe('NOT_FOUND');
-    expect(result.hint).toContain('Railway Account API token');
-    expect(result.hint).toContain('https://railway.com/account/tokens');
+    expect(result.hint).toContain('Cloudflare Account API Token');
+    expect(result.hint).toContain('https://dash.cloudflare.com/');
     await t.close();
   });
 
@@ -1523,18 +1526,18 @@ describe('hv_connections', () => {
   });
 
   it('remove deletes the connection', async () => {
-    vi.spyOn(RailwayAdapter.prototype, 'connect').mockResolvedValue();
-    vi.spyOn(RailwayAdapter.prototype, 'verify').mockResolvedValue({ success: true });
+    vi.spyOn(cloudflarePlugin.CloudflareAdapter.prototype, 'connect').mockImplementation(() => undefined);
+    vi.spyOn(cloudflarePlugin.CloudflareAdapter.prototype, 'verify').mockResolvedValue({ success: true });
 
     const t = await makeClient();
-    await t.call('hv_connections', { provider: 'railway', credentials: { apiToken: 'token-123' } });
+    await t.call('hv_connections', { provider: 'cloudflare', credentials: { apiToken: 'token-123' } });
 
-    const removed = await t.call('hv_connections', { provider: 'railway', action: 'remove' });
+    const removed = await t.call('hv_connections', { provider: 'cloudflare', action: 'remove' });
     expect(removed.ok).toBe(true);
     expect(removed.data.removed).toBe(true);
-    expect(new ConnectionRepository().findByProvider('railway')).toBeNull();
+    expect(new ConnectionRepository().findByProvider('cloudflare')).toBeNull();
 
-    const again = await t.call('hv_connections', { provider: 'railway', action: 'remove' });
+    const again = await t.call('hv_connections', { provider: 'cloudflare', action: 'remove' });
     expect(again.ok).toBe(false);
     expect(again.error.code).toBe('NOT_FOUND');
     await t.close();
@@ -1543,7 +1546,7 @@ describe('hv_connections', () => {
 
 describe('hv_connections', () => {
   it('lists in explicit project context and rejects an unknown project', async () => {
-    const project = new ProjectRepository().create({ name: 'connection-list-app', defaultPlatform: 'railway' });
+    const project = new ProjectRepository().create({ name: 'connection-list-app', defaultPlatform: 'cloudrun' });
     const t = await makeClient();
 
     new ConnectionRepository().create({ provider: 'github', scope: 'acme/saved', credentialsEncrypted: 'fixture' });
@@ -1592,11 +1595,11 @@ describe('hv_connections', () => {
   });
 
   it('returns connections without credentials plus providers grouped by category', async () => {
-    vi.spyOn(RailwayAdapter.prototype, 'connect').mockResolvedValue();
-    vi.spyOn(RailwayAdapter.prototype, 'verify').mockResolvedValue({ success: true, email: 'dev@example.com' });
+    vi.spyOn(cloudflarePlugin.CloudflareAdapter.prototype, 'connect').mockImplementation(() => undefined);
+    vi.spyOn(cloudflarePlugin.CloudflareAdapter.prototype, 'verify').mockResolvedValue({ success: true, email: 'dev@example.com' });
 
     const t = await makeClient();
-    await t.call('hv_connections', { provider: 'railway', credentials: { apiToken: 'token-123' } });
+    await t.call('hv_connections', { provider: 'cloudflare', credentials: { apiToken: 'token-123' } });
 
     const result = await t.call('hv_connections', {});
     expect(result.ok).toBe(true);
@@ -1607,7 +1610,7 @@ describe('hv_connections', () => {
     expect(result.hint).toContain('run hv_plan');
     expect(result.data.connections).toHaveLength(1);
     expect(result.data.connections[0]).toMatchObject({
-      provider: 'railway',
+      provider: 'cloudflare',
       scope: 'global',
       status: 'verified',
     });
@@ -1616,79 +1619,11 @@ describe('hv_connections', () => {
     expect(JSON.stringify(result.data)).not.toContain('token-123');
     expect(result.data.connections[0].credentialsEncrypted).toBeUndefined();
 
+    expect(result.data.availableProviders.deployment).not.toContainEqual(
+      expect.objectContaining({ name: 'railway' })
+    );
     expect(result.data.availableProviders.deployment).toContainEqual(
-      expect.objectContaining({
-        name: 'railway',
-        displayName: 'Railway',
-        tokenType: expect.stringContaining('Railway Account API token'),
-        setupHelpUrl: 'https://railway.com/account/tokens',
-        defaultScalarKey: 'apiToken',
-        maturity: {
-          lifecycle: {
-            hosting: { status: 'ready-for-live' },
-            database: { status: 'ready-for-live' },
-            cache: { status: 'ready-for-live' },
-            storage: { status: 'ready-for-live' },
-            queue: {
-              status: 'ready-for-live',
-              reason: expect.any(String),
-            },
-          },
-        },
-        lifecycle: expect.objectContaining({
-          queue: { backend: 'postgres', resources: 'application-managed' },
-        }),
-        credentialFields: [
-          {
-            name: 'apiToken',
-            label: 'API Token',
-            required: true,
-            sensitive: true,
-            inputKind: 'secret',
-          },
-          {
-            name: 'workspaceId',
-            label: 'Workspace ID',
-            required: false,
-            sensitive: false,
-            inputKind: 'text',
-          },
-          {
-            name: 'teamId',
-            label: 'Team ID',
-            required: false,
-            sensitive: false,
-            inputKind: 'text',
-          },
-          {
-            name: 'sshIdentityFile',
-            label: 'Ssh Identity File',
-            required: false,
-            sensitive: false,
-            inputKind: 'text',
-            description: 'Existing registered SSH identity; Hypervibe never creates or registers a key.',
-          },
-          {
-            name: 'sshKnownHostsFile',
-            label: 'Ssh Known Hosts File',
-            required: false,
-            sensitive: false,
-            inputKind: 'text',
-            description: 'Existing independently trusted SSH host file; no host key is accepted automatically.',
-          },
-          {
-            name: 'sshProjectId',
-            label: 'Ssh Project ID',
-            required: false,
-            sensitive: false,
-            inputKind: 'text',
-            description: 'Native Railway project ID allowed to use this SSH identity.',
-          },
-        ],
-        requiredPermissions: expect.arrayContaining([
-          expect.stringContaining('create projects, services, environments, variables, databases, domains, and deployments'),
-        ]),
-      })
+      expect.objectContaining({ name: 'cloudrun' })
     );
     expect(result.data.availableProviders.secrets).toContainEqual(
       expect.objectContaining({ name: 'aws-secrets' })

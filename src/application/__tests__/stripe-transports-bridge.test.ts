@@ -35,6 +35,7 @@ import {
   registerStripePluginForTest,
   unregisterStripePluginForTest,
 } from '../../test/stripe-plugin-fixture.js';
+import { registerImperativeFixtureProvider } from '../../test/imperative-fixture-provider.js';
 import { createCommandRegistry } from '../commands.js';
 import { createCommandContext } from '../context.js';
 import { launchEnvironment } from '../launch.js';
@@ -630,28 +631,33 @@ describe('Stripe PR 2 transports bridge and fail-closed optional-plugin seams', 
 
     // 3. Missing plugin produces only prerequisite Stripe blocks (no connection-recovery block) in full PlanService.plan().
     resetPlugins();
-    const fullSpec = projectSpecSchema.parse({
-      version: 1,
-      project: project.name,
-      environments: {
-        staging: {
-          ...sandboxSpec,
-          hosting: { provider: 'railway' },
+    const unregisterFixture = registerImperativeFixtureProvider();
+    try {
+      const fullSpec = projectSpecSchema.parse({
+        version: 1,
+        project: project.name,
+        environments: {
+          staging: {
+            ...sandboxSpec,
+            hosting: { provider: 'fixture-hosting' },
+          },
         },
-      },
-    });
-    new ProjectSpecRepository().insert(project.id, 1, fullSpec);
-    const planResult = await new PlanService().plan(project, 'staging');
-    if ('error' in planResult) throw new Error(planResult.error);
-    const stripeBlocks = planResult.blocked.filter((block) => block.provider === 'stripe');
-    expect(stripeBlocks).toHaveLength(1);
-    expect(stripeBlocks[0]).toMatchObject({
-      category: 'prerequisite',
-      provider: 'stripe',
-      policy: 'hard',
-      reason: expect.stringContaining(`hypervibe plugin add ${STRIPE_PLUGIN_PACKAGE}`),
-    });
-    expect(classifyPlanBlocks(stripeBlocks).connections).toEqual([]);
+      });
+      new ProjectSpecRepository().insert(project.id, 1, fullSpec);
+      const planResult = await new PlanService().plan(project, 'staging');
+      if ('error' in planResult) throw new Error(planResult.error);
+      const stripeBlocks = planResult.blocked.filter((block) => block.provider === 'stripe');
+      expect(stripeBlocks).toHaveLength(1);
+      expect(stripeBlocks[0]).toMatchObject({
+        category: 'prerequisite',
+        provider: 'stripe',
+        policy: 'hard',
+        reason: expect.stringContaining(`hypervibe plugin add ${STRIPE_PLUGIN_PACKAGE}`),
+      });
+      expect(classifyPlanBlocks(stripeBlocks).connections).toEqual([]);
+    } finally {
+      unregisterFixture();
+    }
 
     // 4. Object.prototype property names never crash optional-plugin lookups.
     for (const protoKey of ['constructor', 'toString', '__proto__', 'valueOf']) {

@@ -12,7 +12,6 @@ import {
 import { connectionSetupUrl, CLOUDFLARE_TOKEN_URLS } from '../../domain/services/connection-guidance.js';
 import { connectToolClient, setupToolDatabase } from './tool-client.js';
 import { parseToolEnvelope } from './tool-result.js';
-import { buildRailwayGitHubRepoAccessHelp } from '../../domain/services/railway-help.js';
 import { missingProviderSecretsMessage } from '../../domain/services/ci-deploy.service.js';
 import { splitActionScopedConnectionBlocks } from '../../application/apply-plan.js';
 import { cloudflareRegistrarCredentialRequirement } from '../../domain/services/domain-registration.service.js';
@@ -41,7 +40,6 @@ async function withClient(run: (tools: Awaited<ReturnType<typeof connectToolClie
 describe('contextual credential forms through MCP', () => {
   it.each([
     ['cloudflare', 'dash.cloudflare.com'],
-    ['railway', 'railway.com'],
     ['sendgrid', 'app.sendgrid.com'],
   ])('hands the %s form to the person on both discovery and a missing connection', async (provider, host) => {
     await withClient(async ({ call }) => {
@@ -127,12 +125,6 @@ describe('contextual credential forms through MCP', () => {
     expect(invalid.searchParams.get('zoneId')).toBe('all');
   });
 
-  it('does not ask for a GitHub key when Railway cannot see the repository', () => {
-    const help = JSON.stringify(buildRailwayGitHubRepoAccessHelp('acme/storefront'));
-    expect(help).toContain('https://github.com/apps/railway-app/installations/new');
-    expect(help).not.toMatch(/settings\/tokens|HYPERVIBE_GITHUB_TOKEN|classic/);
-  });
-
   it('gives a signed-in Railway app a labelled read:packages link in CI setup and apply blockers', () => {
     new ConnectionRepository().upsertVerifiedBatch([{ provider: 'github', scope: null,
       credentialsEncrypted: getSecretStore().encryptObject({ apiToken: 'synthetic-access', login: 'acme' }) }]);
@@ -151,7 +143,7 @@ describe('contextual credential forms through MCP', () => {
       const form = new URL(link);
       expect(form.searchParams.get('description')).toBe('storefront: HYPERVIBE_GITHUB_PACKAGES_TOKEN (read:packages)');
       expect(form.searchParams.get('scopes')).toBe('read:packages');
-      expect(message).toContain('Railway needs one pasted GitHub key (read:packages) to pull the app\'s private image.');
+      expect(message).toContain('needs one pasted GitHub key (read:packages) to pull the app\'s private image.');
       expect(message).toContain('https://docs.github.com/en/packages/');
       // The key goes on the sign-in, which has no scope.
       expect(message).toContain('hv_connections project="storefront" provider="github" action="connect" role="packageReadToken"');

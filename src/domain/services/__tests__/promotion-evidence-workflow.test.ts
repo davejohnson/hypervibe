@@ -2,8 +2,8 @@ import { createHash } from 'crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import '../../../adapters/providers/railway/railway.adapter.js';
+import { afterAll, beforeAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { registerImperativeFixtureProvider, unregisterImperativeFixtureProvider } from '../../../test/imperative-fixture-provider.js';
 import type { BranchDeployTarget } from '../../ports/ci-deploy.port.js';
 import {
   buildBranchDeployWorkflow,
@@ -21,11 +21,14 @@ import {
   releaseEvidenceValidatorRequire,
 } from './managed-ci-workflow.test-utils.js';
 
+beforeAll(() => { registerImperativeFixtureProvider('fixture-imperative'); });
+afterAll(() => { unregisterImperativeFixtureProvider('fixture-imperative'); });
+
 const SHA = '0123456789abcdef0123456789abcdef01234567';
 const WRONG_SHA = 'f'.repeat(40);
 const TRUSTED_HEAD_SHA = 'c'.repeat(40);
 const REPOSITORY = { id: 101, full_name: 'acme/promoted-app' };
-const SOURCE_WORKFLOW = '.github/workflows/deploy-railway-staging.yml';
+const SOURCE_WORKFLOW = '.github/workflows/deploy-fixture-imperative-staging.yml';
 const EXPECTED_ARTIFACT = managedCiReleaseArtifactName('staging', SHA);
 const STEP_NAME = 'Verify promotion release evidence';
 const VALIDATE_STEP_NAME = 'Validate promotion release evidence';
@@ -78,7 +81,7 @@ function bindingsFingerprint(
 }
 
 const SOURCE_BINDINGS_FINGERPRINT = bindingsFingerprint(
-  'railway',
+  'fixture-imperative',
   'staging',
   SOURCE_SCOPE,
   SOURCE_RESOURCES
@@ -95,7 +98,7 @@ function productionTarget(): BranchDeployTarget {
     autoDeployOnPush: false,
     promoteFromEnvironment: 'staging',
     promoteFromBranch: 'main',
-    promoteFromProvider: 'railway',
+    promoteFromProvider: 'fixture-imperative',
     promoteFromServiceNames: ['web', 'nightly'],
     promoteFromProgramFingerprint: PROGRAM_FINGERPRINT,
     promoteFromDeploymentContractFingerprint: DEPLOYMENT_CONTRACT_FINGERPRINT,
@@ -116,7 +119,7 @@ function productionTarget(): BranchDeployTarget {
         providerEnvironmentId: 'rail-production',
       },
       bindingsFingerprint: bindingsFingerprint(
-        'railway',
+        'fixture-imperative',
         'production',
         {
           providerProjectId: 'rail-project',
@@ -157,7 +160,7 @@ function productionTarget(): BranchDeployTarget {
 
 function generatedWorkflow(): string {
   return buildBranchDeployWorkflow(
-    'railway',
+    'fixture-imperative',
     productionTarget(),
     { includeStep: false }
   ).content;
@@ -268,7 +271,7 @@ async function runPromotionContentValidation(evidence: unknown) {
         HYPERVIBE_RELEASE_VALIDATOR_SHA256: validator.validatorSha256,
         GITHUB_REPOSITORY: 'acme/promoted-app',
         HYPERVIBE_PROMOTE_FROM_ENVIRONMENT: 'staging',
-        HYPERVIBE_PROMOTE_FROM_PROVIDER: 'railway',
+        HYPERVIBE_PROMOTE_FROM_PROVIDER: 'fixture-imperative',
         HYPERVIBE_PROMOTION_SHA: SHA,
         HYPERVIBE_PROMOTION_SERVICES: JSON.stringify(['web', 'nightly']),
         HYPERVIBE_PROMOTION_PROGRAM_FINGERPRINT: PROGRAM_FINGERPRINT,
@@ -304,7 +307,7 @@ async function produceProductionReleaseEvidence(contractHash?: string) {
       HYPERVIBE_RELEASE_VALIDATOR_SHA256: validator.validatorSha256,
       GITHUB_REPOSITORY: 'acme/promoted-app',
       HYPERVIBE_RELEASE_SHA: SHA,
-      HYPERVIBE_RELEASE_PROVIDER: 'railway',
+      HYPERVIBE_RELEASE_PROVIDER: 'fixture-imperative',
       HYPERVIBE_RELEASE_ENVIRONMENT: 'production',
       HYPERVIBE_RELEASE_SERVICES: JSON.stringify(target.serviceNames),
       HYPERVIBE_RELEASE_TARGET_SCOPE: JSON.stringify(releaseTarget.scope),
@@ -346,7 +349,7 @@ async function runRollbackContentValidation(evidence: unknown, appliedHash?: str
         HYPERVIBE_RELEASE_VALIDATOR_SHA256: validator.validatorSha256,
         HYPERVIBE_RELEASE_EVIDENCE_PATH: '/tmp/hypervibe-rollback-evidence/hypervibe-server-release.json',
         GITHUB_REPOSITORY: 'acme/promoted-app',
-        HYPERVIBE_ROLLBACK_PROVIDER: 'railway',
+        HYPERVIBE_ROLLBACK_PROVIDER: 'fixture-imperative',
         HYPERVIBE_ROLLBACK_ENVIRONMENT: 'production',
         HYPERVIBE_ROLLBACK_SHA: SHA,
         HYPERVIBE_ROLLBACK_SERVICES: JSON.stringify(target.serviceNames),
@@ -366,7 +369,7 @@ function validReleaseEvidence(overrides: Record<string, unknown> = {}) {
   const imageUri = `ghcr.io/acme/promoted-app@sha256:${'b'.repeat(64)}`;
   return {
     version: MANAGED_CI_RELEASE_EVIDENCE_VERSION,
-    provider: 'railway',
+    provider: 'fixture-imperative',
     environment: 'staging',
     deploymentContractFingerprint: DEPLOYMENT_CONTRACT_FINGERPRINT,
     source: {
@@ -396,7 +399,7 @@ describe('generated managed-CI promotion evidence gate', () => {
   it('requires a reviewed source branch before rendering promotion', () => {
     const target = productionTarget();
     delete target.promoteFromBranch;
-    expect(() => buildBranchDeployWorkflow('railway', target, { includeStep: false }))
+    expect(() => buildBranchDeployWorkflow('fixture-imperative', target, { includeStep: false }))
       .toThrow('has no reviewed source branch');
   });
 
@@ -418,7 +421,7 @@ describe('generated managed-CI promotion evidence gate', () => {
       },
     } as BranchDeployTarget;
     const workflow = buildBranchDeployWorkflow(
-      'railway',
+      'fixture-imperative',
       sourceTarget,
       { includeStep: false }
     ).content;
@@ -439,7 +442,7 @@ describe('generated managed-CI promotion evidence gate', () => {
         HYPERVIBE_RELEASE_VALIDATOR_SHA256: validator.validatorSha256,
         GITHUB_REPOSITORY: 'acme/promoted-app',
         HYPERVIBE_RELEASE_SHA: SHA,
-        HYPERVIBE_RELEASE_PROVIDER: 'railway',
+        HYPERVIBE_RELEASE_PROVIDER: 'fixture-imperative',
         HYPERVIBE_RELEASE_ENVIRONMENT: 'staging',
         HYPERVIBE_RELEASE_SERVICES: JSON.stringify(['web', 'nightly']),
         HYPERVIBE_RELEASE_TARGET_SCOPE: JSON.stringify(SOURCE_SCOPE),
@@ -455,7 +458,7 @@ describe('generated managed-CI promotion evidence gate', () => {
     const producedEvidence = JSON.parse(String(writeFileSync.mock.calls[0]?.[1]));
     expect(producedEvidence).toEqual({
       version: MANAGED_CI_RELEASE_EVIDENCE_VERSION,
-      provider: 'railway',
+      provider: 'fixture-imperative',
       environment: 'staging',
       deploymentContractFingerprint: DEPLOYMENT_CONTRACT_FINGERPRINT,
       source: { repository: 'acme/promoted-app', sha: SHA },
@@ -746,11 +749,11 @@ describe('generated managed-CI promotion evidence gate', () => {
     const previousHash = (inputTarget: BranchDeployTarget) => canonicalJsonSha256({
       version: 1, rendererRevision: 10, productionSourceRevision: 1,
       ...(inputTarget.promoteFromEnvironment ? { promotionRendererRevision: 1 } : {}),
-      provider: 'railway', target: inputTarget, migration,
+      provider: 'fixture-imperative', target: inputTarget, migration,
     });
-    expect(githubActionsWorkflowInputHash({ provider: 'railway', target, migration })).not.toBe(previousHash(target));
+    expect(githubActionsWorkflowInputHash({ provider: 'fixture-imperative', target, migration })).not.toBe(previousHash(target));
     delete target.promoteFromEnvironment;
-    expect(githubActionsWorkflowInputHash({ provider: 'railway', target, migration })).toBe(previousHash(target));
+    expect(githubActionsWorkflowInputHash({ provider: 'fixture-imperative', target, migration })).toBe(previousHash(target));
   });
 
   it.each([
@@ -914,7 +917,7 @@ describe('generated managed-CI promotion evidence gate', () => {
     await expect(validation.result).rejects.toThrow(expectedError);
   });
   it('restores the prior image after an env-only reconciliation', async () => {
-    const spec = { version: 1, project: 'promoted-app', environments: { production: { hosting: { provider: 'railway' }, envVars: {} } } };
+    const spec = { version: 1, project: 'promoted-app', environments: { production: { hosting: { provider: 'fixture-imperative' }, envVars: {} } } };
     const oldHash = environmentDeploymentContractHash(spec, 'production');
     const newHash = environmentDeploymentContractHash({ ...spec, environments: { production: { ...spec.environments.production, envVars: { SEED_CLIENT_TEST_DATA: 'true', CARE_PLAN_AI_REQUEST_TIMEOUT_MS: '30000' } } } }, 'production');
     expect(oldHash).not.toBe(newHash);

@@ -118,7 +118,7 @@ export function planMaintenance(params: {
     for (const name of workloadNames) {
       const spec = params.environmentSpec.services?.[name];
       const observation = maintenance?.workloads[name];
-      const deployment = hostingProvider === 'railway' && observation?.state === 'running'
+      const deployment = observation?.state === 'running'
         && observation.deploymentId && observation.environmentId
         ? { deploymentId: observation.deploymentId, providerEnvironmentId: observation.environmentId } : undefined;
       const id = `maintenance:${params.environmentName}:workload:${name}`;

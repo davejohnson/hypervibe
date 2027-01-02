@@ -7,7 +7,6 @@ import { getCloudPrepareProfile, isCloudPrepared } from './cloud-prepare.js';
 import { snapshotEnvironmentBindings } from './local-state.transaction.js';
 import { resolveProject } from './resolve-project.js';
 import { hostingProviderForEnvironment } from './hosting-env.service.js';
-import { buildRailwayGitHubRepoAccessHelp, isRailwayGitHubRepoAccessError } from './railway-help.js';
 import type { WorkloadKind } from '../entities/service.entity.js';
 import type { Receipt } from '../ports/provider.port.js';
 import type { ProjectRuntime } from '../spec/project-runtime.js';
@@ -448,7 +447,6 @@ export async function executeBootstrap(params: {
     }
 
     const sourceFailures: string[] = [];
-    let repoAccessHelp: ReturnType<typeof buildRailwayGitHubRepoAccessHelp> | undefined;
     for (const service of workloads) {
       const serviceId = boundServices[service.name]?.serviceId;
       if (!serviceId) {
@@ -466,9 +464,6 @@ export async function executeBootstrap(params: {
       if (!receipt.success) {
         const error = receipt.error || receipt.message;
         sourceFailures.push(`${service.name}: ${error}`);
-        if (!repoAccessHelp && isRailwayGitHubRepoAccessError(error)) {
-          repoAccessHelp = buildRailwayGitHubRepoAccessHelp(deploySource.source.repo);
-        }
       } else {
         recordConnectedDeploySource({
           environmentId: environment.id,
@@ -490,22 +485,9 @@ export async function executeBootstrap(params: {
           ...summary,
           error: `Failed to configure deploy source for ${sourceFailures.join('; ')}`,
           rollback: cleanup,
-          ...(repoAccessHelp
-            ? {
-                help: repoAccessHelp,
-                nextSteps: repoAccessHelp.nextSteps,
-              }
-            : {}),
         },
       };
     }
-
-    // serviceConnect succeeds even when the Railway GitHub App cannot see the
-    // repo (builds work, but the UI shows "repo not found" and pushes never
-    // auto-deploy). Verify and surface the GitHub-side fix when needed.
-    const repoAccess = typeof sourceAdapter.isGitHubRepoAccessible === 'function'
-      ? await sourceAdapter.isGitHubRepoAccessible(deploySource.source.repo)
-      : null;
 
     summary.deploySource = {
       strategy: 'branch',
@@ -514,12 +496,6 @@ export async function executeBootstrap(params: {
       branch: deploySource.source.branch,
       services: serviceWorkloads.map((service) => service.name),
       ...(cronWorkloads.length > 0 ? { crons: cronWorkloads.map((service) => service.name) } : {}),
-      ...(repoAccess === false
-        ? {
-            warning: `Railway's GitHub App cannot access ${deploySource.source.repo}: native Railway pushes to GitHub will NOT auto-deploy until the user grants the Railway GitHub App access, confirms a Railway project member has connected GitHub contributor access, accepts any pending app permission updates, and waits for Railway caches to refresh.`,
-            help: buildRailwayGitHubRepoAccessHelp(deploySource.source.repo),
-          }
-        : {}),
     };
   } else if (params.deploy?.strategy === 'branch') {
     const branch = deploySource.source?.branch

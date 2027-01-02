@@ -252,8 +252,6 @@ export interface ProviderMetadata {
         /** Native database references the private helper can actually resolve. */
         databaseProviders: readonly string[];
       };
-      /** Fixed read-only PostgreSQL inventory using the existing exact replica's SSH transport. */
-      privateMigrationSourceInspection?: 'railway-postgres-ssh';
       /** Smallest provider-owned boundary that completely removes one Hypervibe environment. */
       teardownBoundary: 'services' | 'environment' | 'project';
     };

@@ -1,6 +1,6 @@
 export type ConnectionStatus = 'pending' | 'verified' | 'failed';
 
-export type ProviderType = 'railway' | 'local' | string;
+export type ProviderType = 'local' | string;
 
 export interface Connection {
   id: string;
@@ -28,12 +28,6 @@ export function normalizeConnectionScope(
     return null;
   }
   return normalized;
-}
-
-export interface RailwayCredentials {
-  apiToken: string;
-  workspaceId?: string;
-  teamId?: string;
 }
 
 export interface LocalCredentials {

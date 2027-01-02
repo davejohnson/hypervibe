@@ -4,6 +4,10 @@ import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
+import {
+  registerImperativeFixtureProvider,
+  unregisterImperativeFixtureProvider,
+} from '../../../../test/imperative-fixture-provider.js';
 import '../../../../application/providers.js';
 import { createCommandRegistry } from '../../../../application/commands.js';
 import { createCommandContext } from '../../../../application/context.js';
@@ -18,6 +22,7 @@ import {
 import { stubFastTestEncryption } from './live-engine.fixture.js';
 
 afterEach(() => {
+  unregisterImperativeFixtureProvider('fixture-imperative');
   unregisterCloudflarePluginForTest();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
@@ -26,6 +31,7 @@ afterEach(() => {
 });
 
 it('uses the pinned Cloudflare provider to enable Email Routing DNS, manage destinations/rules/catch-all, and upgrade legacy bindings', async () => {
+  registerImperativeFixtureProvider('fixture-imperative');
   await registerCloudflarePluginForTest();
   const dir = mkdtempSync(path.join(tmpdir(), 'hv-email-routing-contract-'));
   const accountId = 'a'.repeat(32);
@@ -370,7 +376,7 @@ it('uses the pinned Cloudflare provider to enable Email Routing DNS, manage dest
             },
           },
           legacy: {
-            hosting: { provider: 'railway' },
+            hosting: { provider: 'fixture-imperative' },
             services: { web: {} },
             domain: 'legacy.example.com',
             email: {
@@ -438,7 +444,7 @@ it('uses the pinned Cloudflare provider to enable Email Routing DNS, manage dest
             },
           },
           legacy: {
-            hosting: { provider: 'railway' },
+            hosting: { provider: 'fixture-imperative' },
             services: { web: {} },
             domain: 'legacy.example.com',
             email: {
@@ -468,7 +474,7 @@ it('uses the pinned Cloudflare provider to enable Email Routing DNS, manage dest
       projectId: app.id,
       name: 'legacy',
       platformBindings: {
-        provider: 'railway',
+        provider: 'fixture-imperative',
         email: {
           enabled: true,
           forwarding: {

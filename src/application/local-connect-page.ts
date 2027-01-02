@@ -57,7 +57,7 @@ async function saveProviderKey(role: PastedKeyRole, provider: string, value: str
 
 /**
  * Opens (or reuses) the page that takes one key for a Hypervibe connection
- * (SendGrid, Railway, or GitHub's package key) and waits for the person to
+ * (such as SendGrid or GitHub's package key) and waits for the person to
  * finish; see servePastePage. The key is stored encrypted, never in the app's files.
  */
 export async function connectProviderKeyInBrowser(params: {

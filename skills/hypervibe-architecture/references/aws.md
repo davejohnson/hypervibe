@@ -83,9 +83,9 @@ when the app receives no traffic.
 ## Unsupported capabilities and verification status
 
 - **Currently blocked/unavailable on AWS:** Redis (`cache`), managed queues,
-  `releaseCommand` migrations, Cloudflare domain purchase, manual releases
-  without a local checkout, and guided Railway data migration (`hv_migrate` can
-  only import runtime settings into an existing AWS environment).
+  `releaseCommand` migrations, Cloudflare domain purchase, and manual releases
+  without a local checkout (`hv_migrate` can only import runtime settings into
+  an existing AWS environment).
 - **Live verification status:** OpenTofu generation, IAM scoping, Aurora-safe
   fallback JSONata, CI workflows, storage, domains, and cost estimates are
   verified offline against the pinned `hashicorp/aws` provider. Queue-triggered

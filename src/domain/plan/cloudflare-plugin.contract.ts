@@ -198,8 +198,6 @@ export type CloudflareUsageReason =
   | 'domain_registration'
   | 'turnstile'
   | 'email_forwarding'
-  | 'legacy_railway_domain'
-  | 'legacy_sendgrid_dns'
   | 'domain_target_worker'
   | 'edge_domain_worker'
   | 'maintenance_edge_worker'
@@ -212,8 +210,7 @@ export type CloudflareUsageReason =
 
 /**
  * Shared capability detector for whether an environment spec or its persisted
- * platform bindings require Cloudflare. Replaces legacy assumptions that every
- * primary domain implies Cloudflare while still preserving frozen Railway apps.
+ * platform bindings require Cloudflare.
  */
 export function cloudflareUsageReasonsForEnvironment(
   envSpec: EnvironmentSpec,
@@ -239,12 +236,6 @@ export function cloudflareUsageReasonsForEnvironment(
   }
   if (envSpec.turnstile) reasons.add('turnstile');
   if (envSpec.email?.enabled && envSpec.email.forwarding) reasons.add('email_forwarding');
-  if (envSpec.domain && envSpec.hosting.provider === 'railway' && (!envSpec.dns || envSpec.dns.provider === CLOUDFLARE_PROVIDER)) {
-    reasons.add('legacy_railway_domain');
-  }
-  if (envSpec.email?.enabled && envSpec.domain && envSpec.hosting.provider === 'railway') {
-    reasons.add('legacy_sendgrid_dns');
-  }
   if (envSpec.domainTarget) reasons.add('domain_target_worker');
   if (envSpec.edgeDomain) reasons.add('edge_domain_worker');
   if (envSpec.maintenance?.enabled === true && envSpec.domain) reasons.add('maintenance_edge_worker');
@@ -368,8 +359,7 @@ export function cloudflareConnectionRequirementsForEnvironment(
   } else if (
     envSpec.domain
     && (
-      envSpec.hosting.provider === 'railway'
-      || (envSpec.domainRegistration?.register && (envSpec.domainRegistration.provider ?? CLOUDFLARE_PROVIDER) === CLOUDFLARE_PROVIDER)
+      (envSpec.domainRegistration?.register && (envSpec.domainRegistration.provider ?? CLOUDFLARE_PROVIDER) === CLOUDFLARE_PROVIDER)
       || (envSpec.email?.enabled && envSpec.email.forwarding)
       || envSpec.domainTarget
       || envSpec.maintenance?.enabled === true

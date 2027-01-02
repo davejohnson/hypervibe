@@ -133,16 +133,6 @@ const awsCredentials: ProviderCredentialField[] = [
 
 const awsHostingCredentials = awsCredentials.filter(({ field }) => field !== 'region');
 
-const railwayCredentials: ProviderCredentialField[] = [
-  { field: 'apiToken', environmentVariable: 'HYPERVIBE_TEST_RAILWAY_TOKEN' },
-  { field: 'workspaceId', environmentVariable: 'HYPERVIBE_TEST_RAILWAY_WORKSPACE_ID', optional: true },
-];
-
-const cloudflareCredentials: ProviderCredentialField[] = [
-  { field: 'apiToken', environmentVariable: 'HYPERVIBE_TEST_CLOUDFLARE_API_TOKEN' },
-  { field: 'accountId', environmentVariable: 'HYPERVIBE_TEST_CLOUDFLARE_ACCOUNT_ID', optional: true },
-];
-
 const azureHostingCredentials: ProviderCredentialField[] = [
   { field: 'tenantId', environmentVariable: 'HYPERVIBE_TEST_AZURE_TENANT_ID' },
   { field: 'subscriptionId', environmentVariable: 'HYPERVIBE_TEST_AZURE_SUBSCRIPTION_ID' },
@@ -157,31 +147,6 @@ export const managedWorkflowGitHubCredentials: ProviderCredentialField[] = [
 ];
 
 export const hostingProviderContracts: HostingProviderContract[] = [
-  {
-    kind: 'hosting',
-    provider: 'railway',
-    vendor: 'Railway',
-    service: 'Railway',
-    status: 'ready-for-live',
-    workloadKinds: ['web', 'worker', 'cron'],
-    customDomains: 'managed',
-    domainTrafficProxy: 'supported',
-    maintenance: 'managed',
-    credentials: railwayCredentials,
-    managedWorkflow: {
-      environmentName: 'production',
-      fixtureDirectory: 'test/provider-conformance/fixture',
-      requiredPaths: ['.hypervibe/spec.json', 'Dockerfile', 'package.json', 'server.mjs'],
-      workflow: 'deploy-railway-production.yml',
-      publicUrlProtocols: ['https:'],
-      serviceName: 'web',
-      service: { workloadKind: 'web', startCommand: 'node server.mjs', healthCheckPath: '/health', public: true },
-      database: { provider: 'railway', engine: 'postgres' },
-      cache: { provider: 'railway', engine: 'redis' },
-      storage: { files: { provider: 'railway', type: 'bucket', region: 'iad', injectInto: ['web'] } },
-      queues: { jobs: {} },
-    },
-  },
   {
     kind: 'hosting',
     provider: 'cloudrun',
@@ -221,16 +186,6 @@ export const databaseProviderContracts: DatabaseProviderContract[] = [
   },
   {
     kind: 'database',
-    provider: 'railway',
-    vendor: 'Railway',
-    service: 'Railway PostgreSQL',
-    engine: 'postgres',
-    status: 'ready-for-live',
-    credentials: railwayCredentials,
-    fixtureHostingProvider: 'railway',
-  },
-  {
-    kind: 'database',
     provider: 'azure-postgres',
     vendor: 'Microsoft Azure',
     service: 'Azure Database for PostgreSQL Flexible Server',
@@ -243,18 +198,7 @@ export const databaseProviderContracts: DatabaseProviderContract[] = [
   },
 ];
 
-export const cacheProviderContracts: CacheProviderContract[] = [
-  {
-    kind: 'cache',
-    provider: 'railway',
-    vendor: 'Railway',
-    service: 'Railway Redis',
-    engine: 'redis',
-    status: 'ready-for-live',
-    credentials: railwayCredentials,
-    fixtureHostingProvider: 'railway',
-  },
-];
+export const cacheProviderContracts: CacheProviderContract[] = [];
 
 export const storageProviderContracts: StorageProviderContract[] = [
   {
@@ -285,30 +229,9 @@ export const storageProviderContracts: StorageProviderContract[] = [
     credentials: azureHostingCredentials,
     implementationNote: 'The OpenTofu engine manages the resource lifecycle. Existing connections and operations remain available.',
   },
-  {
-    kind: 'storage',
-    provider: 'railway',
-    vendor: 'Railway',
-    service: 'Railway Buckets',
-    status: 'ready-for-live',
-    credentials: railwayCredentials,
-    implementationNote: 'Private S3-compatible bucket creation, scoped observation, streaming data access, and workload wiring are implemented; promotion requires recent live lifecycle evidence.',
-  },
 ];
 
-export const queueProviderContracts: QueueProviderContract[] = [
-  {
-    kind: 'queue',
-    provider: 'railway',
-    vendor: 'Railway',
-    service: 'PostgreSQL-backed queues',
-    status: 'ready-for-live',
-    credentials: railwayCredentials,
-    backend: 'postgres',
-    resources: 'application-managed',
-    implementationNote: 'Queue declarations are wired to the explicitly declared PostgreSQL database; no provider queue resource is invented or mutated.',
-  },
-];
+export const queueProviderContracts: QueueProviderContract[] = [];
 
 export const providerContracts = [
   ...hostingProviderContracts,

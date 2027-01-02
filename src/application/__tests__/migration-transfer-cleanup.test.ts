@@ -169,6 +169,32 @@ describe('read-only recovery of transfer resources', () => {
     expect(await verifyTransferResourcesAbsent(context, { ...resources, ...override })).toBe(false);
     expect(fetch).not.toHaveBeenCalled();
   });
+  it('deletes and verifies absence of a legacy GCS dump object during interrupted-transfer recovery', async () => {
+    let dumpDeleted = false;
+    const withDump: TransferResources = {
+      ...resources,
+      ownershipToken: 'legacy-owner',
+      jobUid: 'legacy-uid',
+      dump: { bucket: 'hv-legacy-dumps', object: 'migrations/dump-1.dump', generation: '99' },
+    };
+    const fetch = vi.fn(async (url: string, init: RequestInit = {}) => {
+      if (url.includes('run.googleapis.com')) return json({}, 404);
+      if (url.includes('secretmanager.googleapis.com')) return json({}, 404);
+      if (url.includes('storage.googleapis.com') && init.method === 'DELETE') {
+        expect(url).toContain('hv-legacy-dumps/o/migrations%2Fdump-1.dump?generation=99');
+        dumpDeleted = true;
+        return json({}, 204);
+      }
+      if (url.includes('storage.googleapis.com')) {
+        return json({ items: dumpDeleted ? [] : [{ name: 'migrations/dump-1.dump', generation: '99' }] }, 200);
+      }
+      return json({}, 404);
+    });
+    vi.stubGlobal('fetch', fetch);
+    expect(await verifyTransferResourcesAbsent(context, withDump)).toBe(false);
+    expect(await recoverTerminalTransferResources(context, withDump)).toBe(true);
+    expect(dumpDeleted).toBe(true);
+  });
 });
 
 describe('explicit recovery of an interrupted transfer', () => {

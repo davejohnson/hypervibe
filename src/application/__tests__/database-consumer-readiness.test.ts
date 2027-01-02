@@ -1,7 +1,8 @@
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, beforeAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { registerImperativeFixtureProvider, unregisterImperativeFixtureProvider } from '../../test/imperative-fixture-provider.js';
 import { SqliteAdapter } from '../../adapters/db/sqlite.adapter.js';
 import { ProjectSpecRepository } from '../../adapters/db/repositories/spec.repository.js';
 import { createCommandContext } from '../context.js';
@@ -10,6 +11,9 @@ import { registerCoreTools } from '../../tools/core.tools.js';
 import { projectSpecSchema } from '../../domain/spec/spec.schema.js';
 import { PlanService } from '../../domain/plan/plan.service.js';
 import { hashEnvValue, type ObservedState } from '../../domain/ports/observe.port.js';
+
+beforeAll(() => { registerImperativeFixtureProvider('fixture-imperative'); });
+afterAll(() => { unregisterImperativeFixtureProvider('fixture-imperative'); });
 
 // Synthetic application-boundary observations. Independent incident requirement:
 // unchanged raw references and resolved configuration equality do not establish
@@ -24,9 +28,9 @@ afterEach(() => { vi.restoreAllMocks(); SqliteAdapter.resetInstance(); rmSync(ro
 
 function fixture() {
   const ctx = createCommandContext();
-  const project = ctx.repos.projects.create({ name: 'consumer-readiness', defaultPlatform: 'railway' });
+  const project = ctx.repos.projects.create({ name: 'consumer-readiness', defaultPlatform: 'fixture-imperative' });
   const spec = projectSpecSchema.parse({ version: 1, project: project.name, environments: { production: {
-    hosting: { provider: 'railway' }, database: { provider: 'railway', engine: 'postgres' },
+    hosting: { provider: 'fixture-imperative' }, database: { provider: 'fixture-imperative', engine: 'postgres' },
     services: Object.fromEntries(['web', 'worker', 'cron'].map(name => [name, {
       workloadKind: name, startCommand: `node ${name}.js`, ...(name === 'cron' ? { cronSchedule: '0 * * * *' } : {}),
       databaseEnvAliases: { POSTGRES_DB_URL: 'DATABASE_URL' },
@@ -34,11 +38,11 @@ function fixture() {
   } } });
   new ProjectSpecRepository().insert(project.id, 1, spec);
   const environment = ctx.repos.environments.create({ projectId: project.id, name: 'production', platformBindings: {
-    provider: 'railway', projectId: 'project', environmentId: 'production',
+    provider: 'fixture-imperative', projectId: 'project', environmentId: 'production',
     services: Object.fromEntries(['web', 'worker', 'cron'].map(name => [name, { serviceId: `id-${name}` }])),
   } });
   const hashes = { DATABASE_URL: hashEnvValue('synthetic-new'), POSTGRES_DB_URL: hashEnvValue('synthetic-new') };
-  const observed: ObservedState = { provider: 'railway', observedAt: '2026-10-25T00:00:00Z', projectExists: true,
+  const observed: ObservedState = { provider: 'fixture-imperative', observedAt: '2026-10-25T00:00:00Z', projectExists: true,
     projectId: 'project', environmentId: 'production', partial: false, warnings: [], databases: [],
     completeness: { services: 'complete' },
     services: ['web', 'worker', 'cron'].map(name => ({ name, externalId: `id-${name}`,

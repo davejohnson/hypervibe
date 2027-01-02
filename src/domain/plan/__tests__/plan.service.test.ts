@@ -1,7 +1,8 @@
 import type { IProviderLifecycleAdapter } from '../../ports/provider.port.js';
 import { z } from 'zod';
 import { providerRegistry } from '../../registry/provider.registry.js';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, beforeAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { registerImperativeFixtureProvider, unregisterImperativeFixtureProvider } from '../../../test/imperative-fixture-provider.js';
 import {
   registerCloudflarePluginForTest,
   unregisterCloudflarePluginForTest,
@@ -17,9 +18,6 @@ import path from 'path';
 import { createHash } from 'crypto';
 import { execFileSync } from 'child_process';
 import { SqliteAdapter } from '../../../adapters/db/sqlite.adapter.js';
-import '../../../adapters/providers/railway/railway.adapter.js';
-import { createRailwayDatabaseAdapter } from '../../../adapters/providers/railway/railway-database.factory.js';
-import { railwayHttpFixture, projectId as nativeProjectId, stagingId as nativeEnvironmentId } from '../../../adapters/providers/railway/__tests__/railway-http.fixture.js';
 import '../../../adapters/providers/gcp/cloudrun.adapter.js';
 import '../../../adapters/providers/gcp/cloudsql.adapter.js';
 import '../../../adapters/providers/aws/s3.adapter.js';
@@ -71,6 +69,9 @@ import '../../../application/devops-providers.js';
 import type { RecoverySourceIdentity } from '../../ports/recovery-source.port.js';
 import type { ObservedDatabase } from '../../ports/observe.port.js';
 
+beforeAll(() => { registerImperativeFixtureProvider('fixture-imperative'); });
+afterAll(() => { unregisterImperativeFixtureProvider('fixture-imperative'); });
+
 // Synthetic hosting supports only the generic lifecycle contracts under test.
 const fixtureHostingProvider = providerRegistry.get('cloudrun')!;
 for (const [name, workloadKinds] of [['fixture-hosting', ['web', 'worker', 'cron']], ['fixture-web-hosting', ['web']]] as const) {
@@ -88,7 +89,7 @@ providerRegistry.register({
   metadata: {
     name: 'fixture-cache', displayName: 'Fixture cache', category: 'cache',
     credentialsSchema: z.object({ projectId: z.string().optional(), credentials: z.string().optional() }),
-    lifecycle: { cacheEngines: ['redis'], cacheConnectivity: { compatibleHostingProviders: ['railway', 'fixture-hosting'] } },
+    lifecycle: { cacheEngines: ['redis'], cacheConnectivity: { compatibleHostingProviders: ['fixture-imperative', 'fixture-hosting'] } },
     maturity: { lifecycle: { cache: { status: 'ready-for-live' } } },
   },
   factory: () => ({}),
@@ -126,12 +127,12 @@ function railwayWorkflowFixture(targetProject: Project, environmentName: string)
   const { targets, migrationFor } = resolveBranchDeployTargets(targetProject);
   const target = targets.find((candidate) => candidate.environmentName === environmentName)!;
   const migration = migrationFor(target);
-  const workflow = buildBranchDeployWorkflow('railway', target, migration);
+  const workflow = buildBranchDeployWorkflow('fixture-imperative', target, migration);
   return {
     workflow,
     binding: {
       contentHash: workflowFilesContentHash(workflowFiles(workflow)),
-      inputHash: githubActionsWorkflowInputHash({ provider: 'railway', target, migration }),
+      inputHash: githubActionsWorkflowInputHash({ provider: 'fixture-imperative', target, migration }),
     },
   };
 }
@@ -152,7 +153,7 @@ function seedAcceptedRailwayCiProject(params: {
 }): Project {
   const ciProject = new ProjectRepository().create({
     name: params.name,
-    defaultPlatform: 'railway',
+    defaultPlatform: 'fixture-imperative',
     gitRemoteUrl: `https://github.com/dave/${params.name}`,
   });
   new SpecStore().replace(ciProject, {
@@ -161,7 +162,7 @@ function seedAcceptedRailwayCiProject(params: {
     gitRemoteUrl: ciProject.gitRemoteUrl,
     environments: {
       production: {
-        hosting: { provider: 'railway' },
+        hosting: { provider: 'fixture-imperative' },
         services: { web: { startCommand: 'npm start' } },
         email: { enabled: false },
         envVars: {},
@@ -184,14 +185,14 @@ function seedAcceptedRailwayCiProject(params: {
       }),
     });
   }
-  seedVerifiedConnection('railway', { apiToken: 'railway-token' });
+  seedVerifiedConnection('fixture-imperative', { apiToken: 'railway-token' });
 
   const environments = new EnvironmentRepository();
   const environment = environments.create({
     projectId: ciProject.id,
     name: 'production',
     platformBindings: {
-      provider: 'railway',
+      provider: 'fixture-imperative',
       projectId: 'rp-1',
       environmentId: 'rail-env-1',
       services: { web: { serviceId: 'svc-1' } },
@@ -203,9 +204,9 @@ function seedAcceptedRailwayCiProject(params: {
       deployBranch: {
         [workflow.path]: {
           ...binding,
-          syncedEnvironmentSecrets: ['RAILWAY_API_TOKEN', 'IMAGE_REGISTRY_USERNAME', 'IMAGE_REGISTRY_TOKEN'],
+          syncedEnvironmentSecrets: ['FIXTURE_API_TOKEN', 'IMAGE_REGISTRY_USERNAME', 'IMAGE_REGISTRY_TOKEN'],
           syncedEnvironmentSecretHashes: {
-            RAILWAY_API_TOKEN: sha256('railway-token'),
+            FIXTURE_API_TOKEN: sha256('railway-token'),
             IMAGE_REGISTRY_USERNAME: sha256('dave'),
             IMAGE_REGISTRY_TOKEN: sha256(params.syncedPackageReadToken ?? params.packageReadToken),
           },
@@ -214,7 +215,7 @@ function seedAcceptedRailwayCiProject(params: {
     },
   });
   mockObservingAdapter({
-    provider: 'railway',
+    provider: 'fixture-imperative',
     observedAt: new Date().toISOString(),
     projectExists: true,
     projectId: 'rp-1',
@@ -244,10 +245,10 @@ beforeEach(async () => {
   SqliteAdapter.getInstance(path.join(dir, 'test.db')).migrate();
   await registerCloudflarePluginForTest();
   stripePlugin = await registerStripePluginForTest();
-  project = new ProjectRepository().create({ name: 'plan-test', defaultPlatform: 'railway' });
+  project = new ProjectRepository().create({ name: 'plan-test', defaultPlatform: 'fixture-imperative' });
   vi.spyOn(GitHubAdapter.prototype, 'getRepository').mockResolvedValue({ default_branch: 'main' });
   vi.spyOn(GitHubAdapter.prototype, 'listEnvironmentSecrets').mockResolvedValue([
-    'RAILWAY_API_TOKEN',
+    'FIXTURE_API_TOKEN',
     'IMAGE_REGISTRY_USERNAME',
     'IMAGE_REGISTRY_TOKEN',
     'DATABASE_URL',
@@ -257,7 +258,7 @@ beforeEach(async () => {
     project: project.name,
     environments: {
       staging: {
-        hosting: { provider: 'railway' },
+        hosting: { provider: 'fixture-imperative' },
         services: { web: { startCommand: 'npm start' } },
         envVars: { NODE_ENV: 'staging' },
       },
@@ -284,7 +285,7 @@ function mockObservingAdapter(observed: ObservedState, extra: Record<string, unk
     success: true,
     adapter: ({
       ...extra,
-      name: 'railway',
+      name: 'fixture-imperative',
       capabilities: {
         supportedBuilders: ['nixpacks'],
         supportedComponents: ['postgres'],
@@ -309,10 +310,13 @@ function mockObservingAdapter(observed: ObservedState, extra: Record<string, unk
 
 /** Existing protected-environment cases supply the new prerequisite at its provider port. */
 async function mockProtectedRailwayDatabase(source: RecoverySourceIdentity) {
-  const hosting = await adapterFactory.getProviderAdapter('railway', project);
-  const adapter = { ...createRailwayDatabaseAdapter({ hostingAdapter: hosting.adapter!, envRepo: new EnvironmentRepository() }),
-    observeRecoverySource: async () => source };
-  vi.spyOn(adapterFactory, 'getDatabaseAdapter').mockResolvedValue({ success: true, adapter });
+  vi.spyOn(adapterFactory, 'getDatabaseAdapter').mockResolvedValue({
+    success: true,
+    adapter: {
+      name: source.provider,
+      observeRecoverySource: async () => source,
+    } as never,
+  });
 }
 
 describe('PlanService datastore naming compatibility policy', () => {
@@ -369,7 +373,7 @@ describe('PlanService.plan', () => {
   it('reports unknown DNSSEC rather than treating SERVFAIL as an unsigned healthy domain', async () => {
     vi.mocked(PublicDnsClient.prototype.query).mockRestore();
     new SpecStore().replace(project, { version: 1, project: project.name, environments: { staging: {
-      hosting: { provider: 'railway' }, services: { web: {} }, domain: 'example.com',
+      hosting: { provider: 'fixture-imperative' }, services: { web: {} }, domain: 'example.com',
     } } });
     vi.spyOn(globalThis, 'fetch').mockImplementation(async input => {
       const url = new URL(String(input));
@@ -383,7 +387,7 @@ describe('PlanService.plan', () => {
 
   it('reports insecure env-configured webhooks without exposing their URL or signing value', async () => {
     new SpecStore().replace(project, { version: 1, project: project.name, environments: { staging: {
-      hosting: { provider: 'railway' }, services: { web: {} },
+      hosting: { provider: 'fixture-imperative' }, services: { web: {} },
       envVars: { STRIPE_WEBHOOK_URL: 'http://private-user:private-password@example.com/private-path', STRIPE_WEBHOOK_SECRET: 'private-signing-value' },
     } } });
     const result = await new PlanService().plan(project, 'staging');
@@ -411,8 +415,8 @@ describe('PlanService.plan', () => {
       project: project.name,
       environments: {
         staging: {
-          hosting: { provider: 'railway' },
-          database: { provider: 'railway' },
+          hosting: { provider: 'fixture-imperative' },
+          database: { provider: 'fixture-imperative' },
           services: { jobs: { workloadKind: 'worker' } },
           queues: { jobs: { ackDeadlineSeconds: 120 } },
         },
@@ -461,15 +465,15 @@ describe('PlanService.plan', () => {
   it('plans GitHub collaboration only on the canonical environment and blocks missing GitHub connection', async () => {
     const projectRepo = new ProjectRepository();
     project = projectRepo.update(project.id, { gitRemoteUrl: 'https://github.com/davejohnson/plan-test' })!;
-    seedVerifiedConnection('railway', { apiToken: 'railway-token' });
+    seedVerifiedConnection('fixture-imperative', { apiToken: 'railway-token' });
     new SpecStore().replace(project, {
       version: 1,
       project: project.name,
       gitRemoteUrl: project.gitRemoteUrl,
       collaboration: { canonicalEnvironment: 'production' },
       environments: {
-        staging: { hosting: { provider: 'railway' }, services: { web: {} } },
-        production: { hosting: { provider: 'railway' }, services: { web: {} } },
+        staging: { hosting: { provider: 'fixture-imperative' }, services: { web: {} } },
+        production: { hosting: { provider: 'fixture-imperative' }, services: { web: {} } },
       },
     });
 
@@ -496,11 +500,11 @@ describe('PlanService.plan', () => {
     new EnvironmentRepository().create({
       projectId: project.id,
       name: 'staging',
-      platformBindings: { provider: 'railway', projectId: 'rp-1', environmentId: 're-1', services: { web: { serviceId: 's-1' } } },
+      platformBindings: { provider: 'fixture-imperative', projectId: 'rp-1', environmentId: 're-1', services: { web: { serviceId: 's-1' } } },
     });
     new ServiceRepository().create({ projectId: project.id, name: 'web', buildConfig: {}, envVarSpec: {} });
     mockObservingAdapter({
-      provider: 'railway',
+      provider: 'fixture-imperative',
       observedAt: new Date().toISOString(),
       projectExists: true,
       projectId: 'rp-1',
@@ -542,10 +546,10 @@ describe('PlanService.plan', () => {
       project: project.name,
       environments: {
         staging: {
-          hosting: { provider: 'railway' },
+          hosting: { provider: 'fixture-imperative' },
           services: { web: { startCommand: 'npm start' } },
           cache: {
-            provider: 'railway', engine: 'redis', region: 'ca-central-1',
+            provider: 'fixture-imperative', engine: 'redis', region: 'ca-central-1',
             network: 'default', subnetwork: 'default', tier: 'BASIC', size: '1gb',
           },
           envVars: { NODE_ENV: 'staging' },
@@ -556,7 +560,7 @@ describe('PlanService.plan', () => {
       projectId: project.id,
       name: 'staging',
       platformBindings: {
-        provider: 'railway',
+        provider: 'fixture-imperative',
         projectId: 'rp-1',
         environmentId: 're-1',
         services: { web: { serviceId: 's-1' } },
@@ -568,13 +572,13 @@ describe('PlanService.plan', () => {
       buildConfig: {},
       envVarSpec: {},
     });
-    seedVerifiedConnection('railway', { apiToken: 'railway-token' });
+    seedVerifiedConnection('fixture-imperative', { apiToken: 'railway-token' });
     const configureCacheTarget = vi.fn();
     const observeCache = vi.fn(async () => null);
     vi.spyOn(adapterFactory, 'getCacheAdapter').mockResolvedValue({
       success: true,
       adapter: {
-        name: 'railway',
+        name: 'fixture-imperative',
         capabilities: {
           supportedCaches: ['redis'], supportsTls: true, supportsHighAvailability: false,
           supportsPersistence: true, serverlessOptimized: false,
@@ -588,7 +592,7 @@ describe('PlanService.plan', () => {
       },
     });
     mockObservingAdapter({
-      provider: 'railway',
+      provider: 'fixture-imperative',
       observedAt: new Date().toISOString(),
       projectExists: true,
       projectId: 'rp-1',
@@ -614,14 +618,14 @@ describe('PlanService.plan', () => {
 
     expect(result).not.toHaveProperty('error');
     const plan = result as Exclude<typeof result, { error: string }>;
-    expect(plan.actions.find((action) => action.id === 'cache:railway')).toMatchObject({
+    expect(plan.actions.find((action) => action.id === 'cache:fixture-imperative')).toMatchObject({
       type: 'update',
-      reason: expect.stringContaining('Hypervibe does not create new Redis caches on railway'),
-      resource: { kind: 'cache', name: 'redis', provider: 'railway' },
+      reason: expect.stringContaining('Hypervibe does not create new Redis caches on fixture-imperative'),
+      resource: { kind: 'cache', name: 'redis', provider: 'fixture-imperative' },
       metadata: { operation: CACHE_OPERATIONS.ensure, blockedReason: 'cache_creation_unsupported' },
     });
-    expect(plan.actions.some((action) => action.id === 'cache:railway' && (action.type === 'create' || action.billable))).toBe(false);
-    expect(JSON.stringify(plan.warnings)).toContain('Hypervibe does not create new Redis caches on railway');
+    expect(plan.actions.some((action) => action.id === 'cache:fixture-imperative' && (action.type === 'create' || action.billable))).toBe(false);
+    expect(JSON.stringify(plan.warnings)).toContain('Hypervibe does not create new Redis caches on fixture-imperative');
     expect(configureCacheTarget).toHaveBeenCalledWith({
       projectName: project.name,
       region: 'ca-central-1', network: 'default', subnetwork: 'default',
@@ -640,7 +644,7 @@ describe('PlanService.plan', () => {
       project: project.name,
       environments: {
         staging: {
-          hosting: { provider: 'railway' },
+          hosting: { provider: 'fixture-imperative' },
           services: { web: { startCommand: 'npm start' } },
           payments: {
             stripe: {
@@ -668,7 +672,7 @@ describe('PlanService.plan', () => {
       projectId: project.id,
       name: 'staging',
       platformBindings: {
-        provider: 'railway',
+        provider: 'fixture-imperative',
         projectId: 'rp-1',
         environmentId: 're-1',
         services: { web: { serviceId: 's-1' } },
@@ -698,10 +702,10 @@ describe('PlanService.plan', () => {
       },
     });
     new ServiceRepository().create({ projectId: project.id, name: 'web' });
-    seedVerifiedConnection('railway', { apiToken: 'railway-token' });
+    seedVerifiedConnection('fixture-imperative', { apiToken: 'railway-token' });
     seedVerifiedConnection('stripe', { secretKey: 'sk_test_staging' }, 'staging');
     mockObservingAdapter({
-      provider: 'railway',
+      provider: 'fixture-imperative',
       observedAt: new Date().toISOString(),
       projectExists: true,
       projectId: 'rp-1',
@@ -768,10 +772,10 @@ describe('PlanService.plan', () => {
       gitRemoteUrl: project.gitRemoteUrl,
       environments: {
         staging: {
-          hosting: { provider: 'railway' },
+          hosting: { provider: 'fixture-imperative' },
           services: { web: { startCommand: 'npm start' } },
           database: {
-            provider: 'railway',
+            provider: 'fixture-imperative',
             engine: 'postgres',
             seedCommand: 'npm run db:seed:personas -- --dataset=invoice-perfect-v1',
           },
@@ -813,7 +817,7 @@ describe('PlanService.plan', () => {
       projectId: project.id,
       name: 'staging',
       platformBindings: {
-        provider: 'railway',
+        provider: 'fixture-imperative',
         projectId: 'rp-1',
         environmentId: 're-1',
         services: { web: { serviceId: 's-1' } },
@@ -823,13 +827,13 @@ describe('PlanService.plan', () => {
       environmentId: environment.id,
       type: 'postgres',
       externalId: 'db-1',
-      bindings: { provider: 'railway', projectId: 'rp-1', serviceId: 'db-1', resourceKind: 'service',
+      bindings: { provider: 'fixture-imperative', projectId: 'rp-1', serviceId: 'db-1', resourceKind: 'service',
         providerScope: { projectId: 'rp-1', environmentId: 're-1' } },
     });
     // Created databases record their committed primary identity.
-    new EnvironmentRepository().updatePlatformBindings(environment.id, { databaseTopology: { primary: { provider: 'railway', externalId: 'db-1' }, replicas: {} } });
+    new EnvironmentRepository().updatePlatformBindings(environment.id, { databaseTopology: { primary: { provider: 'fixture-imperative', externalId: 'db-1' }, replicas: {} } });
     new ServiceRepository().create({ projectId: project.id, name: 'web' });
-    seedVerifiedConnection('railway', { apiToken: 'railway-token' });
+    seedVerifiedConnection('fixture-imperative', { apiToken: 'railway-token' });
     seedVerifiedConnection('stripe', { secretKey: 'rk_test_staging' }, 'staging');
     seedVerifiedConnection('github', {
       apiToken: 'github-token',
@@ -837,7 +841,7 @@ describe('PlanService.plan', () => {
       packageReadToken: 'package-token',
     });
     mockObservingAdapter({
-      provider: 'railway',
+      provider: 'fixture-imperative',
       observedAt: new Date().toISOString(),
       projectExists: true,
       projectId: 'rp-1',
@@ -853,7 +857,7 @@ describe('PlanService.plan', () => {
         status: 'running',
       }],
       databases: [{
-        provider: 'railway',
+        provider: 'fixture-imperative',
         engine: 'postgres',
         externalId: 'db-1',
         providerScope: { projectId: 'rp-1', environmentId: 're-1' },
@@ -867,7 +871,7 @@ describe('PlanService.plan', () => {
         DATABASE_PUBLIC_URL: 'postgresql://test:password@db.example.test:5432/app',
       }),
     });
-    await mockProtectedRailwayDatabase({ provider: 'railway', primaryExternalId: 'db-1',
+    await mockProtectedRailwayDatabase({ provider: 'fixture-imperative', primaryExternalId: 'db-1',
       providerScope: { projectId: 'rp-1', environmentId: 're-1' }, resourceIdentity: { volumeId: 'db-volume', volumeInstanceId: 'db-volume-instance' } });
     vi.spyOn(stripePlugin.StripeAdapter.prototype, 'listProducts').mockResolvedValue([]);
     vi.spyOn(stripePlugin.StripeAdapter.prototype, 'listPrices').mockResolvedValue([]);
@@ -880,13 +884,13 @@ describe('PlanService.plan', () => {
             ...binding,
             syncedEnvironmentSecrets: [
               'DATABASE_URL',
-              'RAILWAY_API_TOKEN',
+              'FIXTURE_API_TOKEN',
               'IMAGE_REGISTRY_USERNAME',
               'IMAGE_REGISTRY_TOKEN',
             ],
             syncedEnvironmentSecretHashes: {
               DATABASE_URL: sha256('postgresql://test:password@db.example.test:5432/app'),
-              RAILWAY_API_TOKEN: sha256('railway-token'),
+              FIXTURE_API_TOKEN: sha256('railway-token'),
               IMAGE_REGISTRY_USERNAME: sha256('dave'),
               IMAGE_REGISTRY_TOKEN: sha256('package-token'),
             },
@@ -923,7 +927,7 @@ describe('PlanService.plan', () => {
       resource: { kind: 'ci', name: 'release:staging', provider: 'github' },
       metadata: {
         targetSha: 'a'.repeat(40),
-        workflow: '.github/workflows/deploy-railway-staging.yml',
+        workflow: '.github/workflows/deploy-fixture-imperative-staging.yml',
       },
       dependsOn: expect.arrayContaining([
         'ci:github-actions:staging:applied-spec-hash',
@@ -949,7 +953,7 @@ describe('PlanService.plan', () => {
       project: project.name,
       environments: {
         staging: {
-          hosting: { provider: 'railway' },
+          hosting: { provider: 'fixture-imperative' },
           services: {},
         },
       },
@@ -966,7 +970,7 @@ describe('PlanService.plan', () => {
       projectId: project.id,
       name: 'staging',
       platformBindings: {
-        provider: 'railway',
+        provider: 'fixture-imperative',
         projectId: 'rp-1',
         environmentId: 're-1',
         services: { web: { serviceId: 's-1' } },
@@ -988,10 +992,10 @@ describe('PlanService.plan', () => {
       },
     });
     new ServiceRepository().create({ projectId: project.id, name: 'web' });
-    seedVerifiedConnection('railway', { apiToken: 'railway-token' });
+    seedVerifiedConnection('fixture-imperative', { apiToken: 'railway-token' });
     seedVerifiedConnection('stripe', { secretKey: 'sk_test_staging' }, 'staging');
     mockObservingAdapter({
-      provider: 'railway',
+      provider: 'fixture-imperative',
       observedAt: new Date().toISOString(),
       projectExists: true,
       projectId: 'rp-1',
@@ -1041,7 +1045,7 @@ describe('PlanService.plan', () => {
       project: project.name,
       environments: {
         staging: {
-          hosting: { provider: 'railway' },
+          hosting: { provider: 'fixture-imperative' },
           services: { web: { startCommand: 'npm start' } },
           envVars: { NODE_ENV: 'staging', NEW_API_TOKEN_NAME: 'enabled' },
           removeEnvVars: ['OLD_API_TOKEN_NAME'],
@@ -1052,7 +1056,7 @@ describe('PlanService.plan', () => {
       projectId: project.id,
       name: 'staging',
       platformBindings: {
-        provider: 'railway',
+        provider: 'fixture-imperative',
         projectId: 'rp-1',
         environmentId: 're-1',
         services: { web: { serviceId: 's-1' } },
@@ -1060,7 +1064,7 @@ describe('PlanService.plan', () => {
     });
     new ServiceRepository().create({ projectId: project.id, name: 'web', buildConfig: {}, envVarSpec: {} });
     mockObservingAdapter({
-      provider: 'railway',
+      provider: 'fixture-imperative',
       observedAt: new Date().toISOString(),
       projectExists: true,
       projectId: 'rp-1',
@@ -1092,15 +1096,15 @@ describe('PlanService.plan', () => {
       project: project.name,
       environments: {
         staging: {
-          hosting: { provider: 'railway' },
+          hosting: { provider: 'fixture-imperative' },
           services: { web: serviceScoped ? { removeEnvVars: ['DATABASE_URL'] } : {} },
-          database: { provider: 'railway' },
+          database: { provider: 'fixture-imperative' },
           ...(!serviceScoped ? { removeEnvVars: ['DATABASE_URL'] } : {}),
         },
       },
     });
     mockObservingAdapter({
-      provider: 'railway',
+      provider: 'fixture-imperative',
       observedAt: new Date().toISOString(),
       projectExists: true,
       services: [],
@@ -1139,15 +1143,15 @@ describe('PlanService.plan', () => {
       project: project.name,
       environments: {
         production: {
-          hosting: { provider: 'railway' },
+          hosting: { provider: 'fixture-imperative' },
           services: { web: { startCommand: 'npm start' } },
-          database: { provider: 'railway', engine: 'postgres' },
+          database: { provider: 'fixture-imperative', engine: 'postgres' },
           envVars: { NODE_ENV: 'production' },
         },
         staging: {
-          hosting: { provider: 'railway' },
+          hosting: { provider: 'fixture-imperative' },
           services: { web: { startCommand: 'npm start' } },
-          database: { provider: 'railway', engine: 'postgres' },
+          database: { provider: 'fixture-imperative', engine: 'postgres' },
           envVars: { NODE_ENV: 'staging' },
         },
       },
@@ -1156,7 +1160,7 @@ describe('PlanService.plan', () => {
       projectId: project.id,
       name: 'production',
       platformBindings: {
-        provider: 'railway',
+        provider: 'fixture-imperative',
         projectId: 'rail-project-canonical',
         environmentId: 'rail-env-prod',
         services: { web: { serviceId: 'svc-prod' } },
@@ -1167,7 +1171,7 @@ describe('PlanService.plan', () => {
     vi.spyOn(adapterFactory, 'getProviderAdapter').mockResolvedValue({
       success: true,
       adapter: ({
-        name: 'railway',
+        name: 'fixture-imperative',
         capabilities: {
           supportedBuilders: ['nixpacks'],
           supportedComponents: ['postgres'],
@@ -1188,7 +1192,7 @@ describe('PlanService.plan', () => {
         observe: async (environment: Environment) => {
           observedBindings.push(environment.platformBindings);
           return {
-            provider: 'railway',
+            provider: 'fixture-imperative',
             observedAt: new Date().toISOString(),
             projectExists: true,
             projectId: observedProjectId,
@@ -1212,18 +1216,18 @@ describe('PlanService.plan', () => {
 
     expect(result).not.toHaveProperty('error');
     const plan = result as Exclude<typeof result, { error: string }>;
-    expect(plan.actions.find((a) => a.id === 'project:railway')).toBeUndefined();
+    expect(plan.actions.find((a) => a.id === 'project:fixture-imperative')).toBeUndefined();
     expect(plan.actions.find((a) => a.id === 'environment:staging')?.type).toBe('create');
     // Provision the namespace first; its durable identity is required to review
     // data-bearing resources in the next plan, independently of backup intent.
     expect(plan.scope).toBe('hosting-bindings');
     expect(plan.actions.map(action => action.id)).toEqual(['environment:staging']);
     expect(observedBindings[0]).toMatchObject({
-      provider: 'railway',
+      provider: 'fixture-imperative',
       projectId: 'rail-project-canonical',
     });
     expect(plan.warnings).toContain(
-      'Reusing Railway project binding rail-project-canonical from environment "production" for environment "staging".'
+      'Reusing Fixture Hosting project binding rail-project-canonical from environment "production" for environment "staging".'
     );
     expect(new EnvironmentRepository().findByProjectAndName(project.id, 'staging')?.platformBindings).toEqual({});
     observedProjectId = 'not-the-reviewed-project';
@@ -1238,9 +1242,9 @@ describe('PlanService.plan', () => {
       project: project.name,
       environments: {
         staging: {
-          hosting: { provider: 'railway' },
+          hosting: { provider: 'fixture-imperative' },
           services: {},
-          database: { provider: 'railway', engine: 'postgres' },
+          database: { provider: 'fixture-imperative', engine: 'postgres' },
         },
       },
     });
@@ -1248,7 +1252,7 @@ describe('PlanService.plan', () => {
       projectId: project.id,
       name: 'staging',
       platformBindings: {
-        provider: 'railway',
+        provider: 'fixture-imperative',
         projectId: 'tea-owner-1',
         environmentId: 'tea-staging-1',
         services: {},
@@ -1259,16 +1263,16 @@ describe('PlanService.plan', () => {
       type: 'postgres',
       externalId: 'database-1',
       bindings: {
-        provider: 'railway',
+        provider: 'fixture-imperative',
         projectId: 'tea-owner-1',
         instanceId: 'database-1',
       },
     });
-    seedVerifiedConnection('railway', { apiKey: 'derived-provider-key' });
+    seedVerifiedConnection('fixture-imperative', { apiKey: 'derived-provider-key' });
     vi.spyOn(adapterFactory, 'getProviderAdapter').mockResolvedValue({
       success: true,
       adapter: ({
-        name: 'railway',
+        name: 'fixture-imperative',
         capabilities: {
           supportedBuilders: ['dockerfile'],
           supportedComponents: [],
@@ -1287,14 +1291,14 @@ describe('PlanService.plan', () => {
         deploy: async () => { throw new Error('unused'); },
         setEnvVars: async () => ({ success: true, message: 'ok' }),
         observe: async () => ({
-          provider: 'railway',
+          provider: 'fixture-imperative',
           observedAt: new Date().toISOString(),
           projectExists: true,
           projectId: 'tea-owner-1',
           environmentId: 'tea-staging-1',
           services: [],
           databases: [{
-            provider: 'railway',
+            provider: 'fixture-imperative',
             engine: 'postgres',
             externalId: 'database-extra',
             name: 'unmanaged-postgres',
@@ -1320,7 +1324,7 @@ describe('PlanService.plan', () => {
     ) => {
       expect(observedComponent?.externalId).toBe('database-1');
       return {
-        provider: 'railway',
+        provider: 'fixture-imperative',
         engine: 'postgres',
         externalId: 'database-1',
         name: 'plan-test-staging-postgres',
@@ -1330,7 +1334,7 @@ describe('PlanService.plan', () => {
     vi.spyOn(adapterFactory, 'getDatabaseAdapter').mockResolvedValue({
       success: true,
       adapter: {
-        name: 'railway',
+        name: 'fixture-imperative',
         capabilities: {
           supportedDatabases: ['postgres'],
           supportsPooling: true,
@@ -1344,7 +1348,7 @@ describe('PlanService.plan', () => {
         getConnectionUrl: async () => null,
         destroy: async () => ({ success: true, message: 'unused' }),
         observeDatabase,
-        observeRecoverySource: async () => ({ provider: 'railway', primaryExternalId: 'database-1',
+        observeRecoverySource: async () => ({ provider: 'fixture-imperative', primaryExternalId: 'database-1',
           providerScope: { projectId: 'tea-owner-1' }, resourceIdentity: { volumeId: 'database-volume' } }),
       } as never,
     });
@@ -1353,7 +1357,7 @@ describe('PlanService.plan', () => {
 
     expect(result).not.toHaveProperty('error');
     const plan = result as Exclude<typeof result, { error: string }>;
-    expect(plan.actions.find((action) => action.id === 'database:railway'))
+    expect(plan.actions.find((action) => action.id === 'database:fixture-imperative'))
       .toMatchObject({ type: 'noop', verified: true });
     expect(observeDatabase).toHaveBeenCalledOnce();
     expect(plan.unmanaged).toContainEqual(expect.objectContaining({
@@ -1362,133 +1366,22 @@ describe('PlanService.plan', () => {
     }));
   });
 
-  it('reconciles a bound Railway database when hosting reports its provider service as a workload', async () => {
-    const databaseId = '6b5f-railway-postgres-service';
-    const seedCommand = 'npm run db:seed';
-    // Preserve the aggregate-workload classification scenario while obtaining
-    // exact instance and persistence evidence through real serialized GraphQL.
-    const native = await railwayHttpFixture();
-    native.addService(databaseId, 'Postgres', nativeEnvironmentId).instances.get(nativeEnvironmentId)!.source = { image: 'postgres:16' };
-    native.addVolume(databaseId, nativeEnvironmentId, '/var/lib/postgresql/data');
-    native.variables.set(`${databaseId}/${nativeEnvironmentId}`, { PGDATA: '/var/lib/postgresql/data/pgdata' });
-    new SpecStore().replace(project, {
-      version: 1,
-      project: project.name,
-      environments: {
-        staging: {
-          hosting: { provider: 'railway' },
-          services: {},
-          database: { provider: 'railway', engine: 'postgres', seedCommand },
-        },
-      },
-    });
-    const environment = new EnvironmentRepository().create({
-      projectId: project.id,
-      name: 'staging',
-      platformBindings: {
-        provider: 'railway',
-        projectId: nativeProjectId,
-        environmentId: nativeEnvironmentId,
-        services: {},
-      },
-    });
-    new ComponentRepository().create({
-      environmentId: environment.id,
-      type: 'postgres',
-      externalId: databaseId,
-      bindings: {
-        provider: 'railway',
-        projectId: nativeProjectId,
-        environmentId: nativeEnvironmentId,
-        serviceId: databaseId,
-        resourceKind: 'service',
-        providerScope: { projectId: nativeProjectId, environmentId: nativeEnvironmentId },
-        pluginName: 'Postgres',
-        seed: {
-          commandHash: sha256(seedCommand),
-          seededAt: '2026-09-07T12:00:00.000Z',
-        },
-      },
-    });
-    // Created databases record their committed primary identity.
-    new EnvironmentRepository().updatePlatformBindings(environment.id, { databaseTopology: { primary: { provider: 'railway', externalId: databaseId }, replicas: {} } });
-    const observedState: ObservedState = {
-      provider: 'railway',
-      observedAt: new Date().toISOString(),
-      projectExists: true,
-      projectId: nativeProjectId,
-      environmentId: nativeEnvironmentId,
-      services: [{
-        name: 'Postgres',
-        externalId: databaseId,
-        workloadKind: 'web',
-        customDomains: [],
-        config: {},
-        envVarKeys: [],
-        envVarHashes: {},
-        status: 'running',
-      }],
-      databases: [],
-      completeness: {
-        project: 'complete',
-        environment: 'complete',
-        services: 'complete',
-        databases: 'complete',
-      },
-      partial: false,
-      warnings: [],
-    };
-    mockObservingAdapter(structuredClone(observedState));
-    vi.spyOn(adapterFactory, 'getDatabaseAdapter').mockResolvedValue({
-      success: true,
-      adapter: { ...createRailwayDatabaseAdapter({
-        hostingAdapter: {
-          observe: async () => structuredClone(observedState),
-          inspectServiceInstance: native.adapter.inspectServiceInstance.bind(native.adapter),
-          observeDatabasePersistence: native.adapter.observeDatabasePersistence.bind(native.adapter),
-        } as never,
-        envRepo: new EnvironmentRepository(),
-      }), observeRecoverySource: async () => ({ provider: 'railway', primaryExternalId: databaseId,
-        providerScope: { projectId: nativeProjectId, environmentId: nativeEnvironmentId }, resourceIdentity: { volumeId: 'database-volume' } }) },
-    });
-
-    const result = await new PlanService().plan(project, 'staging');
-
-    expect(result).not.toHaveProperty('error');
-    const plan = result as Exclude<typeof result, { error: string }>;
-    expect({
-      database: plan.actions.find((action) => action.id === 'database:railway')?.type,
-      seed: plan.actions.find((action) => action.id === 'database:railway:seed')?.type,
-      unmanaged: plan.unmanaged.filter((item) => item.name === 'Postgres'),
-    }).toEqual({ database: 'noop', seed: 'noop', unmanaged: [] });
-
-    expect(native.contractErrors).toEqual([]);
-    expect(native.mutations).toEqual([]);
-    new EnvironmentRepository().updatePlatformBindings(environment.id, {
-      services: { web: { serviceId: databaseId } },
-    });
-    const conflicted = await new PlanService().plan(project, 'staging');
-    expect(conflicted).toEqual({
-      error: expect.stringContaining('bound as both the database and application service web'),
-    });
-  });
-
   it('plans Railway environment scaffolding before storage when a shared project has no target environment', async () => {
     new SpecStore().replace(project, {
       version: 1,
       project: project.name,
       environments: {
         production: {
-          hosting: { provider: 'railway' },
+          hosting: { provider: 'fixture-imperative' },
           services: { web: {} },
         },
         staging: {
-          hosting: { provider: 'railway' },
+          hosting: { provider: 'fixture-imperative' },
           services: { web: {}, worker: { workloadKind: 'worker' } },
-          database: { provider: 'railway', engine: 'postgres' },
+          database: { provider: 'fixture-imperative', engine: 'postgres' },
           storage: {
             documents: {
-              provider: 'railway',
+              provider: 'fixture-imperative',
               type: 'bucket',
               region: 'sjc',
               injectInto: ['web', 'worker'],
@@ -1501,7 +1394,7 @@ describe('PlanService.plan', () => {
       projectId: project.id,
       name: 'production',
       platformBindings: {
-        provider: 'railway',
+        provider: 'fixture-imperative',
         projectId: 'rail-project-canonical',
         environmentId: 'rail-env-prod',
       },
@@ -1510,13 +1403,13 @@ describe('PlanService.plan', () => {
       projectId: project.id,
       name: 'staging',
       platformBindings: {
-        provider: 'railway',
+        provider: 'fixture-imperative',
         projectId: 'rail-project-canonical',
         environmentId: 'rail-env-stale',
       },
     });
     mockObservingAdapter({
-      provider: 'railway',
+      provider: 'fixture-imperative',
       observedAt: new Date().toISOString(),
       projectExists: true,
       projectId: 'rail-project-canonical',
@@ -1541,10 +1434,10 @@ describe('PlanService.plan', () => {
     const environmentAction = plan.actions.find((action) => action.id === 'environment:staging');
     expect(environmentAction).toMatchObject({
       type: 'create',
-      resource: { kind: 'environment', provider: 'railway' },
+      resource: { kind: 'environment', provider: 'fixture-imperative' },
       metadata: { operation: 'hostingEnvironmentEnsure' },
     });
-    expect(plan.actions.find((action) => action.id === 'project:railway')).toBeUndefined();
+    expect(plan.actions.find((action) => action.id === 'project:fixture-imperative')).toBeUndefined();
     expect(plan.scope).toBe('hosting-bindings');
     expect(plan.actions.map(action => action.id)).toEqual(['environment:staging']);
   });
@@ -1557,17 +1450,17 @@ describe('PlanService.plan', () => {
       secrets: { APP_TOKEN: { principal: 'github:alice', environments: ['staging'] } },
       environments: {
         production: {
-          hosting: { provider: 'railway' },
+          hosting: { provider: 'fixture-imperative' },
           services: { web: {} },
         },
         staging: {
-          hosting: { provider: 'railway' },
+          hosting: { provider: 'fixture-imperative' },
           services: { web: {} },
           ...(backupIntent === 'daily' ? { backups: { mode: 'daily' as const } }
             : backupIntent === 'disabled' ? { backups: { mode: 'disabled' as const, reason: 'No backup setup requested' } } : {}),
           storage: {
             documents: {
-              provider: 'railway',
+              provider: 'fixture-imperative',
               type: 'bucket',
               region: 'sjc',
               injectInto: ['web'],
@@ -1580,14 +1473,14 @@ describe('PlanService.plan', () => {
       projectId: project.id,
       name: 'production',
       platformBindings: {
-        provider: 'railway',
+        provider: 'fixture-imperative',
         projectId: 'rail-project-canonical',
         environmentId: 'rail-env-prod',
       },
     });
-    seedVerifiedConnection('railway', { apiToken: 'railway-token' });
+    seedVerifiedConnection('fixture-imperative', { apiToken: 'railway-token' });
     const missingEnvironmentObservation: ObservedState = {
-      provider: 'railway',
+      provider: 'fixture-imperative',
       observedAt: new Date().toISOString(),
       projectExists: true,
       projectId: 'rail-project-canonical',
@@ -1617,7 +1510,7 @@ describe('PlanService.plan', () => {
     vi.spyOn(adapterFactory, 'getHostingAdapter').mockResolvedValue({
       success: true,
       adapter: {
-        name: 'railway',
+        name: 'fixture-imperative',
         capabilities: { supportsObserve: true },
         ensureEnvironment,
       },
@@ -1691,7 +1584,7 @@ describe('PlanService.plan', () => {
         .findByProjectAndName(project.id, 'staging')
         ?.platformBindings
     ).toMatchObject({
-      provider: 'railway',
+      provider: 'fixture-imperative',
       projectId: 'rail-project-canonical',
       environmentId: 'rail-env-staging',
     });
@@ -1703,11 +1596,11 @@ describe('PlanService.plan', () => {
       project: project.name,
       environments: {
         staging: {
-          hosting: { provider: 'railway' },
+          hosting: { provider: 'fixture-imperative' },
           services: { web: {} },
           storage: {
             documents: {
-              provider: 'railway',
+              provider: 'fixture-imperative',
               type: 'bucket',
               region: 'sjc',
               injectInto: ['web'],
@@ -1720,13 +1613,13 @@ describe('PlanService.plan', () => {
       projectId: project.id,
       name: 'staging',
       platformBindings: {
-        provider: 'railway',
+        provider: 'fixture-imperative',
         projectId: 'rail-project-canonical',
         environmentId: 'rail-env-staging',
       },
     });
     mockObservingAdapter({
-      provider: 'railway',
+      provider: 'fixture-imperative',
       observedAt: new Date().toISOString(),
       projectExists: true,
       projectId: 'rail-project-canonical',
@@ -1763,11 +1656,11 @@ describe('PlanService.plan', () => {
 
   it.each(['definition-only', 'pending', 'absent'] as const)('observes a retired database disk read-only for status and planning: %s', async state => {
     const environment = new EnvironmentRepository().create({ projectId: project.id, name: 'staging',
-      platformBindings: { provider: 'railway', projectId: 'rp', environmentId: 're' } });
+      platformBindings: { provider: 'fixture-imperative', projectId: 'rp', environmentId: 're' } });
     new ComponentRepository().create({ environmentId: environment.id, type: 'postgres', externalId: 'svc',
-      bindings: { provider: 'railway', resourceKind: 'service', volumeId: 'disk', providerScope: { projectId: 'rp', environmentId: 're' } } });
-    const spec = environmentSpecSchema.parse({ hosting: { provider: 'railway' }, services: {} });
-    mockObservingAdapter({ provider: 'railway', projectId: 'rp', environmentId: 're', projectExists: true,
+      bindings: { provider: 'fixture-imperative', resourceKind: 'service', volumeId: 'disk', providerScope: { projectId: 'rp', environmentId: 're' } } });
+    const spec = environmentSpecSchema.parse({ hosting: { provider: 'fixture-imperative' }, services: {} });
+    mockObservingAdapter({ provider: 'fixture-imperative', projectId: 'rp', environmentId: 're', projectExists: true,
       observedAt: new Date().toISOString(), services: [], databases: [], storage: [], warnings: [], partial: false });
     const observeTeardownVolume = vi.fn(async () => ({ volumeId: 'disk', state }));
     const destroy = vi.fn();
@@ -1778,7 +1671,7 @@ describe('PlanService.plan', () => {
     new SpecStore().replace(project, { version: 1, project: project.name, environments: { staging: spec } });
     const plan = await service.plan(project, 'staging');
     if ('error' in plan) throw new Error(plan.error);
-    const action = plan.actions.find(action => action.id === 'database:railway:destroy');
+    const action = plan.actions.find(action => action.id === 'database:fixture-imperative:destroy');
     expect(action?.verified).toBe(state === 'absent');
     expect(action?.metadata).toMatchObject(state === 'absent' ? { verifyAbsentVolumeId: 'disk' } : { blockedReason: 'database_volume_deletion_unverified' });
     expect(destroy).not.toHaveBeenCalled();
@@ -1788,10 +1681,10 @@ describe('PlanService.plan', () => {
     const environment = new EnvironmentRepository().create({
       projectId: project.id,
       name: 'staging',
-      platformBindings: { provider: 'railway', projectId: 'rp', environmentId: 're' },
+      platformBindings: { provider: 'fixture-imperative', projectId: 'rp', environmentId: 're' },
     });
     const environmentSpec = environmentSpecSchema.parse({
-      hosting: { provider: 'railway' },
+      hosting: { provider: 'fixture-imperative' },
       services: { web: {} },
       storage: {
         documents: { provider: 's3', type: 'bucket', region: 'us-west-2', injectInto: ['web'] },
@@ -1800,7 +1693,7 @@ describe('PlanService.plan', () => {
       envVars: {},
     });
     mockObservingAdapter({
-      provider: 'railway', observedAt: new Date().toISOString(), projectExists: true,
+      provider: 'fixture-imperative', observedAt: new Date().toISOString(), projectExists: true,
       projectId: 'rp', environmentId: 're', services: [], databases: [], storage: [],
       completeness: {
         project: 'complete', environment: 'complete', services: 'complete',
@@ -1835,7 +1728,7 @@ describe('PlanService.plan', () => {
       projectId: project.id,
       name: 'staging',
       platformBindings: {
-        provider: 'railway',
+        provider: 'fixture-imperative',
         projectId: 'rp',
         environmentId: 're',
         storageProviders: { s3: { accountId: '123456789012', region: 'us-west-2' } },
@@ -1851,11 +1744,11 @@ describe('PlanService.plan', () => {
       },
     });
     const environmentSpec = environmentSpecSchema.parse({
-      hosting: { provider: 'railway' },
+      hosting: { provider: 'fixture-imperative' },
       services: { web: {} },
     });
     mockObservingAdapter({
-      provider: 'railway', observedAt: new Date().toISOString(), projectExists: true,
+      provider: 'fixture-imperative', observedAt: new Date().toISOString(), projectExists: true,
       projectId: 'rp', environmentId: 're', services: [], databases: [], storage: [],
       completeness: {
         project: 'complete', environment: 'complete', services: 'complete',
@@ -1884,27 +1777,27 @@ describe('PlanService.plan', () => {
       projectId: project.id,
       name: 'staging',
       platformBindings: {
-        provider: 'railway',
+        provider: 'fixture-imperative',
         projectId: 'current-project',
         environmentId: 'current-environment',
         storage: {
           first: {
-            provider: 'railway', externalId: 'bucket-reused', region: 'sjc', services: [], envKeys: [],
+            provider: 'fixture-imperative', externalId: 'bucket-reused', region: 'sjc', services: [], envKeys: [],
             instanceScope: { projectId: 'project-one', environmentId: 'environment-one' },
           },
           second: {
-            provider: 'railway', externalId: 'bucket-reused', region: 'sjc', services: [], envKeys: [],
+            provider: 'fixture-imperative', externalId: 'bucket-reused', region: 'sjc', services: [], envKeys: [],
             instanceScope: { projectId: 'project-two', environmentId: 'environment-two' },
           },
         },
       },
     });
     const environmentSpec = environmentSpecSchema.parse({
-      hosting: { provider: 'railway' },
+      hosting: { provider: 'fixture-imperative' },
       services: { web: {} },
     });
     mockObservingAdapter({
-      provider: 'railway', observedAt: new Date().toISOString(), projectExists: true,
+      provider: 'fixture-imperative', observedAt: new Date().toISOString(), projectExists: true,
       projectId: 'current-project', environmentId: 'current-environment', services: [], databases: [], storage: [],
       completeness: {
         project: 'complete', environment: 'complete', services: 'complete',
@@ -1916,7 +1809,7 @@ describe('PlanService.plan', () => {
       context.projectId === 'current-project'
         ? []
         : [{
-            provider: 'railway',
+            provider: 'fixture-imperative',
             kind: 'object' as const,
             externalId: 'bucket-reused',
             instanceScope: context,
@@ -1927,7 +1820,7 @@ describe('PlanService.plan', () => {
     ));
     vi.spyOn(adapterFactory, 'getStorageAdapter').mockResolvedValue({
       success: true,
-      adapter: { name: 'railway', observe },
+      adapter: { name: 'fixture-imperative', observe },
     } as never);
 
     const result = await new PlanService().observeEnvironment(project, environment, environmentSpec);
@@ -1937,17 +1830,17 @@ describe('PlanService.plan', () => {
       { projectId: 'project-one', environmentId: 'environment-one' },
       { projectId: 'project-two', environmentId: 'environment-two' },
     ]));
-    expect(result.observed?.completeness?.storageByProvider).toEqual({ railway: 'complete' });
+    expect(result.observed?.completeness?.storageByProvider).toEqual({ 'fixture-imperative': 'complete' });
   });
 
   it('preserves a partial storage create id and scope in the failed apply receipt', async () => {
     new EnvironmentRepository().create({
       projectId: project.id,
       name: 'staging',
-      platformBindings: { provider: 'railway', projectId: 'rp', environmentId: 're' },
+      platformBindings: { provider: 'fixture-imperative', projectId: 'rp', environmentId: 're' },
     });
     const environmentSpec = environmentSpecSchema.parse({
-      hosting: { provider: 'railway' },
+      hosting: { provider: 'fixture-imperative' },
       services: { web: {} },
       storage: {
         documents: { provider: 's3', type: 'bucket', region: 'us-west-2', injectInto: [] },
@@ -2008,7 +1901,7 @@ describe('PlanService.plan', () => {
       project: project.name,
       environments: {
         staging: {
-          hosting: { provider: 'railway' },
+          hosting: { provider: 'fixture-imperative' },
           services: { web: { startCommand: 'npm start' } },
           envVars: { NODE_ENV: 'staging' },
         },
@@ -2018,19 +1911,19 @@ describe('PlanService.plan', () => {
     envRepo.create({
       projectId: project.id,
       name: 'production',
-      platformBindings: { provider: 'railway', projectId: 'rail-project-1' },
+      platformBindings: { provider: 'fixture-imperative', projectId: 'rail-project-1' },
     });
     envRepo.create({
       projectId: project.id,
       name: 'preview',
-      platformBindings: { provider: 'railway', projectId: 'rail-project-2' },
+      platformBindings: { provider: 'fixture-imperative', projectId: 'rail-project-2' },
     });
     vi.spyOn(adapterFactory, 'getProviderAdapter').mockResolvedValue({ success: false, error: 'unused' });
 
     const result = await new PlanService().plan(project, 'staging');
 
     expect(result).toMatchObject({
-      error: expect.stringContaining('multiple existing railway project bindings'),
+      error: expect.stringContaining('multiple existing fixture-imperative project bindings'),
     });
   });
 
@@ -2040,12 +1933,12 @@ describe('PlanService.plan', () => {
       project: project.name,
       environments: {
         production: {
-          hosting: { provider: 'railway' },
+          hosting: { provider: 'fixture-imperative' },
           services: { web: { startCommand: 'npm start' } },
           envVars: { NODE_ENV: 'production' },
         },
         staging: {
-          hosting: { provider: 'railway' },
+          hosting: { provider: 'fixture-imperative' },
           services: { web: { startCommand: 'npm start' } },
           envVars: { NODE_ENV: 'staging' },
         },
@@ -2055,7 +1948,7 @@ describe('PlanService.plan', () => {
     envRepo.create({
       projectId: project.id,
       name: 'production',
-      platformBindings: { provider: 'railway', projectId: 'rail-project-canonical' },
+      platformBindings: { provider: 'fixture-imperative', projectId: 'rail-project-canonical' },
     });
     const staging = envRepo.create({
       projectId: project.id,
@@ -2068,9 +1961,9 @@ describe('PlanService.plan', () => {
 
     expect(result).not.toHaveProperty('error');
     const plan = result as Exclude<typeof result, { error: string }>;
-    expect(plan.actions.find((a) => a.id === 'project:railway')).toBeUndefined();
+    expect(plan.actions.find((a) => a.id === 'project:fixture-imperative')).toBeUndefined();
     expect(plan.warnings).toContain(
-      'Plan to bind "staging" to shared Railway project rail-project-canonical from "production". Its current project binding is rail-project-stale.'
+      'Plan to bind "staging" to shared Fixture Hosting project rail-project-canonical from "production". Its current project binding is rail-project-stale.'
     );
     expect(envRepo.findById(staging.id)?.platformBindings).toEqual({ projectId: 'rail-project-stale' });
   });
@@ -2081,12 +1974,12 @@ describe('PlanService.plan', () => {
       project: project.name,
       environments: {
         production: {
-          hosting: { provider: 'railway' },
+          hosting: { provider: 'fixture-imperative' },
           services: { web: { startCommand: 'npm start' } },
           envVars: { NODE_ENV: 'production' },
         },
         staging: {
-          hosting: { provider: 'railway' },
+          hosting: { provider: 'fixture-imperative' },
           services: { web: { startCommand: 'npm start' } },
           envVars: { NODE_ENV: 'staging' },
         },
@@ -2096,13 +1989,13 @@ describe('PlanService.plan', () => {
     envRepo.create({
       projectId: project.id,
       name: 'production',
-      platformBindings: { provider: 'railway', projectId: 'rail-project-canonical' },
+      platformBindings: { provider: 'fixture-imperative', projectId: 'rail-project-canonical' },
     });
     envRepo.create({
       projectId: project.id,
       name: 'staging',
       platformBindings: {
-        provider: 'railway',
+        provider: 'fixture-imperative',
         projectId: 'rail-project-stale',
         environmentId: 'rail-env-stale',
         services: { web: { serviceId: 'svc-stale' } },
@@ -2121,7 +2014,7 @@ describe('PlanService.plan', () => {
     vi.spyOn(adapterFactory, 'getProviderAdapter').mockResolvedValue({ success: false, error: 'no connection' });
     const result = await new PlanService().plan(project, 'staging');
     const plan = result as Exclude<typeof result, { error: string }>;
-    expect(plan.blocked).toContainEqual(expect.objectContaining({ provider: 'railway' }));
+    expect(plan.blocked).toContainEqual(expect.objectContaining({ provider: 'fixture-imperative' }));
   });
 
   it('requires a Cloudflare connection that matches the requested domain scope', () => {
@@ -2131,9 +2024,10 @@ describe('PlanService.plan', () => {
 
     const service = new PlanService();
     const blocked = service.preflight({
-      hosting: { provider: 'railway' },
+      hosting: { provider: 'fixture-imperative' },
       services: {},
       domain: 'apreskeys.com',
+      dns: { provider: 'cloudflare', zone: { id: 'zone-1', name: 'apreskeys.com', accountId: 'acc-1' } },
       email: { enabled: false },
       envVars: {},
     });
@@ -2145,9 +2039,10 @@ describe('PlanService.plan', () => {
     const matching = connRepo.create({ provider: 'cloudflare', scope: 'apreskeys.com', credentialsEncrypted: 'x' });
     connRepo.updateStatus(matching.id, 'verified');
     const unblocked = service.preflight({
-      hosting: { provider: 'railway' },
+      hosting: { provider: 'fixture-imperative' },
       services: {},
       domain: 'apreskeys.com',
+      dns: { provider: 'cloudflare', zone: { id: 'zone-1', name: 'apreskeys.com', accountId: 'acc-1' } },
       email: { enabled: false },
       envVars: {},
     });
@@ -2161,9 +2056,10 @@ describe('PlanService.plan', () => {
 
     const service = new PlanService();
     const missing = service.preflight({
-      hosting: { provider: 'railway' },
+      hosting: { provider: 'fixture-imperative' },
       services: {},
       domain: 'staging.apreskeys.com',
+      dns: { provider: 'cloudflare', zone: { id: 'zone-1', name: 'apreskeys.com', accountId: 'acc-1' } },
       email: { enabled: false },
       envVars: {},
     });
@@ -2176,9 +2072,10 @@ describe('PlanService.plan', () => {
     const parent = connRepo.create({ provider: 'cloudflare', scope: 'apreskeys.com', credentialsEncrypted: 'x' });
     connRepo.updateStatus(parent.id, 'verified');
     const unblocked = service.preflight({
-      hosting: { provider: 'railway' },
+      hosting: { provider: 'fixture-imperative' },
       services: {},
       domain: 'staging.apreskeys.com',
+      dns: { provider: 'cloudflare', zone: { id: 'zone-1', name: 'apreskeys.com', accountId: 'acc-1' } },
       email: { enabled: false },
       envVars: {},
     });
@@ -2192,7 +2089,7 @@ describe('PlanService.plan', () => {
     }, 'example.com');
 
     const blocked = new PlanService().preflight({
-      hosting: { provider: 'railway' },
+      hosting: { provider: 'fixture-imperative' },
       services: {},
       domain: 'example.com',
       domainRegistration: { provider: 'cloudflare', years: 1, register: true },
@@ -2215,7 +2112,7 @@ describe('PlanService.plan', () => {
     }, 'example.com');
 
     const blocked = new PlanService().preflight({
-      hosting: { provider: 'railway' },
+      hosting: { provider: 'fixture-imperative' },
       services: {},
       domain: 'example.com',
       domainRegistration: { provider: 'cloudflare', years: 1, register: true },
@@ -2235,7 +2132,7 @@ describe('PlanService.plan', () => {
     new EnvironmentRepository().create({
       projectId: project.id,
       name: 'staging',
-      platformBindings: { provider: 'railway', projectId: 'rp-1' },
+      platformBindings: { provider: 'fixture-imperative', projectId: 'rp-1' },
     });
     vi.spyOn(adapterFactory, 'getProviderAdapter').mockResolvedValue({ success: false, error: 'no connection' });
 
@@ -2252,7 +2149,7 @@ describe('PlanService.plan', () => {
       project: project.name,
       environments: {
         staging: {
-          hosting: { provider: 'railway' },
+          hosting: { provider: 'fixture-imperative' },
           services: { web: { startCommand: 'npm start' } },
           envVars: {},
           deploy: { strategy: 'branch', trigger: 'native', branch: 'main' },
@@ -2261,7 +2158,7 @@ describe('PlanService.plan', () => {
     });
     mockObservingAdapter(
       {
-        provider: 'railway',
+        provider: 'fixture-imperative',
         observedAt: new Date().toISOString(),
         projectExists: false,
         services: [],
@@ -2274,10 +2171,10 @@ describe('PlanService.plan', () => {
 
     const result = await new PlanService().plan(project, 'staging');
     const plan = result as Exclude<typeof result, { error: string }>;
-    expect(plan.warnings.some((w) => w.includes("Railway's GitHub App cannot access dave/seq-planner"))).toBe(true);
-    expect(plan.warnings.some((w) => w.includes('github.com/apps/railway-app'))).toBe(true);
+    expect(plan.warnings.some((w) => w.includes("Fixture Hosting's GitHub App cannot access dave/seq-planner"))).toBe(true);
+    expect(plan.warnings.some((w) => w.includes('fixture.example.test/github-app'))).toBe(true);
     expect(plan.warnings.some((w) => w.includes('project member has connected GitHub'))).toBe(true);
-    expect(plan.warnings.some((w) => w.includes('pending Railway GitHub App permission updates'))).toBe(true);
+    expect(plan.warnings.some((w) => w.includes('pending Fixture Hosting GitHub App permission updates'))).toBe(true);
     const staging = new SpecStore().get(project)!.spec.environments.staging;
     const pausedWarnings = await new PlanService().checkBranchDeploySource(project, {
       ...staging, deploy: { ...staging.deploy!, autoDeploy: false } });
@@ -2291,7 +2188,7 @@ describe('PlanService.plan', () => {
     })!;
 
     expect(new PlanService().expectedDeploySource(project, 'qa-7', {
-      hosting: { provider: 'railway' },
+      hosting: { provider: 'fixture-imperative' },
       services: { web: { workloadKind: 'web' } },
       deploy: { strategy: 'branch', trigger: 'native', branch: 'release/qa-7' },
       email: { enabled: false },
@@ -2305,7 +2202,7 @@ describe('PlanService.plan', () => {
       project: project.name,
       environments: {
         staging: {
-          hosting: { provider: 'railway' },
+          hosting: { provider: 'fixture-imperative' },
           services: { web: { startCommand: 'npm start' } },
           envVars: {},
           deploy: { strategy: 'branch', trigger: 'native', branch: 'main' },
@@ -2314,7 +2211,7 @@ describe('PlanService.plan', () => {
     });
     mockObservingAdapter(
       {
-        provider: 'railway',
+        provider: 'fixture-imperative',
         observedAt: new Date().toISOString(),
         projectExists: false,
         services: [],
@@ -2337,7 +2234,7 @@ describe('PlanService.plan', () => {
       gitRemoteUrl: 'git@github.com:dave/spec-backed.git',
       environments: {
         staging: {
-          hosting: { provider: 'railway' },
+          hosting: { provider: 'fixture-imperative' },
           services: { web: { startCommand: 'npm start' } },
           envVars: {},
           deploy: { strategy: 'branch', trigger: 'native', branch: 'main' },
@@ -2347,7 +2244,7 @@ describe('PlanService.plan', () => {
     const isGitHubRepoAccessible = vi.fn(async () => true);
     mockObservingAdapter(
       {
-        provider: 'railway',
+        provider: 'fixture-imperative',
         observedAt: new Date().toISOString(),
         projectExists: false,
         services: [],
@@ -2371,7 +2268,7 @@ describe('PlanService.plan', () => {
       project: project.name,
       environments: {
         staging: {
-          hosting: { provider: 'railway' },
+          hosting: { provider: 'fixture-imperative' },
           services: { web: { startCommand: 'npm start' } },
           envVars: {},
           deploy: { strategy: 'branch', trigger: 'native', branch: 'main' },
@@ -2380,7 +2277,7 @@ describe('PlanService.plan', () => {
     });
     mockObservingAdapter(
       {
-        provider: 'railway',
+        provider: 'fixture-imperative',
         observedAt: new Date().toISOString(),
         projectExists: false,
         services: [],
@@ -2408,20 +2305,20 @@ describe('PlanService.plan', () => {
     const spec = new SpecStore().replace(project, {
       version: 1, project: project.name, gitRemoteUrl: project.gitRemoteUrl,
       environments: { production: {
-        hosting: { provider: 'railway' }, services: { web: { startCommand: 'npm start' } },
+        hosting: { provider: 'fixture-imperative' }, services: { web: { startCommand: 'npm start' } },
         envVars: { PLANNED_LATER: 'production' },
         deploy: { strategy: 'branch', trigger: 'native', branch: source.branch, ...(scope === 'full' ? { autoDeploy: enabled } : {}) },
       } },
     });
-    const bindings = { provider: 'railway', projectId: 'rp-1',
+    const bindings = { provider: 'fixture-imperative', projectId: 'rp-1',
       services: { web: { serviceId: 'svc-web', source } } };
     for (const name of ['production', 'staging']) {
       ctx.repos.environments.create({ projectId: project.id, name,
         platformBindings: { ...bindings, environmentId: `rail-${name}` } });
     }
     ctx.repos.services.create({ projectId: project.id, name: 'web', buildConfig: {}, envVarSpec: {} });
-    seedVerifiedConnection('railway', { apiToken: 'fixture' });
-    const live: ObservedState = { provider: 'railway', projectId: 'rp-1', projectExists: true,
+    seedVerifiedConnection('fixture-imperative', { apiToken: 'fixture' });
+    const live: ObservedState = { provider: 'fixture-imperative', projectId: 'rp-1', projectExists: true,
       observedAt: new Date().toISOString(), environmentId: 'rail-production', databases: [],
       completeness: { project: 'complete', environment: 'complete', services: 'complete' },
       partial: false, warnings: [], services: [{ name: 'web', externalId: 'svc-web', workloadKind: 'web',
@@ -2433,7 +2330,7 @@ describe('PlanService.plan', () => {
     const disconnectDeploySource = vi.fn();
     const deploy = vi.fn();
     vi.spyOn(adapterFactory, 'getHostingAdapterByName').mockResolvedValue({ success: true,
-      adapter: { name: 'railway', setServiceAutoDeploy, disconnectDeploySource, deploy } as never });
+      adapter: { name: 'fixture-imperative', setServiceAutoDeploy, disconnectDeploySource, deploy } as never });
     const result = await new PlanService().plan(project, 'production', { scope });
     if ('error' in result) throw new Error(result.error);
     const apply = (planId: string, alwaysRunBootstrap = false) => executePlanApply(ctx, { project, spec: spec.spec,
@@ -2500,7 +2397,7 @@ describe('PlanService.plan', () => {
       gitRemoteUrl: project.gitRemoteUrl,
       environments: {
         production: {
-          hosting: { provider: 'railway' },
+          hosting: { provider: 'fixture-imperative' },
           services: { web: { startCommand: 'npm start' } },
           envVars: {},
           deploy: { strategy: 'branch', trigger: 'ci', branch: 'main' },
@@ -2511,7 +2408,7 @@ describe('PlanService.plan', () => {
       projectId: project.id,
       name: 'production',
       platformBindings: {
-        provider: 'railway',
+        provider: 'fixture-imperative',
         projectId: 'rp-1',
         environmentId: 'rail-production',
         services: {
@@ -2529,7 +2426,7 @@ describe('PlanService.plan', () => {
       envVarSpec: {},
     });
     mockObservingAdapter({
-      provider: 'railway',
+      provider: 'fixture-imperative',
       observedAt: new Date().toISOString(),
       projectExists: true,
       projectId: 'rp-1',
@@ -2570,7 +2467,7 @@ describe('PlanService.plan', () => {
     expect(markerAction).toBeUndefined();
     expect(plan.actions).toHaveLength(1);
     expect(plan.warnings).toContain(
-      'Railway provider-native deploy-source reconciliation is required before this environment has CI-only deployment ownership.'
+      'Fixture Hosting provider-native deploy-source reconciliation is required before this environment has CI-only deployment ownership.'
     );
     expect(plan.warnings).toContain(
       'This plan is limited to provider-native deploy-source reconciliation. Re-run hv_plan after it converges to review remaining infrastructure drift.'
@@ -2583,7 +2480,7 @@ describe('PlanService.plan', () => {
       project: project.name,
       environments: {
         production: {
-          hosting: { provider: 'railway' },
+          hosting: { provider: 'fixture-imperative' },
           services: {
             web: { startCommand: 'npm start' },
             worker: { workloadKind: 'worker', startCommand: 'npm run worker' },
@@ -2591,7 +2488,7 @@ describe('PlanService.plan', () => {
           envVars: { RELEASE_CHANNEL: 'production' },
           storage: {
             documents: {
-              provider: 'railway',
+              provider: 'fixture-imperative',
               type: 'bucket',
               region: 'sjc',
               injectInto: ['web', 'worker'],
@@ -2605,7 +2502,7 @@ describe('PlanService.plan', () => {
       projectId: project.id,
       name: 'production',
       platformBindings: {
-        provider: 'railway',
+        provider: 'fixture-imperative',
         projectId: 'rp-1',
         environmentId: 'rail-production',
         services: {
@@ -2629,7 +2526,7 @@ describe('PlanService.plan', () => {
       });
     }
     mockObservingAdapter({
-      provider: 'railway',
+      provider: 'fixture-imperative',
       observedAt: new Date().toISOString(),
       projectExists: true,
       projectId: 'rp-1',
@@ -2706,9 +2603,9 @@ describe('PlanService.plan', () => {
       },
       environments: {
         staging: {
-          hosting: { provider: 'railway' },
+          hosting: { provider: 'fixture-imperative' },
           services,
-          database: { provider: 'railway', engine: 'postgres' },
+          database: { provider: 'fixture-imperative', engine: 'postgres' },
           envVars: {
             SEED_CLIENT_TEST_DATA: 'true',
             CARE_PLAN_AI_REQUEST_TIMEOUT_MS: '30000',
@@ -2726,7 +2623,7 @@ describe('PlanService.plan', () => {
       projectId: project.id,
       name: 'staging',
       platformBindings: {
-        provider: 'railway',
+        provider: 'fixture-imperative',
         projectId: 'rp-1',
         environmentId: 'rail-staging',
         services: Object.fromEntries(
@@ -2746,7 +2643,7 @@ describe('PlanService.plan', () => {
       });
     }
     mockObservingAdapter({
-      provider: 'railway',
+      provider: 'fixture-imperative',
       observedAt: new Date().toISOString(),
       projectExists: true,
       projectId: 'rp-1',
@@ -2823,7 +2720,7 @@ describe('PlanService.plan', () => {
     })!;
     const specs = new SpecStore();
     const environmentSpec = environmentSpecSchema.parse({
-      hosting: { provider: 'railway' },
+      hosting: { provider: 'fixture-imperative' },
       services: { web: { startCommand: 'npm start' } },
       email: { enabled: false },
       envVars: {},
@@ -2841,7 +2738,7 @@ describe('PlanService.plan', () => {
       projectId: project.id,
       name: 'staging',
       platformBindings: {
-        provider: 'railway',
+        provider: 'fixture-imperative',
         projectId: 'hls-project',
         environmentId: 'hls-staging',
         services: { web: { serviceId: 'hls-web' } },
@@ -2882,7 +2779,7 @@ describe('PlanService.plan', () => {
       login: 'dave',
       packageReadToken: 'package-token',
     });
-    seedVerifiedConnection('railway', { apiToken: 'railway-token' });
+    seedVerifiedConnection('fixture-imperative', { apiToken: 'railway-token' });
     environments.updatePlatformBindings(environment.id, {
       ci: {
         deployBranch: {
@@ -2890,12 +2787,12 @@ describe('PlanService.plan', () => {
             ...acceptedWorkflowBinding,
             managedPaths: [acceptedWorkflow.path],
             syncedEnvironmentSecrets: [
-              'RAILWAY_API_TOKEN',
+              'FIXTURE_API_TOKEN',
               'IMAGE_REGISTRY_USERNAME',
               'IMAGE_REGISTRY_TOKEN',
             ],
             syncedEnvironmentSecretHashes: {
-              RAILWAY_API_TOKEN: sha256('railway-token'),
+              FIXTURE_API_TOKEN: sha256('railway-token'),
               IMAGE_REGISTRY_USERNAME: sha256('dave'),
               IMAGE_REGISTRY_TOKEN: sha256('package-token'),
             },
@@ -2904,7 +2801,7 @@ describe('PlanService.plan', () => {
       },
     });
     mockObservingAdapter({
-      provider: 'railway',
+      provider: 'fixture-imperative',
       observedAt: new Date().toISOString(),
       projectExists: true,
       projectId: 'hls-project',
@@ -2928,7 +2825,7 @@ describe('PlanService.plan', () => {
     });
     mockLiveWorkflow(acceptedWorkflow);
     vi.spyOn(GitHubAdapter.prototype, 'listEnvironmentSecrets').mockResolvedValue([
-      'RAILWAY_API_TOKEN',
+      'FIXTURE_API_TOKEN',
       'IMAGE_REGISTRY_USERNAME',
       'IMAGE_REGISTRY_TOKEN',
     ]);
@@ -3004,7 +2901,7 @@ describe('PlanService.plan', () => {
       runtime: { kind: 'node', version: '24', installCommand: 'npm ci' },
       environments: {
         staging: {
-          hosting: { provider: 'railway' },
+          hosting: { provider: 'fixture-imperative' },
           services: {
             web: { startCommand: 'npm start' },
             worker: { workloadKind: 'worker', startCommand: 'npm run worker' },
@@ -3014,7 +2911,7 @@ describe('PlanService.plan', () => {
               startCommand: 'npm run jobs',
             },
           },
-          database: { provider: 'railway', engine: 'postgres' },
+          database: { provider: 'fixture-imperative', engine: 'postgres' },
           deploy: { strategy: 'branch', trigger: 'ci', branch: 'main' },
         },
       },
@@ -3024,12 +2921,12 @@ describe('PlanService.plan', () => {
       login: 'dave',
       packageReadToken: 'package-token',
     });
-    seedVerifiedConnection('railway', { apiToken: 'railway-token' });
+    seedVerifiedConnection('fixture-imperative', { apiToken: 'railway-token' });
     new EnvironmentRepository().create({
       projectId: project.id,
       name: 'staging',
       platformBindings: {
-        provider: 'railway',
+        provider: 'fixture-imperative',
         projectId: 'rp-1',
         environmentId: 'rail-staging',
         services: {
@@ -3045,7 +2942,7 @@ describe('PlanService.plan', () => {
       envVarSpec: {},
     });
     mockObservingAdapter({
-      provider: 'railway',
+      provider: 'fixture-imperative',
       observedAt: new Date().toISOString(),
       projectExists: true,
       projectId: 'rp-1',
@@ -3081,21 +2978,21 @@ describe('PlanService.plan', () => {
     const plan = result as Exclude<typeof result, { error: string }>;
     expect(plan.scope).toBe('managed-ci-bindings');
     expect(orderActions(plan.actions).map((action) => action.id)).toEqual([
-      'database:railway',
+      'database:fixture-imperative',
       'service:worker',
       'service:jobs',
     ]);
-    expect(plan.actions.find((action) => action.id === 'database:railway')).toMatchObject({
+    expect(plan.actions.find((action) => action.id === 'database:fixture-imperative')).toMatchObject({
       type: 'create',
       billable: true,
     });
     expect(plan.actions.find((action) => action.id === 'service:worker')).toMatchObject({
       type: 'create',
-      dependsOn: ['database:railway'],
+      dependsOn: ['database:fixture-imperative'],
     });
     expect(plan.actions.find((action) => action.id === 'service:jobs')).toMatchObject({
       type: 'replace',
-      dependsOn: ['database:railway'],
+      dependsOn: ['database:fixture-imperative'],
     });
     expect(plan.actions.some((action) => action.id === 'service:web')).toBe(false);
     expect(plan.actions.some((action) => action.resource.kind === 'ci')).toBe(false);
@@ -3114,7 +3011,7 @@ describe('PlanService.plan', () => {
     });
     expect(handler).not.toHaveBeenCalled();
     expect(apply.receipts).toEqual(expect.arrayContaining([
-      expect.objectContaining({ actionId: 'database:railway', status: 'skipped_requires_confirm' }),
+      expect.objectContaining({ actionId: 'database:fixture-imperative', status: 'skipped_requires_confirm' }),
       expect.objectContaining({ actionId: 'service:worker', status: 'aborted' }),
       expect.objectContaining({ actionId: 'service:jobs', status: 'aborted' }),
     ]));
@@ -3128,7 +3025,7 @@ describe('PlanService.plan', () => {
       gitRemoteUrl: project.gitRemoteUrl,
       environments: {
         production: {
-          hosting: { provider: 'railway' },
+          hosting: { provider: 'fixture-imperative' },
           services: { web: {} },
           deploy: { strategy: 'branch', trigger: 'ci', branch: 'main' },
         },
@@ -3138,7 +3035,7 @@ describe('PlanService.plan', () => {
       projectId: project.id,
       name: 'production',
       platformBindings: {
-        provider: 'railway',
+        provider: 'fixture-imperative',
         projectId: 'rp-1',
         environmentId: 'rail-env-1',
         services: {
@@ -3152,9 +3049,9 @@ describe('PlanService.plan', () => {
       login: 'dave',
       packageReadToken: 'package-token',
     });
-    seedVerifiedConnection('railway', { apiToken: 'railway-token' });
+    seedVerifiedConnection('fixture-imperative', { apiToken: 'railway-token' });
     mockObservingAdapter({
-      provider: 'railway',
+      provider: 'fixture-imperative',
       observedAt: new Date().toISOString(),
       projectExists: true,
       projectId: 'rp-1',
@@ -3198,7 +3095,7 @@ describe('PlanService.plan', () => {
       providerResourceId: 'svc-web',
     }]);
     const { workflow: desiredWorkflow, binding } = railwayWorkflowFixture(project, 'production');
-    expect(desiredWorkflow.content).toContain("RAILWAY_SERVICE_IDS: 'svc-web'");
+    expect(desiredWorkflow.content).toContain("FIXTURE_SERVICE_IDS: 'svc-web'");
     expect(desiredWorkflow.content).not.toContain('svc-worker');
     new EnvironmentRepository().updatePlatformBindings(environment.id, {
       ci: { deployBranch: { [desiredWorkflow.path]: { contentHash: 'old', inputHash: 'old' } } },
@@ -3233,7 +3130,7 @@ describe('PlanService.plan', () => {
       gitRemoteUrl: project.gitRemoteUrl,
       environments: {
         production: {
-          hosting: { provider: 'railway' },
+          hosting: { provider: 'fixture-imperative' },
           services: { web: { startCommand: 'npm start' } },
           email: { enabled: false },
           envVars: {},
@@ -3246,12 +3143,12 @@ describe('PlanService.plan', () => {
       login: 'dave',
       packageReadToken: 'package-token',
     });
-    seedVerifiedConnection('railway', { apiToken: 'railway-token' });
+    seedVerifiedConnection('fixture-imperative', { apiToken: 'railway-token' });
     const environment = new EnvironmentRepository().create({
       projectId: project.id,
       name: 'production',
       platformBindings: {
-        provider: 'railway',
+        provider: 'fixture-imperative',
         projectId: 'rp-1',
         environmentId: 'rail-env-1',
         services: { web: { serviceId: 'svc-1' } },
@@ -3263,7 +3160,7 @@ describe('PlanService.plan', () => {
       },
     });
     mockObservingAdapter({
-      provider: 'railway',
+      provider: 'fixture-imperative',
       observedAt: new Date().toISOString(),
       projectExists: true,
       projectId: 'rp-1',
@@ -3312,7 +3209,7 @@ describe('PlanService.plan', () => {
       project: project.name,
       environments: {
         staging: {
-          hosting: { provider: 'railway' },
+          hosting: { provider: 'fixture-imperative' },
           services: { web: { startCommand: 'npm start' } },
         },
       },
@@ -3333,7 +3230,7 @@ describe('PlanService.plan', () => {
       },
     });
     mockObservingAdapter({
-      provider: 'railway',
+      provider: 'fixture-imperative',
       observedAt: new Date().toISOString(),
       projectExists: false,
       services: [],
@@ -3414,7 +3311,7 @@ describe('PlanService.plan', () => {
         project: project.name,
         environments: {
           staging: {
-            hosting: { provider: 'railway' },
+            hosting: { provider: 'fixture-imperative' },
             services: { web: { startCommand: 'npm start' }, worker: { workloadKind: 'worker' } },
             domain: 'example.com',
             envVars: { NODE_ENV: 'staging' },
@@ -3428,7 +3325,7 @@ describe('PlanService.plan', () => {
         projectId: project.id,
         name: 'staging',
         platformBindings: {
-          provider: 'railway',
+          provider: 'fixture-imperative',
           projectId: 'rp-1',
           environmentId: 're-1',
           services: { web: { serviceId: 's-1' } },
@@ -3441,7 +3338,7 @@ describe('PlanService.plan', () => {
         envVarSpec: {},
       });
       mockObservingAdapter({
-        provider: 'railway',
+        provider: 'fixture-imperative',
         observedAt: new Date().toISOString(),
         projectExists: true,
         projectId: 'rp-1',
@@ -3590,25 +3487,25 @@ describe('PlanService.plan', () => {
         project: project.name,
         environments: {
           staging: {
-            hosting: { provider: 'railway' },
+            hosting: { provider: 'fixture-imperative' },
             services: { web: { startCommand: 'npm start' } },
-            database: { provider: 'railway', engine: 'postgres' },
+            database: { provider: 'fixture-imperative', engine: 'postgres' },
             envVars: { NODE_ENV: 'staging' },
           },
         },
       });
-      const environment = seedObservedRailwayWeb({ provider: 'railway', engine: 'postgres', externalId: 'managed-db',
+      const environment = seedObservedRailwayWeb({ provider: 'fixture-imperative', engine: 'postgres', externalId: 'managed-db',
         providerScope: { projectId: 'rp-1', environmentId: 're-1' }, status: 'running' });
       new ComponentRepository().create({
         environmentId: environment.id,
         type: 'postgres',
         externalId: 'managed-db',
-        bindings: { provider: 'railway', connectionString: 'postgres://managed-db', resourceKind: 'service',
+        bindings: { provider: 'fixture-imperative', connectionString: 'postgres://managed-db', resourceKind: 'service',
           providerScope: { projectId: 'rp-1', environmentId: 're-1' } },
       });
       // Created databases record their committed primary identity.
-      new EnvironmentRepository().updatePlatformBindings(environment.id, { databaseTopology: { primary: { provider: 'railway', externalId: 'managed-db' }, replicas: {} } });
-      await mockProtectedRailwayDatabase({ provider: 'railway', primaryExternalId: 'managed-db',
+      new EnvironmentRepository().updatePlatformBindings(environment.id, { databaseTopology: { primary: { provider: 'fixture-imperative', externalId: 'managed-db' }, replicas: {} } });
+      await mockProtectedRailwayDatabase({ provider: 'fixture-imperative', primaryExternalId: 'managed-db',
         providerScope: { projectId: 'rp-1', environmentId: 're-1' }, resourceIdentity: { volumeId: 'managed-volume' } });
 
       try {
@@ -3695,7 +3592,7 @@ describe('PlanService.plan', () => {
           project: project.name,
           environments: {
             staging: {
-              hosting: { provider: 'railway' },
+              hosting: { provider: 'fixture-imperative' },
               services: { web: { startCommand: 'npm start' } },
               envVars: { NODE_ENV: 'staging' },
               envFile: { mode: 'off' },
@@ -3723,7 +3620,7 @@ describe('PlanService.plan', () => {
         project: project.name,
         environments: {
           staging: {
-            hosting: { provider: 'railway' },
+            hosting: { provider: 'fixture-imperative' },
             services: { web: { startCommand: 'npm start' } },
             envVars: { NODE_ENV: 'staging' },
             envFile: {
@@ -3765,25 +3662,25 @@ describe('PlanService.plan', () => {
         project: project.name,
         environments: {
           staging: {
-            hosting: { provider: 'railway' },
+            hosting: { provider: 'fixture-imperative' },
             services: { web: { startCommand: 'npm start' } },
-            database: { provider: 'railway', engine: 'postgres' },
+            database: { provider: 'fixture-imperative', engine: 'postgres' },
             envVars: { NODE_ENV: 'staging' },
           },
         },
       });
-      const environment = seedObservedRailwayWeb({ provider: 'railway', engine: 'postgres', externalId: 'managed-db',
+      const environment = seedObservedRailwayWeb({ provider: 'fixture-imperative', engine: 'postgres', externalId: 'managed-db',
         providerScope: { projectId: 'rp-1', environmentId: 're-1' }, status: 'running' });
       new ComponentRepository().create({
         environmentId: environment.id,
         type: 'postgres',
         externalId: 'managed-db',
-        bindings: { provider: 'railway', connectionString: 'postgres://managed-db', resourceKind: 'service',
+        bindings: { provider: 'fixture-imperative', connectionString: 'postgres://managed-db', resourceKind: 'service',
           providerScope: { projectId: 'rp-1', environmentId: 're-1' } },
       });
       // Created databases record their committed primary identity.
-      new EnvironmentRepository().updatePlatformBindings(environment.id, { databaseTopology: { primary: { provider: 'railway', externalId: 'managed-db' }, replicas: {} } });
-      await mockProtectedRailwayDatabase({ provider: 'railway', primaryExternalId: 'managed-db',
+      new EnvironmentRepository().updatePlatformBindings(environment.id, { databaseTopology: { primary: { provider: 'fixture-imperative', externalId: 'managed-db' }, replicas: {} } });
+      await mockProtectedRailwayDatabase({ provider: 'fixture-imperative', primaryExternalId: 'managed-db',
         providerScope: { projectId: 'rp-1', environmentId: 're-1' }, resourceIdentity: { volumeId: 'managed-volume' } });
 
       const result = await new PlanService().plan(project, 'staging', { envFile });
@@ -3818,7 +3715,7 @@ describe('PlanService.plan', () => {
         project: project.name,
         environments: {
           staging: {
-            hosting: { provider: 'railway' },
+            hosting: { provider: 'fixture-imperative' },
             services: { web: { startCommand: 'npm start' } },
             envVars: { NODE_ENV: 'staging' },
             ios: {
@@ -3837,11 +3734,11 @@ describe('PlanService.plan', () => {
       new EnvironmentRepository().create({
         projectId: project.id,
         name: 'staging',
-        platformBindings: { provider: 'railway', projectId: 'rp-1', environmentId: 're-1', services: { web: { serviceId: 's-1' } } },
+        platformBindings: { provider: 'fixture-imperative', projectId: 'rp-1', environmentId: 're-1', services: { web: { serviceId: 's-1' } } },
       });
       new ServiceRepository().create({ projectId: project.id, name: 'web', buildConfig: {}, envVarSpec: {} });
       mockObservingAdapter({
-        provider: 'railway',
+        provider: 'fixture-imperative',
         observedAt: new Date().toISOString(),
         projectExists: true,
         projectId: 'rp-1',
@@ -3914,7 +3811,7 @@ describe('PlanService.plan', () => {
 
   it('clears blocked when a verified connection exists', async () => {
     const connRepo = new ConnectionRepository();
-    const created = connRepo.create({ provider: 'railway', credentialsEncrypted: 'x' });
+    const created = connRepo.create({ provider: 'fixture-imperative', credentialsEncrypted: 'x' });
     connRepo.updateStatus(created.id, 'verified');
     vi.spyOn(adapterFactory, 'getProviderAdapter').mockResolvedValue({ success: false, error: 'mock' });
 
@@ -3925,7 +3822,7 @@ describe('PlanService.plan', () => {
 
   it('isolates a pending environment data migration from service and ordinary database mutations', async () => {
     const connectionRepo = new ConnectionRepository();
-    const connection = connectionRepo.create({ provider: 'railway', credentialsEncrypted: 'x' });
+    const connection = connectionRepo.create({ provider: 'fixture-imperative', credentialsEncrypted: 'x' });
     connectionRepo.updateStatus(connection.id, 'verified');
     const cloudflare = connectionRepo.create({ provider: 'cloudflare', credentialsEncrypted: 'x' });
     connectionRepo.updateStatus(cloudflare.id, 'verified');
@@ -3934,15 +3831,15 @@ describe('PlanService.plan', () => {
       project: project.name,
       environments: {
         staging: {
-          hosting: { provider: 'railway' },
+          hosting: { provider: 'fixture-imperative' },
           services: { web: {} },
-          database: { provider: 'railway', engine: 'postgres' },
+          database: { provider: 'fixture-imperative', engine: 'postgres' },
           maintenance: { enabled: true },
         },
         production: {
-          hosting: { provider: 'railway' },
+          hosting: { provider: 'fixture-imperative' },
           services: { web: {} },
-          database: { provider: 'railway', engine: 'postgres' },
+          database: { provider: 'fixture-imperative', engine: 'postgres' },
           maintenance: { enabled: true },
           dataMigration: {
             id: 'initial-production-launch',
@@ -3956,7 +3853,7 @@ describe('PlanService.plan', () => {
       projectId: project.id,
       name: 'staging',
       platformBindings: {
-        provider: 'railway',
+        provider: 'fixture-imperative',
         projectId: 'rp-1',
         environmentId: 'staging-env',
         maintenance: { state: 'active' },
@@ -3966,7 +3863,7 @@ describe('PlanService.plan', () => {
       projectId: project.id,
       name: 'production',
       platformBindings: {
-        provider: 'railway',
+        provider: 'fixture-imperative',
         projectId: 'rp-1',
         environmentId: 'production-env',
         maintenance: { state: 'active' },
@@ -3975,11 +3872,11 @@ describe('PlanService.plan', () => {
     new ComponentRepository().create({
       environmentId: source.id,
       type: 'postgres',
-      bindings: { provider: 'railway', instanceId: 'source-db' },
+      bindings: { provider: 'fixture-imperative', instanceId: 'source-db' },
       externalId: 'source-db',
     });
     mockObservingAdapter({
-      provider: 'railway',
+      provider: 'fixture-imperative',
       observedAt: new Date().toISOString(),
       projectExists: true,
       projectId: 'rp-1',
@@ -4018,7 +3915,7 @@ describe('PlanService.plan', () => {
     expect(plan.actions[0]).toMatchObject({
       id: 'data-migration:initial-production-launch:database',
       type: 'update',
-      resource: { kind: 'database', provider: 'railway' },
+      resource: { kind: 'database', provider: 'fixture-imperative' },
       dataBearing: true,
       requiresConfirm: true,
       metadata: { operation: 'dataMigrationDatabaseCopy', sourceComponentId: expect.any(String) },

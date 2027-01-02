@@ -108,7 +108,7 @@ export function normalizeProviderDnsRecord(record: ProviderDnsRecord): Normalize
   };
 }
 
-/** Railway can report verification names relative to the DNS zone. Only complete names under the attached hostname. */
+/** Some hosting providers report verification names relative to the DNS zone. Only complete names under the attached hostname. */
 export function normalizeProviderDnsRecordForDomain(input: ProviderDnsRecord, domain: string, zone?: string): NormalizedDnsRecord | null {
   const record = normalizeProviderDnsRecord(input);
   const zoneName = zone && normalizeName(zone);

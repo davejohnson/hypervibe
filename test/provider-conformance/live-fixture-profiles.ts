@@ -16,8 +16,6 @@ export const liveFixtureProfiles = [
   ...(['gcp', 'aws', 'azure'] as const).map(provider => ({ id: `${provider}-collaboration` as const, provider, path: 'collaboration' as const,
     runner: 'test/provider-conformance/collaboration-engine.live.test.ts', capabilities: [`collaboration:${provider}`], release: 'local-commit' as const,
     nativeResources: provider === 'gcp' ? ['run-service', 'sql-instance', 'bucket'] : provider === 'aws' ? ['ecs-cluster', 'db-cluster', 's3-bucket'] : ['every resource in the project resource group'] })),
-  { id: 'railway', provider: 'railway', path: 'managed-workflow', runner: 'test/provider-conformance/provider-managed-workflow.live.test.ts',
-    capabilities: ['hosting:railway', 'database:railway', 'cache:railway', 'storage:railway', 'queue:railway'], release: 'managed-ci', nativeResources: ['services', 'volumes', 'buckets'] },
 ] as const;
 
 export function liveFixtureCoverage(): Array<{ capability: string; status: string; profile?: string }> {

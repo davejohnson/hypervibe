@@ -8,7 +8,7 @@ describe('spec.service desired state resolution', () => {
       environmentName: 'staging',
       services: ['web'],
       serviceName: 'web',
-      databaseProvider: 'railway',
+      databaseProvider: 'cloudsql',
       setupEmail: true,
       serviceConfig: undefined,
       envVars: undefined,
@@ -64,19 +64,6 @@ describe('spec.service desired state resolution', () => {
     expect(desired.deploy?.strategy).toBe('branch');
     expect(desired.migrations?.mode).toBe('releaseCommand');
     expect(desired.envVars).toEqual({ IMAGE_URI_WEB: 'us-docker.pkg.dev/example/web:sha' });
-  });
-
-  it('accepts railway as a desired database provider override', () => {
-    const desired = resolveDesiredState(
-      {
-        databaseProvider: 'cloudsql',
-      },
-      {
-        databaseProvider: 'railway',
-      }
-    );
-
-    expect(desired.databaseProvider).toBe('railway');
   });
 
   it('accepts Amazon RDS as a desired database provider override', () => {

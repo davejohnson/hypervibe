@@ -47,7 +47,6 @@ on:
       - "src/domain/services/gcp-environment-target.ts"
       - "src/domain/services/service-volume*.ts"
       - "src/domain/spec/**"
-      - "src/application/__tests__/fixtures/legacy-railway-app-*/**"
       - "tsconfig*.json"
       - "src/test/opentofu-cache-setup.ts"
       - "vitest.config.ts"

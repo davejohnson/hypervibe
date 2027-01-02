@@ -1,4 +1,5 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, beforeAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { registerImperativeFixtureProvider, unregisterImperativeFixtureProvider } from '../../test/imperative-fixture-provider.js';
 import { mkdtempSync } from 'fs';
 import { tmpdir } from 'os';
 import path from 'path';
@@ -15,13 +16,16 @@ import type { Component } from '../../domain/entities/component.entity.js';
 import type { PlanAction } from '../../domain/plan/plan.types.js';
 import { bindingIdentityFingerprint } from '../../domain/services/binding-identity.js';
 
+beforeAll(() => { registerImperativeFixtureProvider('fixture-imperative'); });
+afterAll(() => { unregisterImperativeFixtureProvider('fixture-imperative'); });
+
 function projectSpec(databaseProvider?: string): ProjectSpec {
   return projectSpecSchema.parse({
     version: 1,
     project: 'database-destroy-identity',
     environments: {
       staging: {
-        hosting: { provider: 'railway' },
+        hosting: { provider: 'fixture-imperative' },
         services: {},
         ...(databaseProvider ? { database: { provider: databaseProvider } } : {}),
       },
@@ -104,12 +108,12 @@ describe('database destroy apply identity', () => {
     ctx = createCommandContext();
     project = ctx.repos.projects.create({
       name: 'database-destroy-identity',
-      defaultPlatform: 'railway',
+      defaultPlatform: 'fixture-imperative',
     });
     environment = ctx.repos.environments.create({
       projectId: project.id,
       name: 'staging',
-      platformBindings: { provider: 'railway' },
+      platformBindings: { provider: 'fixture-imperative' },
     });
 
     vi.spyOn(PlanService.prototype, 'preflight').mockReturnValue([]);
@@ -128,9 +132,9 @@ describe('database destroy apply identity', () => {
 
   it('blocks when the reviewed database binding disappeared after planning', async () => {
     const scope = { projectId: 'rail-project', environmentId: 'rail-environment' };
-    const bindings = { provider: 'railway', instanceId: 'database-reviewed', providerScope: scope };
+    const bindings = { provider: 'fixture-imperative', instanceId: 'database-reviewed', providerScope: scope };
     const action = destroyAction({
-      provider: 'railway',
+      provider: 'fixture-imperative',
       externalId: 'database-reviewed',
       providerScope: scope,
       bindings,
@@ -161,7 +165,7 @@ describe('database destroy apply identity', () => {
 
   it('blocks a current database destroy when its provider id changed after planning', async () => {
     const scope = { projectId: 'rail-project', environmentId: 'rail-environment' };
-    const bindings = { provider: 'railway', instanceId: 'database-reviewed', providerScope: scope };
+    const bindings = { provider: 'fixture-imperative', instanceId: 'database-reviewed', providerScope: scope };
     const component = ctx.repos.components.create({
       environmentId: environment.id,
       type: 'postgres',
@@ -169,7 +173,7 @@ describe('database destroy apply identity', () => {
       bindings,
     });
     const action = destroyAction({
-      provider: 'railway',
+      provider: 'fixture-imperative',
       externalId: 'database-reviewed',
       providerScope: scope,
       bindings,
@@ -211,7 +215,7 @@ describe('database destroy apply identity', () => {
       type: 'postgres',
       externalId: 'database-current',
       bindings: {
-        provider: 'railway',
+        provider: 'fixture-imperative',
         instanceId: 'database-current',
         providerScope: { projectId: 'rail-project', environmentId: 'rail-environment' },
         previousProvider: 'cloudsql',
@@ -238,7 +242,7 @@ describe('database destroy apply identity', () => {
       ctx,
       project,
       environment,
-      spec: projectSpec('railway'),
+      spec: projectSpec('fixture-imperative'),
       action,
     });
 
@@ -258,10 +262,10 @@ describe('database destroy apply identity', () => {
 
   it('refuses to expand a persisted local-cleanup approval into Railway disk deletion after upgrade', async () => {
     const providerScope = { projectId: 'rail-project', environmentId: 'rail-environment' };
-    const bindings = { provider: 'railway', resourceKind: 'service', providerScope, volumeId: 'bound-disk' };
+    const bindings = { provider: 'fixture-imperative', resourceKind: 'service', providerScope, volumeId: 'bound-disk' };
     const component = ctx.repos.components.create({ environmentId: environment.id, type: 'postgres', externalId: 'bound-service', bindings });
     // Action metadata and wording produced by f36064c3 for an absent primary.
-    const action = destroyAction({ provider: 'railway', externalId: 'bound-service', providerScope, bindings });
+    const action = destroyAction({ provider: 'fixture-imperative', externalId: 'bound-service', providerScope, bindings });
     action.reason = 'Database removed from spec and its exact bound provider identity is already absent. Confirm the idempotent teardown to clear the durable local binding.';
     const destroy = vi.fn(async () => ({ success: true, message: 'unexpected disk deletion' }));
     vi.spyOn(adapterFactory, 'getDatabaseAdapter').mockResolvedValue({ success: true, adapter: { destroy } as never });
@@ -273,9 +277,9 @@ describe('database destroy apply identity', () => {
 
   it.each(['absent', 'present', 'definition-only'] as const)('only clears the reviewed local binding if a read-only recheck returns %s', async state => {
     const providerScope = { projectId: 'rail-project', environmentId: 'rail-environment' };
-    const bindings = { provider: 'railway', resourceKind: 'service', providerScope, volumeId: 'bound-disk' };
+    const bindings = { provider: 'fixture-imperative', resourceKind: 'service', providerScope, volumeId: 'bound-disk' };
     const component = ctx.repos.components.create({ environmentId: environment.id, type: 'postgres', externalId: 'bound-service', bindings });
-    const action = destroyAction({ provider: 'railway', externalId: 'bound-service', providerScope, bindings });
+    const action = destroyAction({ provider: 'fixture-imperative', externalId: 'bound-service', providerScope, bindings });
     action.metadata!.verifyAbsentVolumeId = bindings.volumeId;
     const destroy = vi.fn(async () => ({ success: true, message: 'unexpected mutation' }));
     const observeTeardownVolume = vi.fn(async () => ({ state, volumeId: bindings.volumeId }));
@@ -299,7 +303,7 @@ describe('database destroy apply identity', () => {
       type: 'postgres',
       externalId: 'database-current',
       bindings: {
-        provider: 'railway',
+        provider: 'fixture-imperative',
         instanceId: 'database-current',
         providerScope: { projectId: 'rail-project', environmentId: 'rail-environment' },
         previousProvider: 'cloudsql',
@@ -323,7 +327,7 @@ describe('database destroy apply identity', () => {
       ctx,
       project,
       environment,
-      spec: projectSpec('railway'),
+      spec: projectSpec('fixture-imperative'),
       action,
     });
 
@@ -349,7 +353,7 @@ describe('database destroy apply identity', () => {
   it('blocks when an adapter-consumed dependent id changed after planning', async () => {
     const scope = { projectId: 'rail-project', environmentId: 'rail-environment' };
     const bindings = {
-      provider: 'railway',
+      provider: 'fixture-imperative',
       instanceId: 'database-reviewed',
       volumeId: 'volume-reviewed',
       resourceKind: 'postgres',
@@ -362,7 +366,7 @@ describe('database destroy apply identity', () => {
       bindings,
     });
     const action = destroyAction({
-      provider: 'railway',
+      provider: 'fixture-imperative',
       externalId: 'database-reviewed',
       providerScope: scope,
       bindings,
@@ -401,7 +405,7 @@ describe('database destroy apply identity', () => {
     };
     const currentScope = { projectId: 'rail-project', environmentId: 'rail-environment' };
     const currentBindings = {
-      provider: 'railway',
+      provider: 'fixture-imperative',
       instanceId: 'database-current',
       volumeId: 'volume-current',
       resourceKind: 'postgres',
@@ -411,7 +415,7 @@ describe('database destroy apply identity', () => {
       previousBindings,
     };
     const currentBindingsAfterCleanup = {
-      provider: 'railway',
+      provider: 'fixture-imperative',
       instanceId: 'database-current',
       volumeId: 'volume-current',
       resourceKind: 'postgres',
@@ -431,7 +435,7 @@ describe('database destroy apply identity', () => {
       verified: false,
     });
     const currentAction = destroyAction({
-      provider: 'railway',
+      provider: 'fixture-imperative',
       externalId: 'database-current',
       providerScope: currentScope,
       bindings: currentBindingsAfterCleanup,

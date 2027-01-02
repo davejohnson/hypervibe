@@ -10,7 +10,6 @@ function spec(hosting: string, database: Record<string, unknown> = {}) {
 
 describe('host-native database default', () => {
   it.each([
-    ['railway', 'railway'],
     ['cloudrun', 'cloudsql'],
     ['aws', 'rds'],
     ['azure', 'azure-postgres'],
@@ -20,14 +19,28 @@ describe('host-native database default', () => {
   });
 
   it('never replaces an explicit provider and leaves environments without a database alone', () => {
-    const explicit = spec('cloudrun', { provider: 'railway' });
-    expect(projectSpecSchema.parse(explicit).environments.production.database?.provider).toBe('railway');
-    const noDatabase = { version: 1, project: 'defaults', environments: { production: { hosting: { provider: 'railway' }, services: {} } } };
+    const explicit = spec('cloudrun', { provider: 'rds' });
+    expect(projectSpecSchema.parse(explicit).environments.production.database?.provider).toBe('rds');
+    const noDatabase = { version: 1, project: 'defaults', environments: { production: { hosting: { provider: 'cloudrun' }, services: {} } } };
     expect(projectSpecSchema.parse(noDatabase).environments.production.database).toBeUndefined();
   });
 
   it('leaves an unknown host for schema validation to report', () => {
     expect(projectSpecSchema.safeParse(spec('unknown-host')).success).toBe(false);
+  });
+
+  it('keeps unchanged mixed-provider specs with a legacy Railway database: {} readable alongside cloud environments', () => {
+    const mixed = {
+      version: 1,
+      project: 'mixed-legacy',
+      environments: {
+        legacy: { hosting: { provider: 'railway' }, services: {}, database: {} },
+        production: { hosting: { provider: 'cloudrun' }, services: {}, database: {} },
+      },
+    };
+    const parsed = projectSpecSchema.parse(mixed);
+    expect(parsed.environments.legacy.database?.provider).toBe('railway');
+    expect(parsed.environments.production.database?.provider).toBe('cloudsql');
   });
 
   it('accepts database-only app access on a dedicated Cloud SQL database and preserves an omitted policy', () => {
@@ -92,7 +105,7 @@ describe('host-native database default', () => {
     const registeredNativeProviders = providerRegistry.namesFor('database').filter(name =>
       providerRegistry.getMetadata(name)?.lifecycle?.databaseConnectivity
     );
-    expect(registeredNativeProviders).toEqual(['railway']);
+    expect(registeredNativeProviders).toEqual([]);
     for (const provider of registeredNativeProviders) {
       const connectivity = nativeDatabaseConnectivity[provider as keyof typeof nativeDatabaseConnectivity];
       expect(providerRegistry.getMetadata(provider)?.lifecycle?.databaseConnectivity).toEqual(connectivity);

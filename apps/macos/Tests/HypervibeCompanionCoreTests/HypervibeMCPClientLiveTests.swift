@@ -34,9 +34,7 @@ struct HypervibeMCPClientLiveTests {
 
         let catalog = try await client.connectionCatalog(project: project)
         #expect(!catalog.providers.isEmpty)
-        #expect(
-            catalog.providers.first { $0.name == "railway" }?
-                .credentialFields?.contains { $0.name == "apiToken" } == true
-        )
+        #expect(catalog.providers.contains { $0.name == "cloudrun" })
+        #expect(!catalog.providers.contains { $0.name == "railway" })
     }
 }

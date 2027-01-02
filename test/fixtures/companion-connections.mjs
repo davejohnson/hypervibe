@@ -28,19 +28,19 @@ if (!existsSync('.git')) {
   const gitRemoteUrl = `https://github.com/${scope}`;
   execFileSync('git', ['init', '--quiet']);
   execFileSync('git', ['remote', 'add', 'origin', gitRemoteUrl]);
-  const project = new ProjectRepository().create({ name, gitRemoteUrl, defaultPlatform: 'railway' });
+  const project = new ProjectRepository().create({ name, gitRemoteUrl, defaultPlatform: 'cloudrun' });
   const spec = projectSpecSchema.parse({ version: 1, project: name, gitRemoteUrl, primaryEnvironment: 'blue', environments: {
-    staging: { production: false, hosting: { provider: 'railway' }, services: { web: { workloadKind: 'web' } },
+    staging: { production: false, hosting: { provider: 'cloudrun' }, services: { web: { workloadKind: 'web' } },
       deploy: { strategy: 'branch', trigger: 'ci', branch: 'main' } },
     // Promotes through CI from the release branch.
-    production: { production: true, hosting: { provider: 'railway' }, services: { web: { workloadKind: 'web' } },
+    production: { production: true, hosting: { provider: 'cloudrun' }, services: { web: { workloadKind: 'web' } },
       deploy: { strategy: 'branch', trigger: 'ci', branch: 'release', autoDeploy: false, promoteFrom: 'staging' } },
     // A custom promotion target: only its settings mark it as one.
-    live: { production: true, hosting: { provider: 'railway' }, services: { web: { workloadKind: 'web' } },
+    live: { production: true, hosting: { provider: 'cloudrun' }, services: { web: { workloadKind: 'web' } },
       deploy: { strategy: 'branch', trigger: 'ci', branch: 'live', autoDeploy: false, promoteFrom: 'staging' } },
     // No deploy settings at all: a direct deploy.
-    blue: { production: true, hosting: { provider: 'railway' }, services: { web: { workloadKind: 'web' } } },
-    'product-review': { production: false, hosting: { provider: 'railway' }, services: { web: { workloadKind: 'web' } } },
+    blue: { production: true, hosting: { provider: 'cloudrun' }, services: { web: { workloadKind: 'web' } } },
+    'product-review': { production: false, hosting: { provider: 'cloudrun' }, services: { web: { workloadKind: 'web' } } },
   } });
   if (process.argv[2] === 'public-health') {
     spec.environments.staging.hosting.provider = 'aws';

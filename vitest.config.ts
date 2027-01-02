@@ -46,7 +46,7 @@ const selectedHeavy = group && group in heavyGroups ? heavyGroups[group as keyof
 // or leave singleton DB/secret stores unreset run with isolate: true. Clean
 // files share a worker's module cache (isolate: false) to avoid re-importing
 // Zod and ~20 cloud SDKs hundreds of times per shard.
-const MUTATES_GLOBAL_STATE = /\b(?:vi\.(?:mock|doMock|resetModules)|process\.chdir|providerRegistry\.register|devopsProviderRegistry\.register|secretManagerRegistry\.register|registerBuiltinCloudflareIntegration|registerBuiltinSendGridIntegration|registerPlugin|registerAppStorePluginForTest|registerCloudflarePluginForTest|registerSendGridPluginForTest|registerStripePluginForTest|loadConfiguredPlugins|installPlugin)\s*\(|\bprocess\.env\.[A-Z0-9_]+\s*=|delete\s+process\.env\./;
+const MUTATES_GLOBAL_STATE = /\b(?:vi\.(?:mock|doMock|resetModules)|process\.chdir|providerRegistry\.register|devopsProviderRegistry\.register|secretManagerRegistry\.register|registerBuiltinCloudflareIntegration|registerBuiltinSendGridIntegration|registerImperativeFixtureProvider|registerPlugin|registerAppStorePluginForTest|registerCloudflarePluginForTest|registerSendGridPluginForTest|registerStripePluginForTest|loadConfiguredPlugins|installPlugin)\s*\(|\bprocess\.env\.[A-Z0-9_]+\s*=|delete\s+process\.env\./;
 const USES_SINGLETON_STORE = /\b(?:SqliteAdapter|initializeDatabase|getSecretStore|SecretStore)\b/;
 // Unit tests that intentionally assert behavior when built-in provider and
 // secret-manager adapters have not been registered into the global registries.

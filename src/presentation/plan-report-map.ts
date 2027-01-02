@@ -15,7 +15,7 @@ export interface MapGroup {
 
 const providers: Record<string, string> = {
   gcp: 'Google Cloud', google: 'Google Cloud', cloudrun: 'Cloud Run', aws: 'AWS', azure: 'Azure',
-  github: 'GitHub', railway: 'Railway', cloudflare: 'Cloudflare', stripe: 'Stripe', sendgrid: 'SendGrid',
+  github: 'GitHub', cloudflare: 'Cloudflare', stripe: 'Stripe', sendgrid: 'SendGrid',
 };
 
 const googleApis: Record<string, string> = {

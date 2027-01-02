@@ -52,11 +52,13 @@ struct CurrentCoreConnectionsContractTests {
             let refresh = try await client.refresh(project: project)
             #expect(refresh.snapshot.projectName == "companion-contract")
             // The dashboard gets what the project needs, each with its state on this Mac.
-            #expect(refresh.connections.map(\.provider) == ["github", "railway"])
-            #expect(refresh.connections.first?.scope == saved.scope)
-            #expect(refresh.connections.first?.status == .unverified)
-            #expect(refresh.connections.last?.status == .missing)
-            #expect(refresh.connections.last?.purposes == ["hosting"])
+            #expect(refresh.connections.map(\.provider) == ["cloudrun", "github"])
+            let cloudrun = try #require(refresh.connections.first { $0.provider == "cloudrun" })
+            let github = try #require(refresh.connections.first { $0.provider == "github" })
+            #expect(github.scope == saved.scope)
+            #expect(github.status == .unverified)
+            #expect(cloudrun.status == .missing)
+            #expect(cloudrun.purposes == ["hosting"])
         } else if operation == "browser-github" {
             let result = try await client.connectGitHub(project: project, projectName: "companion-contract")
             guard case let .connected(login, _, access) = result else { Issue.record("Missing sign-in"); return }
@@ -66,7 +68,8 @@ struct CurrentCoreConnectionsContractTests {
         } else {
             let catalog = try await client.connectionCatalog(project: project)
             #expect(catalog.connections == [saved])
-            #expect(catalog.providers.contains { $0.name == "railway" })
+            #expect(catalog.providers.contains { $0.name == "cloudrun" })
+            #expect(!catalog.providers.contains { $0.name == "railway" })
             // GitHub is a browser sign-in: the app offers guided setup, not a required token field.
             let github = try #require(catalog.providers.first { $0.name == "github" })
             #expect(github.credentialFields == nil)

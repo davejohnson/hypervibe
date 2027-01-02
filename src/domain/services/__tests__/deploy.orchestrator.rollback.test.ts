@@ -1,6 +1,7 @@
 import '../../../application/providers.js';
 import { providerRegistry } from '../../../domain/registry/provider.registry.js';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, beforeAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { registerImperativeFixtureProvider, unregisterImperativeFixtureProvider } from '../../../test/imperative-fixture-provider.js';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
@@ -10,11 +11,14 @@ import { EnvironmentRepository } from '../../../adapters/db/repositories/environ
 import { ServiceRepository } from '../../../adapters/db/repositories/service.repository.js';
 import { DeployOrchestrator } from '../deploy.orchestrator.js';
 import type { IHostingAdapter } from '../../ports/hosting.port.js';
-import '../../../adapters/providers/railway/railway.adapter.js';
 import '../../../adapters/providers/gcp/cloudrun.adapter.js';
 
+registerImperativeFixtureProvider('fixture-imperative');
+beforeAll(() => { registerImperativeFixtureProvider('fixture-imperative'); });
+afterAll(() => { unregisterImperativeFixtureProvider('fixture-imperative'); });
+
 // Synthetic hosting isolates orchestration safety from removed cloud resource CRUD.
-const fixtureHostingMetadata = providerRegistry.getMetadata('railway')!;
+const fixtureHostingMetadata = providerRegistry.getMetadata('fixture-imperative')!;
 providerRegistry.register({
   metadata: {
     ...fixtureHostingMetadata, name: 'fixture-hosting', displayName: 'Fixture hosting',
@@ -68,7 +72,7 @@ describe('DeployOrchestrator local rollback', () => {
 
   it.each([
     {
-      provider: 'railway',
+      provider: 'fixture-imperative',
       projectId: 'rail-new-project',
       environmentId: 'rail-new-env',
       expectedScope: {
@@ -88,7 +92,7 @@ describe('DeployOrchestrator local rollback', () => {
       expectedRecoveryScope: undefined,
     },
     {
-      provider: 'railway',
+      provider: 'fixture-imperative',
       projectId: 'rail-new-project',
       environmentId: 'rail-new-env',
       providerResourceName: 'web-staging',
@@ -106,7 +110,7 @@ describe('DeployOrchestrator local rollback', () => {
       expectedRecoveryResourceName: 'web-staging',
     },
     {
-      provider: 'railway',
+      provider: 'fixture-imperative',
       projectId: 'rail-new-project',
       environmentId: undefined,
       expectedScope: undefined,
@@ -276,7 +280,7 @@ describe('DeployOrchestrator local rollback', () => {
       projectId: project.id,
       name: 'production',
       platformBindings: {
-        provider: 'railway',
+        provider: 'fixture-imperative',
         projectId: 'rail-old-project',
         environmentId: 'rail-old-env',
       },
@@ -359,7 +363,7 @@ describe('DeployOrchestrator local rollback', () => {
       environmentId: 'us-central1',
       providerScope: { projectId: 'real-gcp-project', region: 'us-central1' },
       previousHosting: {
-        provider: 'railway',
+        provider: 'fixture-imperative',
         projectId: 'rail-old-project',
         environmentId: 'rail-old-env',
         services: {},
@@ -377,7 +381,7 @@ describe('DeployOrchestrator local rollback', () => {
   it.each([
     {
       reason: 'provider changes',
-      currentProvider: 'railway',
+      currentProvider: 'fixture-imperative',
       currentScope: { projectId: 'real-project', region: 'us-central1' },
       nextScope: { projectId: 'real-project', region: 'us-central1' },
     },
@@ -563,12 +567,12 @@ describe('DeployOrchestrator local rollback', () => {
     const envRepo = new EnvironmentRepository();
     const serviceRepo = new ServiceRepository();
 
-    const project = projectRepo.create({ name: 'stale-binding-project', defaultPlatform: 'railway' });
+    const project = projectRepo.create({ name: 'stale-binding-project', defaultPlatform: 'fixture-imperative' });
     const environment = envRepo.create({
       projectId: project.id,
       name: 'staging',
       platformBindings: {
-        provider: 'railway',
+        provider: 'fixture-imperative',
         projectId: 'rail-project',
         environmentId: 'rail-staging-env',
         services: {
@@ -583,7 +587,7 @@ describe('DeployOrchestrator local rollback', () => {
     });
 
     const adapter: IHostingAdapter = {
-      name: 'railway',
+      name: 'fixture-imperative',
       capabilities: {
         supportedBuilders: ['nixpacks'],
         supportsAutoWiring: true,
@@ -652,9 +656,9 @@ describe('DeployOrchestrator local rollback', () => {
     const projectRepo = new ProjectRepository();
     const envRepo = new EnvironmentRepository();
     const serviceRepo = new ServiceRepository();
-    const project = projectRepo.create({ name: 'partial-create-project', defaultPlatform: 'railway' });
+    const project = projectRepo.create({ name: 'partial-create-project', defaultPlatform: 'fixture-imperative' });
     const originalBindings = {
-      provider: 'railway',
+      provider: 'fixture-imperative',
       projectId: 'rail-project',
       environmentId: 'rail-staging',
       services: {},
@@ -671,7 +675,7 @@ describe('DeployOrchestrator local rollback', () => {
     });
     const deleteService = vi.fn(async () => ({ success: true }));
     const recovery = {
-      provider: 'railway',
+      provider: 'fixture-imperative',
       operation: 'create' as const,
       resourceName: 'web-staging',
       providerScope: { projectId: 'rail-project', environmentId: 'rail-staging' },
@@ -680,7 +684,7 @@ describe('DeployOrchestrator local rollback', () => {
       returnedName: 'not-web-staging',
     };
     const adapter: IHostingAdapter = {
-      name: 'railway',
+      name: 'fixture-imperative',
       capabilities: {
         supportedBuilders: ['nixpacks'], supportsAutoWiring: true, supportsHealthChecks: true,
         supportsCronSchedule: false, supportsReleaseCommand: true, supportsMultiEnvironment: true,
@@ -729,12 +733,12 @@ describe('DeployOrchestrator local rollback', () => {
     const projectRepo = new ProjectRepository();
     const envRepo = new EnvironmentRepository();
     const serviceRepo = new ServiceRepository();
-    const project = projectRepo.create({ name: 'malformed-success-project', defaultPlatform: 'railway' });
+    const project = projectRepo.create({ name: 'malformed-success-project', defaultPlatform: 'fixture-imperative' });
     const environment = envRepo.create({
       projectId: project.id,
       name: 'staging',
       platformBindings: {
-        provider: 'railway', projectId: 'rail-project', environmentId: 'rail-staging', services: {},
+        provider: 'fixture-imperative', projectId: 'rail-project', environmentId: 'rail-staging', services: {},
       },
     });
     const service = serviceRepo.create({
@@ -746,7 +750,7 @@ describe('DeployOrchestrator local rollback', () => {
       receipt: { success: true, message: 'created but malformed response', data: { environmentId: 'rail-staging' } },
     }));
     const adapter: IHostingAdapter = {
-      name: 'railway',
+      name: 'fixture-imperative',
       capabilities: {
         supportedBuilders: ['nixpacks'], supportsAutoWiring: true, supportsHealthChecks: true,
         supportsCronSchedule: false, supportsReleaseCommand: true, supportsMultiEnvironment: true,
@@ -768,7 +772,7 @@ describe('DeployOrchestrator local rollback', () => {
       services: {},
       serviceCreateRecovery: {
         web: {
-          provider: 'railway',
+          provider: 'fixture-imperative',
           operation: 'create',
           resourceName: 'web',
           providerScope: { projectId: 'rail-project', environmentId: 'rail-staging' },
@@ -798,7 +802,7 @@ describe('DeployOrchestrator run plan secrecy', () => {
     const envRepo = new EnvironmentRepository();
     const serviceRepo = new ServiceRepository();
 
-    const project = projectRepo.create({ name: 'plan-secrecy-project', defaultPlatform: 'railway' });
+    const project = projectRepo.create({ name: 'plan-secrecy-project', defaultPlatform: 'fixture-imperative' });
     const environment = envRepo.create({ projectId: project.id, name: 'staging' });
     const service = serviceRepo.create({ projectId: project.id, name: 'web', buildConfig: {}, envVarSpec: {} });
 
@@ -811,7 +815,7 @@ describe('DeployOrchestrator run plan secrecy', () => {
         DATABASE_URL: 'postgres://user:sup3rsecret@host:5432/app',
         SENDGRID_API_KEY: 'SG.very-secret-value',
       },
-      adapter: { name: 'railway' } as unknown as IHostingAdapter,
+      adapter: { name: 'fixture-imperative' } as unknown as IHostingAdapter,
     });
 
     const serialized = JSON.stringify(plan);
@@ -827,7 +831,7 @@ describe('DeployOrchestrator run plan secrecy', () => {
     const envRepo = new EnvironmentRepository();
     const serviceRepo = new ServiceRepository();
 
-    const project = projectRepo.create({ name: 'deferred-plan-project', defaultPlatform: 'railway' });
+    const project = projectRepo.create({ name: 'deferred-plan-project', defaultPlatform: 'fixture-imperative' });
     const environment = envRepo.create({ projectId: project.id, name: 'staging' });
     const service = serviceRepo.create({ projectId: project.id, name: 'web', buildConfig: {}, envVarSpec: {} });
 
@@ -836,7 +840,7 @@ describe('DeployOrchestrator run plan secrecy', () => {
       environment,
       services: [service],
       deferProviderDeployment: true,
-      adapter: { name: 'railway' } as unknown as IHostingAdapter,
+      adapter: { name: 'fixture-imperative' } as unknown as IHostingAdapter,
     });
 
     expect(plan.steps.some((step) => step.action === 'verifyHealth')).toBe(false);

@@ -55,7 +55,7 @@ export interface ObservedService {
   source?: { repo?: string; branch?: string };
   /** Whether the service is linked to a repository in the selected environment. */
   sourceState?: 'connected' | 'disconnected' | 'unknown';
-  /** Verified for this service instance. Railway can omit the trigger branch when disabled. Omitted when unknown. */
+  /** Verified for this service instance. Omitted when unknown. */
   autoDeployEnabled?: boolean;
   /** Env var names present on the live service. Values are never returned. */
   envVarKeys: string[];

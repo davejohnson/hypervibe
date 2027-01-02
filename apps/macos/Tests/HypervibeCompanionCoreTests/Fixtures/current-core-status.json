@@ -184,7 +184,7 @@
       "hv_plan"
     ]
   },
-  "railway": {
+  "lifecycle": {
     "ok": true,
     "data": {
       "environment": "testing",
@@ -218,58 +218,35 @@
           "resource": {
             "kind": "service",
             "name": "web",
-            "provider": "railway"
+            "provider": "fixture-lifecycle-hosting"
           },
           "verified": true,
-          "reason": "Service \"web\" is not deployed on railway"
+          "reason": "Service \"web\" is not deployed on fixture-lifecycle-hosting"
         }
       ],
       "unmanaged": [],
       "blocked": [
         {
-          "provider": "railway",
+          "provider": "fixture-lifecycle-hosting",
           "requiredCredentialKeys": [
-            "apiToken"
+            "projectId",
+            "credentials"
           ],
-          "reason": "No verified railway connection. Confirm the Railway credential type and permissions. Token/credential type: Railway Account API token (create with \"No workspace\" selected). Create or review it here: https://railway.com/account/tokens. Public provider guide (setupDocsUrl): https://docs.railway.com/integrations/api. Required permissions: Account tokens act with your access across workspaces; Hypervibe needs one that can create projects, services, environments, variables, databases, domains, and deployments in the target workspace. Notes: action=\"connect\" opens a local page that takes the token and stores it encrypted; it is never pasted in chat or kept in the app's .env. A token already kept in a private file still works: credentialsRef=\"dotenv:/absolute/path/.env#HYPERVIBE_RAILWAY_TOKEN\". Create the token at https://railway.com/account/tokens and select \"No workspace\" so it is an account token. Hypervibe verifies with the GraphQL me query, which Railway documents as unusable with workspace or project tokens — workspace-scoped tokens fail verification. Do NOT use a Project token (from a project's settings page): project tokens are scoped to one environment, use a different auth header, and cannot call the account-level API Hypervibe needs. If multiple workspaces are visible, keep the token in a private file instead and include workspaceId: credentialsRef=\"dotenv:/absolute/path/.env\" credentialsMap={\"apiToken\":\"HYPERVIBE_RAILWAY_TOKEN\",\"workspaceId\":\"RAILWAY_WORKSPACE_ID\"} so projects are created in the right workspace. Connect with: hv_connections provider=\"railway\" action=\"connect\".",
+          "reason": "No verified fixture-lifecycle-hosting connection. Confirm the fixture-lifecycle-hosting credential type and permissions. Use hv_connections to see the provider schema and use credentialsRef=\"env:NAME\" or credentialsRef=\"dotenv:/absolute/path/.env#KEY\" where possible.",
           "policy": "hard"
         }
       ],
       "connectionSetup": [
         {
-          "provider": "railway",
-          "project": "companion-railway",
-          "roles": [
-            {
-              "issuer": "Railway",
-              "sourceVariable": "HYPERVIBE_RAILWAY_TOKEN",
-              "credentialKey": "apiToken",
-              "destinationRole": "provider-management",
-              "description": "Manage deployments with a Railway account token. Select \"No workspace\".",
-              "permissions": [
-                "your account access across workspaces"
-              ],
-              "creationUrl": "https://railway.com/account/tokens",
-              "tokenLabel": "companion-railway: HYPERVIBE_RAILWAY_TOKEN (your account access across workspaces)"
-            }
-          ],
-          "displayName": "Railway",
-          "setupMethod": "manual",
-          "tokenType": "Railway Account API token (create with \"No workspace\" selected)",
-          "setupDocsUrl": "https://docs.railway.com/integrations/api",
-          "recommendedSetupUrl": "https://railway.com/account/tokens",
-          "setupUrls": [
-            "https://railway.com/account/tokens"
-          ],
-          "requiredPermissions": [
-            "Account tokens act with your access across workspaces; Hypervibe needs one that can create projects, services, environments, variables, databases, domains, and deployments in the target workspace."
-          ],
-          "credentialExample": "hv_connections project=\"companion-railway\" provider=\"railway\" action=\"connect\"",
+          "provider": "fixture-lifecycle-hosting",
+          "setupMethod": "reference",
+          "project": "companion-lifecycle",
+          "setupUrls": [],
+          "requiredPermissions": [],
+          "credentialExample": "hv_connections project=\"companion-lifecycle\" provider=\"fixture-lifecycle-hosting\" credentialsRef=\"env:NAME\"",
           "notes": [
-            "action=\"connect\" opens a local page that takes the token and stores it encrypted; it is never pasted in chat or kept in the app's .env. A token already kept in a private file still works: credentialsRef=\"dotenv:/absolute/path/.env#HYPERVIBE_RAILWAY_TOKEN\".",
-            "Create the token at https://railway.com/account/tokens and select \"No workspace\" so it is an account token. Hypervibe verifies with the GraphQL me query, which Railway documents as unusable with workspace or project tokens — workspace-scoped tokens fail verification.",
-            "Do NOT use a Project token (from a project's settings page): project tokens are scoped to one environment, use a different auth header, and cannot call the account-level API Hypervibe needs.",
-            "If multiple workspaces are visible, keep the token in a private file instead and include workspaceId: credentialsRef=\"dotenv:/absolute/path/.env\" credentialsMap={\"apiToken\":\"HYPERVIBE_RAILWAY_TOKEN\",\"workspaceId\":\"RAILWAY_WORKSPACE_ID\"} so projects are created in the right workspace."
+            "Run hv_connections to see the provider schema and credential fields.",
+            "Prefer credentialsRef=\"env:NAME\", credentialsRef=\"dotenv:/absolute/path/.env#KEY\", or credentialsRef=\"file:/absolute/path\" so secrets do not enter chat."
           ]
         }
       ],
@@ -281,12 +258,9 @@
     },
     "agentInstruction": {
       "action": "ask_user",
-      "message": "Stop before dependent work. For required forms, use connectionSetup. Only when a new key is needed, read setupDocsUrl (public provider docs) once for that key type. Never fetch the form. Recheck if the link or fields fail. If the guide moved, search official docs by provider and key type alone. Copy the returned recommendedSetupUrl verbatim unless the provider documents a newer HTTPS form or better prefill for the same key, scope and permissions. Preserve the complete query string, including the name and description, where supported. Encode only known non-secret fields. Offline, keep the suggestion. For a known broken link, give verified manual steps or report the gap. Lead with the exact clickable setup links for required forms and explain remaining choices. If a form is missing, get scoped hv_connections action=\"describe\" guidance. Never use browser automation to open, inspect, fill or submit credential or secret forms. Only the person may create, view or enter a key. Keep secrets out of chat and URLs. Run the complete credentialExample for action=\"connect\". For a file reference, show the command with the real local path. Never summarize this as a vague \"Hypervibe credential flow\"."
+      "message": "Stop before dependent work. Use existing access or supported bootstrap for other entries. Ask only for missing access or a private reference. Never use browser automation to open, inspect, fill or submit credential or secret forms. Only the person may create, view or enter a key. Keep secrets out of chat and URLs."
     },
-    "hint": "This task needs provider access that is not connected on this Mac (railway). Recommended credential page(s): railway: https://railway.com/account/tokens. Use the exact connection command shown in connectionSetup: hv_connections project=\"companion-railway\" provider=\"railway\" action=\"connect\". Do not call this an abstract \"Hypervibe credential flow\"; show these concrete links and commands. If the credential is not controlled by this user, prepare a value-free handoff naming the provider, scope, and blocked task. Do not bypass Hypervibe with provider CLIs or rerun plan/apply/deploy before the connection verifies. After the connection verifies, rerun hv_status or hv_plan. Do not ask to run hv_plan for DNS/domain drift until the required connection is verified.",
-    "warnings": [
-      "deploy.strategy is \"unset\": railway apply will create services without a source, so NO CODE WILL BE DEPLOYED. Set deploy: { strategy: \"branch\", trigger: \"ci\" } so hv_plan/hv_apply can manage the GitHub Actions deploy workflow unless infrastructure-only is intended."
-    ],
+    "hint": "This task needs provider access that is not connected on this Mac (fixture-lifecycle-hosting). Save the credential outside chat in an exported environment variable, a gitignored dotenv file, or a local JSON file, then use the exact connection command shown in connectionSetup: hv_connections project=\"companion-lifecycle\" provider=\"fixture-lifecycle-hosting\" credentialsRef=\"env:NAME\". Replace /absolute/path with the real local path. Do not call this an abstract \"Hypervibe credential flow\"; show these concrete links and commands. If the credential is not controlled by this user, prepare a value-free handoff naming the provider, scope, and blocked task. Do not bypass Hypervibe with provider CLIs or rerun plan/apply/deploy before the connection verifies. After the connection verifies, rerun hv_status or hv_plan. Do not ask to run hv_plan for DNS/domain drift until the required connection is verified.",
     "next": [
       "hv_connections"
     ]
@@ -310,6 +284,6 @@
       "action": "stop_and_report",
       "message": "Explain what blocked the request and what you recommend in a sentence or two. You can read more state. Get the user’s agreement before retrying or changing course. Do not bypass Hypervibe with provider CLIs or APIs."
     },
-    "hint": "Synthetic planned provider for interface compatibility. Ready lifecycle providers: railway. You may still connect the provider and use hv_inspect for read-only forensics."
+    "hint": "Synthetic planned provider for interface compatibility. Ready lifecycle providers: fixture-lifecycle-hosting. You may still connect the provider and use hv_inspect for read-only forensics."
   }
 }

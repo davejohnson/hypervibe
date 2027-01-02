@@ -7,7 +7,7 @@ must preserve. GCP selects the managed OpenTofu engine automatically. No legacy
 GCP infrastructure writer or opt-in engine choice is supported. Implementation
 and local checks alone do not establish a verified live cloud journey.
 
-Existing Railway apps, integrations and operations follow the same safety
+Integrations and operations follow the same safety
 boundaries. Focused rules cover [lifecycle](docs/development/lifecycle.md),
 [connections](docs/development/connections.md), [CI](docs/development/ci.md) and
 [recovery](docs/development/recovery.md); they do not prescribe a second cloud
@@ -87,15 +87,11 @@ Read-only inspection is distinct from explicit, mapping-based adoption.
 
 ## Provider Scope
 
-New cloud development targets GCP, AWS and Azure. Those three always use the
-managed OpenTofu engine and Railway never does; the engine is not a setting. Prove one complete cloud journey
+Cloud development targets GCP, AWS and Azure through the managed OpenTofu
+engine; the engine is not a setting. Prove one complete cloud journey
 before extending it; neither a registry entry nor a mocked test makes a provider
 supported. Record implemented capabilities, verified paths and remaining gaps in the
 [support matrix](docs/development/support-matrix.md), the single statement of scope.
-
-Preserve Railway for existing applications, including established state, bindings,
-data and working workflows. A change to the cloud engine does not authorize moving
-an existing application or discarding its data.
 
 Retain useful authentication, cloud bootstrap, image build, registry, log,
 deployment inspection and data-operation clients. Replace custom cloud resource
@@ -121,7 +117,6 @@ expose narrow operational capabilities where the engine is not the right owner.
 | GCP project setup, billing attachment, APIs, identities, IAM and build resources | Project-shared OpenTofu state with exact setup approval |
 | Source build, immutable release, rollout, logs and app checks | Hypervibe deployment and operations capabilities |
 | SQL tasks, backup/restore execution and third-party APIs | Explicit Hypervibe operational/integration capabilities |
-| Existing Railway lifecycle | Retained Railway capability until explicitly replaced |
 
 GCP bootstrap discovers access through read-only APIs and delegates infrastructure
 prerequisites to saved OpenTofu plans. Billing selection and infrastructure/access
@@ -212,8 +207,7 @@ contract. Do not accept arbitrary output keys as app environment variables.
 
 Repository exports contain only safe topology and identity metadata. Credentials,
 connection strings, secret hashes and sensitive engine outputs stay inside the
-protected boundary. Existing Railway bindings remain readable and authoritative
-for their established resources; they do not dictate the new cloud state model.
+protected boundary.
 
 ## Plan Honesty
 
@@ -445,7 +439,7 @@ start/restart the user's client. See [installation](docs/agent-installation.md).
 - `src/domain/spec/`, `src/domain/plan/` and `src/domain/services/`: intent, policy
   and orchestration; refactor cloud execution around the engine boundary.
 - `src/adapters/providers/`: retained connection, operational and integration
-  clients plus existing Railway behavior; avoid a parallel cloud CRUD framework.
+  clients; avoid a parallel cloud CRUD framework.
 - `src/adapters/db/repositories/`: protected local persistence and validated reads.
 
 The code layout alone does not prove a complete cloud journey. Verify the managed
@@ -460,7 +454,7 @@ which may only shrink:
 - `src/domain` does not import adapters or application code.
 - Cloud SDKs are imported, and cloud API hosts are called, only under `src/adapters`.
 - Tools and interfaces do not import provider adapters or per-cloud modules.
-- Nothing new depends on the Railway adapter.
+- Railway support has been removed; nothing may import `src/adapters/providers/railway`.
 - The source check counts calls to `isAwsEngineEnvironment` and
   `isAzureEngineEnvironment`. Direct provider comparisons and fallback paths
   need review at the command boundary. For managed hosting, reuse the selected
@@ -505,9 +499,7 @@ interface may bypass a blocked plan using direct provider writes, ad hoc scripts
 credential edits or resource recreation. Read-only diagnostics remain available.
 
 Internally managed OpenTofu and its pinned plugins are allowed engine dependencies.
-A separately user-installed provider CLI is not a deployment prerequisite. The
-explicitly authorized Railway private SSH diagnostic exception remains narrow;
-it does not authorize infrastructure changes or an automatic fallback.
+A separately user-installed provider CLI is not a deployment prerequisite.
 
 ## Optional Plugins
 

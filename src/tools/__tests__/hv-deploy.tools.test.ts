@@ -1,6 +1,7 @@
 import '../../application/providers.js';
 import { providerRegistry } from '../../domain/registry/provider.registry.js';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, beforeAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { registerImperativeFixtureProvider, unregisterImperativeFixtureProvider } from '../../test/imperative-fixture-provider.js';
 import { parseToolEnvelope } from './tool-result.js';
 import { createRequire } from 'node:module';
 import { releaseEvidenceValidationRuntime } from '../../domain/services/github-ops.service.js';
@@ -14,7 +15,6 @@ import { createMcpCommandRegistrar } from '../../interfaces/mcp/adapter.js';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { SqliteAdapter } from '../../adapters/db/sqlite.adapter.js';
-import '../../adapters/providers/railway/railway.adapter.js';
 import '../../adapters/providers/gcp/cloudrun.adapter.js';
 import '../../adapters/providers/gcp/cloudsql.adapter.js';
 import { ProjectRepository } from '../../adapters/db/repositories/project.repository.js';
@@ -45,8 +45,12 @@ import { parseCliInvocation } from '../../interfaces/cli/parser.js';
 import { createToolContext } from '../../application/context.js';
 import { registerHvDeployTools } from '../hv-deploy.tools.js';
 
+registerImperativeFixtureProvider('fixture-imperative');
+beforeAll(() => { registerImperativeFixtureProvider('fixture-imperative'); });
+afterAll(() => { unregisterImperativeFixtureProvider('fixture-imperative'); });
+
 // Synthetic hosting isolates orchestration safety from removed cloud resource CRUD.
-const fixtureHostingMetadata = providerRegistry.getMetadata('railway')!;
+const fixtureHostingMetadata = providerRegistry.getMetadata('fixture-imperative')!;
 providerRegistry.register({
   metadata: {
     ...fixtureHostingMetadata, name: 'fixture-hosting', displayName: 'Fixture hosting',
@@ -98,7 +102,7 @@ function seedVerifiedConnection(provider: string): void {
 function seedManagedCiRollbackProject(name: string, branch = 'main', environmentName = 'production') {
   const project = new ProjectRepository().create({
     name,
-    defaultPlatform: 'railway',
+    defaultPlatform: 'fixture-imperative',
     gitRemoteUrl: `https://github.com/davejohnson/${name}`,
     policies: { protectedEnvironments: ['production'] },
   });
@@ -106,7 +110,7 @@ function seedManagedCiRollbackProject(name: string, branch = 'main', environment
     projectId: project.id,
     name: environmentName,
     platformBindings: {
-      provider: 'railway',
+      provider: 'fixture-imperative',
       projectId: 'rail-project',
       environmentId: `rail-${environmentName}`,
       services: { web: { serviceId: 'rail-web' } },
@@ -119,7 +123,7 @@ function seedManagedCiRollbackProject(name: string, branch = 'main', environment
     gitRemoteUrl: project.gitRemoteUrl,
     environments: {
       [environmentName]: {
-        hosting: { provider: 'railway' },
+        hosting: { provider: 'fixture-imperative' },
         services: { web: { workloadKind: 'web' } },
         deploy: { strategy: 'branch', trigger: 'ci', branch, autoDeploy: false },
       },
@@ -128,9 +132,9 @@ function seedManagedCiRollbackProject(name: string, branch = 'main', environment
   seedVerifiedConnection('github');
   const resolved = resolveBranchDeployTargets(project);
   const target = resolved.targets.find((candidate) => candidate.environmentName === environmentName)!;
-  const workflow = buildBranchDeployWorkflow('railway', target, resolved.migrationFor(target));
+  const workflow = buildBranchDeployWorkflow('fixture-imperative', target, resolved.migrationFor(target));
   const inputHash = githubActionsWorkflowInputHash({
-    provider: 'railway',
+    provider: 'fixture-imperative',
     target,
     migration: resolved.migrationFor(target),
   });
@@ -224,7 +228,7 @@ function mockRollbackPreview() {
   const validator = { exports: {} as any };
   new Function('require', 'module', 'exports', releaseEvidenceValidationRuntime())(createRequire(import.meta.url), validator, validator.exports);
   const evidence = {
-    version: 4, provider: 'railway', environment: 'production',
+    version: 4, provider: 'fixture-imperative', environment: 'production',
     source: { repository: `davejohnson/${project.name}`, sha },
     target: { ...target.releaseTarget!, resources: target.releaseTarget!.resources.map(resource => ({ ...resource, imageUri: `ghcr.io/davejohnson/app@sha256:${'d'.repeat(64)}` })) },
     programFingerprint: target.programFingerprint,
@@ -286,7 +290,7 @@ describe('hv_deploy', () => {
       version: 1,
       project: project.name,
       environments: {
-        production: { hosting: { provider: 'railway' }, services: { web: {} } },
+        production: { hosting: { provider: 'fixture-imperative' }, services: { web: {} } },
       },
     });
 
@@ -309,7 +313,7 @@ describe('hv_deploy', () => {
     await t.close();
   });
 
-  it.each([['railway', 'production'], ['railway', 'staging']])('routes %s %s deploy guidance through the reviewed branch default', async (provider, environmentName) => {
+  it.each([['fixture-imperative', 'production'], ['fixture-imperative', 'staging']])('routes %s %s deploy guidance through the reviewed branch default', async (provider, environmentName) => {
     const project = new ProjectRepository().create({
       name: 'rail-ci-app',
       defaultPlatform: provider,
@@ -348,13 +352,13 @@ describe('hv_deploy', () => {
   it('reconciles manual-mode native sources without implicitly deploying application code', async () => {
     const project = new ProjectRepository().create({
       name: 'manual-source-deploy-app',
-      defaultPlatform: 'railway',
+      defaultPlatform: 'fixture-imperative',
     });
     new EnvironmentRepository().create({
       projectId: project.id,
       name: 'production',
       platformBindings: {
-        provider: 'railway',
+        provider: 'fixture-imperative',
         projectId: 'rail-project',
         environmentId: 'rail-production',
         services: {
@@ -376,16 +380,16 @@ describe('hv_deploy', () => {
       project: project.name,
       environments: {
         production: {
-          hosting: { provider: 'railway' },
+          hosting: { provider: 'fixture-imperative' },
           services: { web: { workloadKind: 'web' } },
           deploy: { strategy: 'manual' },
         },
       },
     });
-    seedVerifiedConnection('railway');
+    seedVerifiedConnection('fixture-imperative');
 
     const observed = {
-      provider: 'railway',
+      provider: 'fixture-imperative',
       observedAt: new Date().toISOString(),
       projectExists: true,
       projectId: 'rail-project',
@@ -416,7 +420,7 @@ describe('hv_deploy', () => {
     vi.spyOn(adapterFactory, 'getProviderAdapter').mockResolvedValue({
       success: true,
       adapter: {
-        name: 'railway',
+        name: 'fixture-imperative',
         capabilities: { supportsObserve: true },
         observe: async () => observed,
       } as never,
@@ -429,14 +433,14 @@ describe('hv_deploy', () => {
     vi.spyOn(adapterFactory, 'getHostingAdapterByName').mockResolvedValue({
       success: true,
       adapter: {
-        name: 'railway',
+        name: 'fixture-imperative',
         disconnectDeploySource,
       } as never,
     });
     const deploy = vi.fn();
     vi.spyOn(adapterFactory, 'getHostingAdapter').mockResolvedValue({
       success: true,
-      adapter: { name: 'railway', deploy } as never,
+      adapter: { name: 'fixture-imperative', deploy } as never,
     });
 
     const t = await makeClient();
@@ -464,12 +468,12 @@ describe('hv_deploy', () => {
   });
 
   it('fails when provider status is deployed but the configured web health endpoint is not serving', async () => {
-    const project = new ProjectRepository().create({ name: 'rail-health-app', defaultPlatform: 'railway' });
+    const project = new ProjectRepository().create({ name: 'rail-health-app', defaultPlatform: 'fixture-imperative' });
     new EnvironmentRepository().create({
       projectId: project.id,
       name: 'staging',
       platformBindings: {
-        provider: 'railway',
+        provider: 'fixture-imperative',
         projectId: 'rail-project',
         environmentId: 'rail-env',
         services: { web: { serviceId: 'rail-web' } },
@@ -486,15 +490,15 @@ describe('hv_deploy', () => {
       project: project.name,
       environments: {
         staging: {
-          hosting: { provider: 'railway' },
+          hosting: { provider: 'fixture-imperative' },
           services: { web: { workloadKind: 'web', healthCheckPath: '/health' } },
         },
       },
     });
-    seedVerifiedConnection('railway');
+    seedVerifiedConnection('fixture-imperative');
 
     const fakeAdapter: IHostingAdapter = {
-      name: 'railway',
+      name: 'fixture-imperative',
       capabilities: {
         supportedBuilders: ['dockerfile'],
         supportsAutoWiring: true,
@@ -524,7 +528,7 @@ describe('hv_deploy', () => {
       },
       async observe() {
         return {
-          provider: 'railway',
+          provider: 'fixture-imperative',
           observedAt: new Date().toISOString(),
           projectExists: true,
           projectId: 'rail-project',
@@ -813,7 +817,7 @@ describe('hv_rollback', () => {
     const specFile = path.join(checkout, '.hypervibe/spec.json');
     const content = JSON.stringify({ version: 1, project: name,
       gitRemoteUrl: `https://github.com/davejohnson/${name}`,
-      environments: { production: { hosting: { provider: 'railway' }, services: { web: { workloadKind: 'web' } },
+      environments: { production: { hosting: { provider: 'fixture-imperative' }, services: { web: { workloadKind: 'web' } },
         deploy: { strategy: 'branch', trigger: 'ci', branch: 'main' } } },
     });
     writeFileSync(specFile, content);
@@ -882,7 +886,7 @@ describe('hv_rollback', () => {
 
   it('does not bootstrap a legacy project or write local files during a read-only preview', async () => {
     const project = new ProjectRepository().create({
-      name: 'legacy-preview', defaultPlatform: 'railway', gitRemoteUrl: 'https://github.com/davejohnson/legacy-preview',
+      name: 'legacy-preview', defaultPlatform: 'fixture-imperative', gitRemoteUrl: 'https://github.com/davejohnson/legacy-preview',
       policies: { desiredState: { environmentName: 'production', services: ['web'], deploy: { strategy: 'branch', trigger: 'ci', branch: 'main' } } },
     });
     new EnvironmentRepository().create({ projectId: project.id, name: 'production' });
@@ -1467,15 +1471,23 @@ describe('hv_rollback', () => {
   it('restarts the running artifact once through the previously reviewed promotion workflow', async () => {
     const { project, environment, workflow } = seedManagedCiRollbackProject('restart-reviewed-release');
     const environments = new EnvironmentRepository();
-    const envSpec = { hosting: { provider: 'railway' }, services: { web: {} }, deploy: { strategy: 'branch', trigger: 'ci', branch: 'main' } } as const;
+    const envSpec = { hosting: { provider: 'fixture-imperative' }, services: { web: {} }, deploy: { strategy: 'branch', trigger: 'ci', branch: 'main' } } as const;
     new SpecStore().replace(project, { version: 1, project: project.name, gitRemoteUrl: project.gitRemoteUrl, environments: { production: envSpec, staging: envSpec } });
     environments.create({ projectId: project.id, name: 'staging', platformBindings: {
-      provider: 'railway', projectId: 'rail-project', environmentId: 'stage-env', services: { web: { serviceId: 'stage-web' } },
+      provider: 'fixture-imperative', projectId: 'rail-project', environmentId: 'stage-env', services: { web: { serviceId: 'stage-web' } },
     } });
     // Published bytes, inputs and resource identities from the archived production workflow.
     const installed = gunzipSync(readFileSync(new URL('../../domain/services/__tests__/fixtures/published-staging-promotion.yml.gz', import.meta.url))).toString();
+    environments.updatePlatformBindings(environment.id, { environmentId: 'rail-env' });
+    const historical = resolveBranchDeployTargets(project, { target: 'production', source: 'staging' }, 'production');
+    const promoted = historical.targets.find(candidate => candidate.environmentName === 'production')!;
+    const historicalInputHash = githubActionsWorkflowInputHash({
+      provider: 'fixture-imperative',
+      target: promoted,
+      migration: historical.migrationFor(promoted),
+    }, 0, 9);
     environments.updatePlatformBindings(environment.id, { environmentId: 'rail-env', ci: { deployBranch: { [workflow.path]: {
-      contentHash: workflowFilesContentHash([{ path: workflow.path, content: installed }]), inputHash: '126979a2a6b86be69ff5095370775a32268dc15917e303b5a91eb91147739b48',
+      contentHash: workflowFilesContentHash([{ path: workflow.path, content: installed }]), inputHash: historicalInputHash,
     } } } });
     vi.spyOn(GitHubAdapter.prototype, 'getFileContent').mockResolvedValue(installed);
     const current = 'c'.repeat(40);
@@ -1503,12 +1515,12 @@ describe('hv_rollback', () => {
     const { targets, migrationFor } = resolveBranchDeployTargets(project);
     const migration = migrationFor(targets[0]!);
     const ios = store.get(project)!.spec.environments.production!.ios!;
-    const workflow = buildBranchDeployWorkflow('railway', targets[0]!, migration, ios);
+    const workflow = buildBranchDeployWorkflow('fixture-imperative', targets[0]!, migration, ios);
     const files = [{ path: workflow.path, content: workflow.content }, ...workflow.companionFiles!];
     const companion = workflow.companionFiles![0]!.path;
     const reviewedFiles = kind === 'older review' ? files.map(file => ({ ...file, content: file.content + '\n# older template\n' })) : files;
     new EnvironmentRepository().updatePlatformBindings(environment.id, { ci: { deployBranch: { [workflow.path]: {
-      contentHash: workflowFilesContentHash(reviewedFiles), inputHash: githubActionsWorkflowInputHash({ provider: 'railway', target: targets[0]!, migration, ios }),
+      contentHash: workflowFilesContentHash(reviewedFiles), inputHash: githubActionsWorkflowInputHash({ provider: 'fixture-imperative', target: targets[0]!, migration, ios }),
       managedPaths: files.map(file => file.path),
     } } } });
     if (kind === 'retired companion') store.replace(project, spec);
@@ -1796,7 +1808,7 @@ describe('hv_rollback', () => {
   });
 
   it('fails closed for an old direct-provider run without immutable release evidence and performs no provider mutation', async () => {
-    const project = new ProjectRepository().create({ name: 'rollback-pair-app', defaultPlatform: 'railway' });
+    const project = new ProjectRepository().create({ name: 'rollback-pair-app', defaultPlatform: 'fixture-imperative' });
     const environment = new EnvironmentRepository().create({ projectId: project.id, name: 'staging' });
     new ServiceRepository().create({ projectId: project.id, name: 'web', buildConfig: {}, envVarSpec: {} });
 
@@ -1821,7 +1833,7 @@ describe('hv_rollback', () => {
     }));
     const setEnvVars = vi.fn(async () => ({ success: true, message: 'ok' }));
     const fakeAdapter: IHostingAdapter = {
-      name: 'railway',
+      name: 'fixture-imperative',
       capabilities: {
         supportedBuilders: ['dockerfile'],
         supportsAutoWiring: true,
@@ -1864,7 +1876,7 @@ describe('hv_rollback', () => {
   });
 
   it('does not treat an arbitrary direct-provider toRunId as rollback authority', async () => {
-    const project = new ProjectRepository().create({ name: 'rollback-invalid-app', defaultPlatform: 'railway' });
+    const project = new ProjectRepository().create({ name: 'rollback-invalid-app', defaultPlatform: 'fixture-imperative' });
     new EnvironmentRepository().create({ projectId: project.id, name: 'staging' });
     const adapterLookup = vi.spyOn(adapterFactory, 'getHostingAdapter');
 

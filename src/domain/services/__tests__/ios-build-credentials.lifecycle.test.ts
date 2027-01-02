@@ -1,5 +1,6 @@
 import { AuditRepository } from '../../../adapters/db/repositories/audit.repository.js';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, beforeAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { registerImperativeFixtureProvider, unregisterImperativeFixtureProvider } from '../../../test/imperative-fixture-provider.js';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -9,13 +10,15 @@ import { EnvironmentRepository } from '../../../adapters/db/repositories/environ
 import { ConnectionRepository } from '../../../adapters/db/repositories/connection.repository.js';
 import { getSecretStore } from '../../../adapters/secrets/secret-store.js';
 import { GitHubAdapter } from '../../../adapters/providers/github/github.adapter.js';
-import '../../../adapters/providers/railway/railway.adapter.js';
 import { SpecStore } from '../../spec/spec.store.js';
 import { applyGitHubActionsDeploy, planGitHubActionsDeploy, resolveManagedWorkflowContract, workflowFiles } from '../ci-deploy.service.js';
 import { MATCH_SIGNING_REQUIRED_SECRETS, IOS_RELEASE_REQUIRED_SECRETS } from '../ios-release-workflow.service.js';
 import { resetPlugins } from '../../../plugin/index.js';
 import { registerAppStorePluginForTest } from '../../../test/appstore-plugin-fixture.js';
 import * as infrastructure from '../github-infrastructure.service.js';
+
+beforeAll(() => { registerImperativeFixtureProvider('fixture-imperative'); });
+afterAll(() => { unregisterImperativeFixtureProvider('fixture-imperative'); });
 
 let directory: string;
 beforeEach(async () => {
@@ -34,13 +37,13 @@ afterEach(() => {
 
 const REQUIRED = [...MATCH_SIGNING_REQUIRED_SECRETS, 'BUILD_TOKEN'].sort();
 function fixture(options: { source?: string; accepted?: boolean } = { source: 'production' }) {
-  const project = new ProjectRepository().create({ name: 'example', defaultPlatform: 'railway', gitRemoteUrl: 'https://github.com/owner/example' });
+  const project = new ProjectRepository().create({ name: 'example', defaultPlatform: 'fixture-imperative', gitRemoteUrl: 'https://github.com/owner/example' });
   const environments = new EnvironmentRepository();
   for (const name of ['staging', 'production']) environments.create({ projectId: project.id, name, platformBindings: {
-    provider: 'railway', projectId: 'railway-project', environmentId: `railway-${name}`, services: { web: { serviceId: `web-${name}` } },
+    provider: 'fixture-imperative', projectId: 'railway-project', environmentId: `railway-${name}`, services: { web: { serviceId: `web-${name}` } },
   } });
   const environment = (name: string) => ({
-    hosting: { provider: 'railway' }, services: { web: {} }, deploy: { strategy: 'branch', trigger: 'ci', branch: 'main' },
+    hosting: { provider: 'fixture-imperative' }, services: { web: {} }, deploy: { strategy: 'branch', trigger: 'ci', branch: 'main' },
     ios: { bundleId: `com.example.${name}`, testflight: { groups: { beta: {} } }, release: {
       services: ['web'], build: { command: 'make ipa', ipaPath: 'build/App.ipa', requiredSecrets: ['BUILD_TOKEN'],
         ...(name === 'staging' && options.source !== undefined ? { credentialsEnvironment: options.source } : {}) },
@@ -52,7 +55,7 @@ function fixture(options: { source?: string; accepted?: boolean } = { source: 'p
   const spec = new SpecStore().get(project)!.spec;
   const connections = new ConnectionRepository();
   for (const [provider, credentials] of [
-    ['railway', { apiToken: 'railway-fixture' }],
+    ['fixture-imperative', { apiToken: 'railway-fixture' }],
     ['github', { apiToken: 'github-fixture', login: 'owner', packageReadToken: 'package-fixture' }],
     ['appstoreconnect', { keyId: 'KEY', issuerId: 'ISSUER', privateKey: 'private-apple-fixture' }],
   ] as const) {

@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { registerImperativeFixtureProvider } from '../../test/imperative-fixture-provider.js';
 import { ProjectSpecRepository } from '../../adapters/db/repositories/spec.repository.js';
 import { SqliteAdapter } from '../../adapters/db/sqlite.adapter.js';
 import { STRIPE_PLUGIN_PACKAGE } from '../../domain/plan/stripe-plugin.contract.js';
@@ -81,8 +82,8 @@ describe('Stripe opt-in plugin cutover (PR 3)', () => {
 
     // Existing stripe-projects:// references in hv_connections credentialsRef fail closed with plugin install guidance.
     const refImport = await registry.execute('hv_connections', {
-      provider: 'railway',
-      credentialsRef: 'stripe-projects://production/railway/api#RAILWAY_TOKEN',
+      provider: 'github',
+      credentialsRef: 'stripe-projects://production/github/api#GITHUB_TOKEN',
       credentialsKey: 'apiToken',
     });
     expect(refImport).toMatchObject({
@@ -100,33 +101,38 @@ describe('Stripe opt-in plugin cutover (PR 3)', () => {
       message: expect.stringContaining(`hypervibe plugin add ${STRIPE_PLUGIN_PACKAGE}`),
     });
 
-    const project = ctx.repos.projects.create({ name: 'stripe-ref-upgrade', defaultPlatform: 'railway' });
-    new ProjectSpecRepository().insert(project.id, 1, projectSpecSchema.parse({
-      version: 1,
-      project: project.name,
-      secrets: {
-        API_KEY: { ownership: 'delegated', principal: 'ops', environments: ['staging'] },
-      },
-      environments: {
-        staging: {
-          hosting: { provider: 'railway' },
-          services: { web: {} },
+    const unregister = registerImperativeFixtureProvider('fixture-imperative');
+    try {
+      const project = ctx.repos.projects.create({ name: 'stripe-ref-upgrade', defaultPlatform: 'fixture-imperative' });
+      new ProjectSpecRepository().insert(project.id, 1, projectSpecSchema.parse({
+        version: 1,
+        project: project.name,
+        secrets: {
+          API_KEY: { ownership: 'delegated', principal: 'ops', environments: ['staging'] },
         },
-      },
-    }));
-    const planWithStripeProjectsRef = await registry.execute('hv_plan', {
-      project: project.name,
-      env: 'staging',
-      secretRefs: { API_KEY: 'stripe-projects://production/app/api#API_KEY' },
-    });
-    expect(planWithStripeProjectsRef).toMatchObject({
-      ok: false,
-      error: {
-        code: 'UNSUPPORTED',
-        message: expect.stringContaining(`hypervibe plugin add ${STRIPE_PLUGIN_PACKAGE}`),
-        details: { pluginMissing: true, package: STRIPE_PLUGIN_PACKAGE },
-      },
-    });
+        environments: {
+          staging: {
+            hosting: { provider: 'fixture-imperative' },
+            services: { web: {} },
+          },
+        },
+      }));
+      const planWithStripeProjectsRef = await registry.execute('hv_plan', {
+        project: project.name,
+        env: 'staging',
+        secretRefs: { API_KEY: 'stripe-projects://production/app/api#API_KEY' },
+      });
+      expect(planWithStripeProjectsRef).toMatchObject({
+        ok: false,
+        error: {
+          code: 'UNSUPPORTED',
+          message: expect.stringContaining(`hypervibe plugin add ${STRIPE_PLUGIN_PACKAGE}`),
+          details: { pluginMissing: true, package: STRIPE_PLUGIN_PACKAGE },
+        },
+      });
+    } finally {
+      unregister();
+    }
   });
 
   it('installs, reloads from persisted plugins.json after a clean restart, restores a saved Stripe connection, and revokes cleanly on removal', async () => {

@@ -1,11 +1,11 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, beforeAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { registerImperativeFixtureProvider, unregisterImperativeFixtureProvider } from '../../test/imperative-fixture-provider.js';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { projectSpecSchema } from '../../domain/spec/spec.schema.js';
 import { SpecStore } from '../../domain/spec/spec.store.js';
 import { SqliteAdapter } from '../../adapters/db/sqlite.adapter.js';
-import { RailwayAdapter } from '../../adapters/providers/railway/railway.adapter.js';
 import { dnsRecordAddress } from '../../adapters/dns/tofu/dns-engine.backend.js';
 import type { DnsRecordIntent } from '../../domain/ports/dns.port.js';
 import * as origin from '../../domain/services/domain-target.service.js';
@@ -33,13 +33,15 @@ import { exactHandoffDnsChanges, handoffReviewSchema } from '../../domain/plan/d
 import { ConvergeExecutor } from '../../domain/plan/converge.executor.js';
 import { CommandRegistry } from '../commands.js';
 import { createCommandContext } from '../context.js';
-import { registerHvMigrateTools } from '../../tools/hv-migrate.tools.js';
 import { registerCoreTools } from '../../tools/core.tools.js';
 import { registerLifecycleTools } from '../../tools/lifecycle.tools.js';
 
+beforeAll(() => { registerImperativeFixtureProvider('fixture-imperative'); });
+afterAll(() => { unregisterImperativeFixtureProvider('fixture-imperative'); });
+
 const hostname = 'example.com';
 const route = { hostname, service: 'web', fromEnvironment: 'production' };
-const source = { hosting: { provider: 'railway' }, services: { web: {} }, domain: hostname, domainProxy: true,
+const source = { hosting: { provider: 'fixture-imperative' }, services: { web: {} }, domain: hostname, domainProxy: true,
   dns: { provider: 'cloudflare', zone: { id: 'zone', name: hostname, accountId: 'account' }, policy: { proxy: 'on' } },
   domainTarget: { environment: 'next', service: 'web' }, maintenance: { enabled: true, mode: 'application', page: 'off' } };
 const target = { hosting: { provider: 'cloudrun' }, services: { web: {} }, edgeDomain: route };
@@ -68,7 +70,7 @@ describe('retaining a live hostname when retiring its old hosting environment', 
 
   function fixture(hostname = route.hostname) {
     const ctx = createCommandContext();
-    const app = ctx.repos.projects.create({ name: project.project, defaultPlatform: 'railway' });
+    const app = ctx.repos.projects.create({ name: project.project, defaultPlatform: 'fixture-imperative' });
     const saved = new SpecStore().replace(app, { ...project, environments: {
       production: { ...source, domain: hostname }, next: { ...target, edgeDomain: { ...route, hostname } },
     } });
@@ -80,7 +82,7 @@ describe('retaining a live hostname when retiring its old hosting environment', 
     const snapshot = { serviceId: 'web-id', environmentId: 'rail-env', workloadKind: 'web' as const, wasRunning: true };
     const attachment = { name: hostname, providerDomainId: 'attachment-id', serviceId: 'web-id', environmentId: 'rail-env', serviceName: 'web', records: [], proxied: true };
     const sourceEnv = ctx.repos.environments.create({ projectId: app.id, name: 'production', platformBindings: {
-      provider: 'railway', projectId: 'rail-project', environmentId: 'rail-env', domainDns: attachment, services: { web: { serviceId: 'web-id', customDomains: [hostname] } },
+      provider: 'fixture-imperative', projectId: 'rail-project', environmentId: 'rail-env', domainDns: attachment, services: { web: { serviceId: 'web-id', customDomains: [hostname] } },
       maintenance: { state: 'active', mode: 'application', edge, workloads: { web: snapshot } }, dnsEngine: { fixture: 'private-state-receipt' },
     } });
     const targetEnv = ctx.repos.environments.create({ projectId: app.id, name: 'next', platformBindings: { provider: 'cloudrun' } });
@@ -88,12 +90,12 @@ describe('retaining a live hostname when retiring its old hosting environment', 
       cloudflareMissing: false, proxied: true, modifiedAt: new Date(0).toISOString(), edge: 'present' as 'present' | 'changed' | 'unreadable' | 'gone', script: true, failAfterRouteRemoval: false, cname: true,
       requiredProofName: `_railway-verify.${hostname}` };
     const railwayInstance = { activeDeployments: [] as { id: string }[] | undefined };
-    const railway = new RailwayAdapter();
-    Object.assign(railway, { client: { request: async (query: string, variables: unknown) => {
-      expect(String(query)).toContain('activeDeployments');
-      expect(variables).toEqual({ environmentId: 'rail-env', serviceId: 'web-id' });
-      return { serviceInstance: { activeDeployments: mutable.running ? [{ id: 'latest' }] : railwayInstance.activeDeployments, latestDeployment: { id: 'latest', status: mutable.running ? 'SUCCESS' : 'CANCELLED' } } };
-    } } });
+    const observeMaintenanceWorkload = async (_env: unknown, serviceId = snapshot.serviceId, workloadKind = snapshot.workloadKind) => {
+      if (mutable.running) return { state: 'running' as const, serviceId, workloadKind, environmentId: 'rail-env', activeDeploymentIds: ['latest'] };
+      if (railwayInstance.activeDeployments === undefined) return { state: 'unknown' as const, serviceId, workloadKind, environmentId: 'rail-env' };
+      if (railwayInstance.activeDeployments.length > 0) return { state: 'running' as const, serviceId, workloadKind, environmentId: 'rail-env', activeDeploymentIds: railwayInstance.activeDeployments.map(d => d.id) };
+      return { state: 'suspended' as const, serviceId, workloadKind, environmentId: 'rail-env', activeDeploymentIds: [] };
+    };
     const trafficIntent: DnsRecordIntent = { name: hostname, key: 'hosting-domain:traffic.0', type: 'CNAME', values: [native], ttl: 1, proxied: true,
       authority: { kind: 'managed', nativeId: 'zone/record', preserveValues: [] } };
     const proofIntent: DnsRecordIntent = { name: mutable.requiredProofName, key: 'hosting-domain:verification.0', type: 'TXT',
@@ -143,7 +145,7 @@ describe('retaining a live hostname when retiring its old hosting environment', 
       return { success: !mutable.lostAck };
     });
     vi.spyOn(ctx.adapterFactory, 'getProviderAdapter').mockResolvedValue({ success: true, adapter: {
-      name: 'railway', observe: async () => ({ provider: 'railway', projectId: 'rail-project', environmentId: 'rail-env', projectExists: true,
+      name: 'fixture-imperative', observe: async () => ({ provider: 'fixture-imperative', projectId: 'rail-project', environmentId: 'rail-env', projectExists: true,
         completeness: { project: 'complete', environment: 'complete', services: mutable.unknown ? 'unknown' : 'complete' },
         services: [{ name: 'web', externalId: 'web-id', workloadKind: 'web', url: 'https://source.up.railway.app', customDomains: mutable.present ? [hostname] : [],
           customDomainStatus: mutable.present ? { [hostname]: { providerDomainId: mutable.replacedAttachment ? 'new-claim' : 'attachment-id',
@@ -152,7 +154,7 @@ describe('retaining a live hostname when retiring its old hosting environment', 
         if (mutable.scopedReadUnknown) throw new Error('The exact service instance omitted domains.');
         return mutable.present ? { id: mutable.replacedAttachment ? 'new-claim' : 'attachment-id', domain: hostname } : null;
       },
-      observeMaintenanceWorkload: railway.observeMaintenanceWorkload.bind(railway), suspendMaintenanceWorkload: vi.fn(), resumeMaintenanceWorkload: vi.fn(),
+      observeMaintenanceWorkload, suspendMaintenanceWorkload: vi.fn(), resumeMaintenanceWorkload: vi.fn(),
       detachCustomDomain,
     } } as never);
     vi.spyOn(dns, 'observeEdgeDomainDns').mockImplementation(async (_ctx, _project, env, _hostname, transferred) => {
@@ -227,10 +229,7 @@ describe('retaining a live hostname when retiring its old hosting environment', 
     };
     const apply = async (p: Awaited<ReturnType<typeof plan>>, confirm = p.confirmActions) =>
       executePlanApply(ctx, { ...params, planId: p.planRunId, confirmActions: confirm });
-    const commands = new CommandRegistry();
-    registerHvMigrateTools(commands, ctx);
-    const report = () => commands.execute('hv_migrate', { project: app.id, from: 'production', to: 'next', retirementStatus: true });
-    return { ctx, params, writes, sourceEnv, targetEnv, mutable, railwayInstance, plan, apply, report, detachCustomDomain, native, trafficAddress, proofAddress };
+    return { ctx, params, writes, sourceEnv, targetEnv, mutable, railwayInstance, plan, apply, detachCustomDomain, native, trafficAddress, proofAddress };
   }
 
   it('matches a Railway verification record named relative to the adopted DNS zone', async () => {
@@ -266,68 +265,6 @@ describe('retaining a live hostname when retiring its old hosting environment', 
     f.railwayInstance.activeDeployments = active;
     await expect(f.plan()).rejects.toThrow(/remain paused/);
     expect(f.writes).toEqual([]);
-  });
-
-  it('keeps the source when an older deployment still runs after its replacement was cancelled', async () => {
-    const f = await retirementAfterHandoff();
-    f.railwayInstance.activeDeployments = [{ id: 'older-running-deployment' }];
-    expect(await f.report()).toMatchObject({ ok: true, data: { decision: 'keep_source', workloads: [{ name: 'web', state: 'running' }] } });
-    f.railwayInstance.activeDeployments = undefined;
-    expect(await f.report()).toMatchObject({ data: { decision: 'unverified', workloads: [{ name: 'web', state: 'unknown' }] } });
-    f.railwayInstance.activeDeployments = [];
-    expect(await f.report()).toMatchObject({ data: { decision: 'review_external_dependencies', workloads: [{ name: 'web', state: 'suspended' }] } });
-  });
-
-  it('identifies configured SendGrid inbound and delivery callbacks on the source hostname', async () => {
-    const f = fixture();
-    const email = { enabled: true, inbound: { hostname: 'mail.example.com', service: 'web' }, deliveryEvents: { service: 'web' } };
-    new SpecStore().replace(f.params.project, { ...project, environments: {
-      production: { ...source, email }, next: target,
-    } });
-    const result = await f.report();
-    expect(result).toMatchObject({ ok: true, data: { decision: 'keep_source', callbacks: [
-      { environment: 'production', name: 'inbound parse', configuredRoute: 'source' },
-      { environment: 'production', name: 'delivery events', configuredRoute: 'source' },
-    ] } });
-    expect(JSON.stringify(result.data)).not.toContain('/webhooks/sendgrid');
-  });
-
-  it('keeps the source for a configured SendGrid callback until its destination has moved', async () => {
-    const f = await retirementAfterHandoff();
-    const production = { hosting: source.hosting, services: source.services };
-    const email = { enabled: true, deliveryEvents: { service: 'web' } };
-    f.ctx.repos.environments.updatePlatformBindings(f.sourceEnv.id, { services: { web: { serviceId: 'web-id', url: 'https://source.up.railway.app' } } });
-    f.ctx.repos.environments.updatePlatformBindings(f.targetEnv.id, { services: { web: { serviceId: 'next-web', url: `https://${f.native}` } } });
-    const store = new SpecStore();
-    store.replace(f.params.project, { ...project, environments: { production: { ...production, email }, next: target } });
-    expect(await f.report()).toMatchObject({ data: { decision: 'keep_source', callbacks: [{ configuredRoute: 'source' }] } });
-    store.replace(f.params.project, { ...project, environments: { production, next: { ...target, email } } });
-    expect(await f.report()).toMatchObject({ data: { decision: 'review_external_dependencies', callbacks: [{ configuredRoute: 'target' }] } });
-  });
-
-  it('assesses retirement separately from forwarding, running workloads and external writers', async () => {
-    const f = fixture();
-    const report = f.report;
-    expect(await report()).toMatchObject({ ok: true, data: { decision: 'keep_source', routing: { owner: 'source' } } });
-    expect(f.writes).toEqual([]);
-    for (let i = 0; i < 4; i++) expect(await f.apply(await f.plan())).toMatchObject({ result: { success: true } });
-    const priorWrites = [...f.writes];
-    f.mutable.running = true;
-    expect(await report()).toMatchObject({ data: { decision: 'keep_source', routing: { owner: 'target' },
-      workloads: [{ name: 'web', state: 'running' }] } });
-    f.mutable.running = false;
-    expect(await report()).toMatchObject({ data: { decision: 'review_external_dependencies',
-      routing: { owner: 'target' }, workloads: [{ name: 'web', state: 'suspended' }], remainingCosts: { amount: null } } });
-    const intent = new SpecStore().get(f.params.project)!.spec;
-    new SpecStore().replace(f.params.project, { ...intent, environments: { ...intent.environments,
-      next: { ...intent.environments.next, envVars: { STRIPE_WEBHOOK_URL: 'https://source.up.railway.app/pay?private=test-value' } } } });
-    const hook = await report();
-    expect(hook).toMatchObject({ data: { decision: 'keep_source', callbacks: [{ configuredRoute: 'source' }] } });
-    expect(JSON.stringify(hook)).not.toContain('test-value');
-    new SpecStore().replace(f.params.project, intent);
-    f.mutable.unknown = true;
-    expect(await report()).toMatchObject({ data: { decision: 'unverified' } });
-    expect(f.writes).toEqual(priorWrites);
   });
 
   it('preserves the route across reviewed DNS, an interrupted source release, verification cleanup, ownership transfer and source retirement', async () => {
@@ -536,7 +473,6 @@ describe('retaining a live hostname when retiring its old hosting environment', 
     expect(await commands.execute('hv_status', { project: request.project, env: 'next' })).toMatchObject({
       data: { edgeDomain: { state: 'unverified', owner: 'target', publicUrl: 'https://example.com' } },
     });
-    expect(await f.report()).toMatchObject({ data: { decision: 'unverified', routing: { owner: 'target' } } });
     await expectTargetRepairPlan(f, commands);
     expect(f.writes).toEqual(['replace-cname-value', 'detach', 'remove-source-proof']);
     f.mutable.latestReady = true;

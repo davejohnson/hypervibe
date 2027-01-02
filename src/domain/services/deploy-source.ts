@@ -24,7 +24,7 @@ export function resolveGitDeploySource(
   if (!repo) {
     return {
       source: null,
-      error: 'Project gitRemoteUrl is missing or is not a GitHub remote, so Railway repo-linked deploys cannot be configured.',
+      error: 'Project gitRemoteUrl is missing or is not a GitHub remote, so repo-linked deploys cannot be configured.',
     };
   }
 

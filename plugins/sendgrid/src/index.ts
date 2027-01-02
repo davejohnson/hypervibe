@@ -225,7 +225,7 @@ export function createSendGridPlugin(sdk: HypervibePluginSdk): HypervibePlugin {
     skill: [
       'Use `@hypervibe/plugin-sendgrid` for SendGrid domain authentication, sender verification, delivery event webhooks, Inbound Parse, and Email Logs:',
       '1. Connect a SendGrid management key with `hv_connections provider="sendgrid" action="connect"` (keep it separate from your runtime `SENDGRID_API_KEY`).',
-      '2. Managed SendGrid email provisioning (`email.enabled: true`, `email.sender`, `email.inbound`, `email.deliveryEvents`) is currently supported on Railway environments; on GCP, AWS, and Azure shared-engine environments, supply `SENDGRID_API_KEY` as a delegated runtime secret and use this plugin for sender readiness checks and Email Logs.',
+      '2. On GCP, AWS, and Azure OpenTofu-managed environments, supply `SENDGRID_API_KEY` as a delegated runtime secret and use this plugin for sender readiness checks and Email Logs.',
       '3. Inspect sanitized delivery logs with `hv_logs source="sendgrid" project="<project>" env="<env>"`.',
     ].join('\n'),
   });

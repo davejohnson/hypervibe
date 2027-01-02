@@ -9,10 +9,10 @@ import { secretServiceScopeProblems } from './secret-service-scope.js';
 import { gcpSecretScopeProblems } from './gcp-secret-scope.js';
 import { gcpDatabaseAliasProblems } from './gcp-runtime-env.js';
 
-/** Hosting providers the managed OpenTofu engine builds. Everything else is Railway, which the engine never touches. */
+/** Hosting providers the managed OpenTofu engine builds. */
 export const ENGINE_HOSTING_PROVIDERS: readonly string[] = ['cloudrun', 'aws', 'azure'];
 
-/** The engine is not a choice: Google Cloud, AWS and Azure always use it; Railway never does. */
+/** The engine is not a choice: Google Cloud, AWS and Azure always use it. */
 export function isEngineManaged(environment: EnvironmentSpec | undefined): boolean {
   return environment !== undefined && ENGINE_HOSTING_PROVIDERS.includes(environment.hosting.provider);
 }

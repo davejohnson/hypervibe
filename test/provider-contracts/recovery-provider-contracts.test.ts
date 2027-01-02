@@ -9,13 +9,11 @@ import type { BranchDeployTarget } from '../../src/domain/ports/ci-deploy.port.j
  * Registry equality makes an added provider require an explicit review.
  */
 const databases = [
-  { provider: 'railway', drill: false, drillExecutor: false },
   { provider: 'cloudsql', drill: false, drillExecutor: false },
   { provider: 'rds', drill: false, drillExecutor: false },
   { provider: 'azure-postgres', drill: false, drillExecutor: false },
 ] as const;
 const hosts = [
-  { provider: 'railway', immutableRollback: true },
   { provider: 'cloudrun', immutableRollback: false },
   { provider: 'aws', immutableRollback: false },
   { provider: 'azure', immutableRollback: false },

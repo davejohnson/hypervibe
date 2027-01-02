@@ -2,7 +2,8 @@ import { AuditRepository } from '../../../adapters/db/repositories/audit.reposit
 import { mockManagedPublication } from './managed-publication.test-utils.js';
 import '../../../application/providers.js';
 import * as githubCredentialActivation from '../../../adapters/providers/github/github-credential-activation.js';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, beforeAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { registerImperativeFixtureProvider, unregisterImperativeFixtureProvider } from '../../../test/imperative-fixture-provider.js';
 import { createHash } from 'crypto';
 import { gunzipSync } from 'node:zlib';
 import fs from 'fs';
@@ -13,7 +14,6 @@ import { makePlanReport } from '../../plan/plan-report.js';
 import { renderPlanReportHtml } from '../../../presentation/plan-report-html.js';
 import { canonicalJsonSha256 } from '../../../lib/canonical-json.js';
 import { initializeDatabase, SqliteAdapter } from '../../../adapters/db/sqlite.adapter.js';
-import { RailwayAdapter } from '../../../adapters/providers/railway/railway.adapter.js';
 import '../../../adapters/providers/gcp/cloudrun.adapter.js';
 import { ProjectRepository } from '../../../adapters/db/repositories/project.repository.js';
 import { EnvironmentRepository } from '../../../adapters/db/repositories/environment.repository.js';
@@ -61,10 +61,19 @@ import {
 } from '../../../test/appstore-plugin-fixture.js';
 import type { PlanAction } from '../../plan/plan.types.js';
 
+beforeAll(() => { registerImperativeFixtureProvider('fixture-imperative'); });
+afterAll(() => { unregisterImperativeFixtureProvider('fixture-imperative'); });
+
 const appStorePluginMod = await loadAppStorePluginModule();
 
 // Synthetic hosting isolates orchestration safety from removed cloud resource CRUD.
-const fixtureHostingMetadata = providerRegistry.getMetadata('railway')!;
+const fixtureHostingMetadata = providerRegistry.getMetadata('cloudrun')!;
+const fixtureCiSteps = (target: Parameters<NonNullable<NonNullable<typeof fixtureHostingMetadata.orchestration>['ci']>['buildGitHubActionsSteps']>[0]) => ({
+  steps: `      - name: Deploy fixture\n        id: deploy\n        run: echo deploy ${target.environmentName}\n`,
+  requiredSecrets: ['FIXTURE_CREDENTIALS', 'FIXTURE_PROJECT'],
+  requiredVariables: [],
+  releaseImageUri: 'ghcr.io/example/app@sha256:fixture',
+});
 providerRegistry.register({
   metadata: {
     ...fixtureHostingMetadata, name: 'fixture-hosting', displayName: 'Fixture hosting',
@@ -73,9 +82,10 @@ providerRegistry.register({
     lifecycle: { hosting: { workloadKinds: ['web', 'worker', 'cron'], customDomains: 'unsupported', teardownBoundary: 'services' } },
     maturity: { lifecycle: { hosting: { status: 'ready-for-live' } } },
     orchestration: { ...fixtureHostingMetadata.orchestration, ci: {
-      ...fixtureHostingMetadata.orchestration!.ci!,
+      displayName: 'Fixture hosting',
       requiredSecrets: ['FIXTURE_CREDENTIALS', 'FIXTURE_PROJECT'],
       secretCredentialKeys: { FIXTURE_CREDENTIALS: 'credentials', FIXTURE_PROJECT: 'projectId' },
+      buildGitHubActionsSteps: fixtureCiSteps,
     } },
   },
   factory: () => ({}),
@@ -98,7 +108,7 @@ const historicalBackupGates = JSON.parse(fs.readFileSync(
 };
 
 const CI_ENVIRONMENT_SPEC = {
-  hosting: { provider: 'railway' },
+  hosting: { provider: 'fixture-imperative' },
   services: { web: {} },
   deploy: { strategy: 'branch', trigger: 'ci', branch: 'main' },
 };
@@ -136,14 +146,14 @@ function seedProjectWithSpec(): {
   const envRepo = new EnvironmentRepository();
   const project = projectRepo.create({
     name: 'billforge',
-    defaultPlatform: 'railway',
+    defaultPlatform: 'fixture-imperative',
     gitRemoteUrl: 'https://github.com/davejohnson/billforge',
   });
   const environment = envRepo.create({
     projectId: project.id,
     name: 'production',
     platformBindings: {
-      provider: 'railway',
+      provider: 'fixture-imperative',
       projectId: 'rail-project',
       environmentId: 'rail-env',
       services: { web: { serviceId: 'rail-web' } },
@@ -161,7 +171,7 @@ function seedVerifiedConnections(options: { github?: boolean } = {}): void {
   const connectionRepo = new ConnectionRepository();
   const secretStore = getSecretStore();
   const railway = connectionRepo.create({
-    provider: 'railway',
+    provider: 'fixture-imperative',
     credentialsEncrypted: secretStore.encryptObject({ apiToken: 'railway-token' }),
   });
   connectionRepo.updateStatus(railway.id, 'verified');
@@ -181,14 +191,14 @@ function seedVerifiedConnections(options: { github?: boolean } = {}): void {
 function expectedWorkflow(project: Project) {
   const { targets, migrationFor } = resolveBranchDeployTargets(project);
   const migration = migrationFor(targets[0]!);
-  return buildBranchDeployWorkflow('railway', targets[0], migration);
+  return buildBranchDeployWorkflow('fixture-imperative', targets[0], migration);
 }
 
 function expectedWorkflowInputHash(project: Project): string {
   const { targets, migrationFor } = resolveBranchDeployTargets(project);
   const migration = migrationFor(targets[0]!);
   return githubActionsWorkflowInputHash({
-    provider: 'railway',
+    provider: 'fixture-imperative',
     target: targets[0],
     migration,
   });
@@ -210,7 +220,7 @@ function reviewedDeployAction(
     environmentSpec.ios
   );
   const secretValues = {
-    RAILWAY_API_TOKEN: 'railway-token',
+    FIXTURE_API_TOKEN: 'railway-token',
     IMAGE_REGISTRY_USERNAME: 'davejohnson',
     IMAGE_REGISTRY_TOKEN: 'pkg-token',
     ...additionalSecretValues,
@@ -257,7 +267,7 @@ function syncedBinding(
   additionalSecrets: Record<string, string> = {}
 ) {
   const secretValues = {
-    RAILWAY_API_TOKEN: 'railway-token',
+    FIXTURE_API_TOKEN: 'railway-token',
     IMAGE_REGISTRY_USERNAME: 'davejohnson',
     IMAGE_REGISTRY_TOKEN: 'pkg-token',
     ...additionalSecrets,
@@ -294,7 +304,7 @@ function configureIosRelease(project: Project) {
   const { targets, migrationFor } = resolveBranchDeployTargets(project);
   const target = targets.find((candidate) => candidate.environmentName === 'production')!;
   const migration = migrationFor(target);
-  const workflow = buildBranchDeployWorkflow('railway', target, migration, ios);
+  const workflow = buildBranchDeployWorkflow('fixture-imperative', target, migration, ios);
   const files = workflowFiles(workflow);
   return {
     appStoreConnectionId: appStore.id,
@@ -304,7 +314,7 @@ function configureIosRelease(project: Project) {
       ...syncedBinding(project, workflow.content),
       contentHash: workflowFilesContentHash(files),
       inputHash: githubActionsWorkflowInputHash({
-        provider: 'railway',
+        provider: 'fixture-imperative',
         target,
         migration,
         ios,
@@ -401,7 +411,7 @@ function mockVerifiedGitHub(): void {
 function configureToolMigrations(project: Project) {
   const environmentSpec = environmentSpecSchema.parse({
     ...CI_ENVIRONMENT_SPEC,
-    database: { provider: 'railway', engine: 'postgres' },
+    database: { provider: 'fixture-imperative', engine: 'postgres' },
     migrations: { mode: 'tool', runInDeploy: true, command: 'npm run migrate' },
   });
   new SpecStore().replace(project, {
@@ -426,7 +436,7 @@ describe('ci-deploy.service', () => {
     initializeDatabase(path.join(tempDir, 'hypervibe.db'));
     vi.spyOn(GitHubAdapter.prototype, 'getRepository').mockResolvedValue({ default_branch: 'main' });
     vi.spyOn(GitHubAdapter.prototype, 'listEnvironmentSecrets').mockResolvedValue([
-      'RAILWAY_API_TOKEN',
+      'FIXTURE_API_TOKEN',
       'IMAGE_REGISTRY_USERNAME',
       'IMAGE_REGISTRY_TOKEN',
       'DATABASE_URL',
@@ -443,7 +453,7 @@ describe('ci-deploy.service', () => {
   it('renders only the selected environment’s migration, regardless of declaration order', async () => {
     const { project, envRepo, environmentId } = seedProjectWithSpec();
     envRepo.create({ projectId: project.id, name: 'staging', platformBindings: {
-      provider: 'railway', projectId: 'rail-project', environmentId: 'stage-env', services: { web: { serviceId: 'stage-web' } },
+      provider: 'fixture-imperative', projectId: 'rail-project', environmentId: 'stage-env', services: { web: { serviceId: 'stage-web' } },
     } });
     const compile = (stagingFirst: boolean, productionCommand?: string, stagingCommand = 'npm run stage') => {
       const production = environmentSpecSchema.parse({ ...CI_ENVIRONMENT_SPEC, production: true,
@@ -483,8 +493,8 @@ describe('ci-deploy.service', () => {
 
   describe('requiredProviderSecretNamesForGitHubActions', () => {
     it('returns Railway API token plus GHCR pull credentials for railway', () => {
-      expect(requiredProviderSecretNamesForGitHubActions('railway')).toEqual([
-        'RAILWAY_API_TOKEN',
+      expect(requiredProviderSecretNamesForGitHubActions('fixture-imperative')).toEqual([
+        'FIXTURE_API_TOKEN',
         'IMAGE_REGISTRY_USERNAME',
         'IMAGE_REGISTRY_TOKEN',
       ]);
@@ -543,26 +553,26 @@ describe('ci-deploy.service', () => {
 
   describe('missingProviderSecretsMessage', () => {
     it('includes connection guidance when provider API secrets are missing', () => {
-      const message = missingProviderSecretsMessage('railway', ['RAILWAY_API_TOKEN']);
-      expect(message).toContain('Missing provider secrets: RAILWAY_API_TOKEN.');
-      expect(message).toContain('Connect and verify railway');
-      expect(message).toContain('Railway Account API token');
+      const message = missingProviderSecretsMessage('fixture-imperative', ['FIXTURE_API_TOKEN']);
+      expect(message).toContain('Missing provider secrets: FIXTURE_API_TOKEN.');
+      expect(message).toContain('Connect and verify fixture-imperative');
+      expect(message).toContain('Fixture Hosting API token');
       expect(message).not.toContain('GHCR');
     });
 
-    it('asks a Railway app to sign in to GitHub first, then for the one pasted image key', () => {
-      const message = missingProviderSecretsMessage('railway', ['IMAGE_REGISTRY_USERNAME', 'IMAGE_REGISTRY_TOKEN'], { scope: 'acme/storefront' });
+    it('asks an app needing private package pulls to sign in to GitHub first, then for the one pasted image key', () => {
+      const message = missingProviderSecretsMessage('fixture-imperative', ['IMAGE_REGISTRY_USERNAME', 'IMAGE_REGISTRY_TOKEN'], { scope: 'acme/storefront' });
       expect(message).toContain('Missing provider secrets: IMAGE_REGISTRY_USERNAME, IMAGE_REGISTRY_TOKEN.');
       expect(message).toContain('Sign in to GitHub with hv_connections provider="github" scope="acme/storefront" action="connect".');
-      expect(message).toContain('Railway then needs one pasted GitHub key (read:packages) to pull the app\'s private image');
+      expect(message).toContain('Fixture Hosting then needs one pasted GitHub key (read:packages) to pull the app\'s private image');
       expect(message).not.toMatch(/HYPERVIBE_GITHUB_TOKEN|scopes=repo|combined/);
-      expect(message).not.toContain('Connect and verify railway');
+      expect(message).not.toContain('Connect and verify fixture-imperative');
     });
 
     it('includes both guidance blocks when API and registry secrets are missing', () => {
-      const message = missingProviderSecretsMessage('railway', ['RAILWAY_API_TOKEN', 'IMAGE_REGISTRY_TOKEN']);
-      expect(message).toContain('Connect and verify railway');
-      expect(message).toContain('Railway then needs one pasted GitHub key (read:packages)');
+      const message = missingProviderSecretsMessage('fixture-imperative', ['FIXTURE_API_TOKEN', 'IMAGE_REGISTRY_TOKEN']);
+      expect(message).toContain('Connect and verify fixture-imperative');
+      expect(message).toContain('Fixture Hosting then needs one pasted GitHub key (read:packages)');
     });
 
   });
@@ -606,7 +616,7 @@ describe('ci-deploy.service', () => {
   describe('environmentUsesGitHubActionsDeploy', () => {
     it('is true for branch strategy with trigger unset (defaults to ci)', () => {
       const spec = environmentSpecSchema.parse({
-        hosting: { provider: 'railway' },
+        hosting: { provider: 'fixture-imperative' },
         deploy: { strategy: 'branch' },
       });
       expect(environmentUsesGitHubActionsDeploy(spec)).toBe(true);
@@ -614,7 +624,7 @@ describe('ci-deploy.service', () => {
 
     it('is true for branch strategy with trigger ci', () => {
       const spec = environmentSpecSchema.parse({
-        hosting: { provider: 'railway' },
+        hosting: { provider: 'fixture-imperative' },
         deploy: { strategy: 'branch', trigger: 'ci' },
       });
       expect(environmentUsesGitHubActionsDeploy(spec)).toBe(true);
@@ -622,7 +632,7 @@ describe('ci-deploy.service', () => {
 
     it('is false for branch strategy with trigger native', () => {
       const spec = environmentSpecSchema.parse({
-        hosting: { provider: 'railway' },
+        hosting: { provider: 'fixture-imperative' },
         deploy: { strategy: 'branch', trigger: 'native' },
       });
       expect(environmentUsesGitHubActionsDeploy(spec)).toBe(false);
@@ -630,11 +640,11 @@ describe('ci-deploy.service', () => {
 
     it('is false for manual strategy and for specs without deploy', () => {
       const manual = environmentSpecSchema.parse({
-        hosting: { provider: 'railway' },
+        hosting: { provider: 'fixture-imperative' },
         deploy: { strategy: 'manual' },
       });
       expect(environmentUsesGitHubActionsDeploy(manual)).toBe(false);
-      const noDeploy = environmentSpecSchema.parse({ hosting: { provider: 'railway' } });
+      const noDeploy = environmentSpecSchema.parse({ hosting: { provider: 'fixture-imperative' } });
       expect(environmentUsesGitHubActionsDeploy(noDeploy)).toBe(false);
     });
   });
@@ -648,9 +658,9 @@ describe('ci-deploy.service', () => {
       const { targets, migrationFor } = resolveBranchDeployTargets(project);
       const migration = migrationFor(targets[0]!);
       const preview = { ...targets[0]!, kind: 'development' as const, autoDeployOnPush: true };
-      const previous = buildBranchDeployWorkflow('railway', preview, migration);
+      const previous = buildBranchDeployWorkflow('fixture-imperative', preview, migration);
       acceptWorkflow(project, envRepo, environmentId, previous, { binding: {
-        contentHash: sha256(previous.content), inputHash: githubActionsWorkflowInputHash({ provider: 'railway', target: preview, migration }),
+        contentHash: sha256(previous.content), inputHash: githubActionsWorkflowInputHash({ provider: 'fixture-imperative', target: preview, migration }),
       } });
       const changedSpec = environmentSpecSchema.parse({ ...CI_ENVIRONMENT_SPEC, services: { web: { startCommand: 'npm run serve' } } });
       new SpecStore().replace(project, { version: 1, project: project.name, environments: { production: changedSpec } });
@@ -685,7 +695,7 @@ describe('ci-deploy.service', () => {
     it('returns no action when the environment does not use GitHub Actions deploys', async () => {
       const { project, envRepo, environmentId } = seedProjectWithSpec();
       const manualSpec = environmentSpecSchema.parse({
-        hosting: { provider: 'railway' },
+        hosting: { provider: 'fixture-imperative' },
         deploy: { strategy: 'manual' },
       });
       const result = await planGitHubActionsDeploy({
@@ -718,7 +728,7 @@ describe('ci-deploy.service', () => {
 
     it('warns without an action when the project has no GitHub remote', async () => {
       const projectRepo = new ProjectRepository();
-      const project = projectRepo.create({ name: 'no-remote-project', defaultPlatform: 'railway' });
+      const project = projectRepo.create({ name: 'no-remote-project', defaultPlatform: 'fixture-imperative' });
       const result = await planGitHubActionsDeploy({
         project,
         environmentName: 'production',
@@ -756,7 +766,7 @@ describe('ci-deploy.service', () => {
       expect(result.action?.metadata).toMatchObject({
         operation: 'githubActionsDeployBranch',
         repository: 'davejohnson/billforge',
-        provider: 'railway',
+        provider: 'fixture-imperative',
       });
       expect(result.action?.metadata?.missingProviderSecrets).toBeUndefined();
       expect((result.action?.metadata?.workflow as { aggregateContentHash: string }).aggregateContentHash)
@@ -806,12 +816,12 @@ describe('ci-deploy.service', () => {
       const { targets, migrationFor } = resolveBranchDeployTargets(project);
       const target = targets.find(value => value.environmentName === 'production')!;
       const migration = migrationFor(target);
-      const workflow = buildBranchDeployWorkflow('railway', target, migration, environmentSpec.ios);
+      const workflow = buildBranchDeployWorkflow('fixture-imperative', target, migration, environmentSpec.ios);
       expect(workflow.companionFiles ?? []).toEqual([]);
       expect(workflow.requiredSecrets).not.toContain('APP_STORE_CONNECT_PRIVATE_KEY');
       expect(workflow.requiredSecrets).not.toContain('MATCH_PASSWORD');
       acceptWorkflow(project, envRepo, environmentId, workflow, {binding: {...syncedBinding(project, workflow.content),
-        managedPaths: [workflow.path], inputHash: githubActionsWorkflowInputHash({provider: 'railway', target, migration, ios: environmentSpec.ios})}});
+        managedPaths: [workflow.path], inputHash: githubActionsWorkflowInputHash({provider: 'fixture-imperative', target, migration, ios: environmentSpec.ios})}});
       mockVerifiedGitHub();
       const result = await planGitHubActionsDeploy({project, environmentName: 'production', environmentSpec,
         environment: envRepo.findById(environmentId)});
@@ -896,8 +906,8 @@ describe('ci-deploy.service', () => {
       const { targets, migrationFor } = resolveBranchDeployTargets(project);
       const migration = migrationFor(targets[0]!);
       const preview = { ...targets[0]!, kind: 'development' as const, autoDeployOnPush: true };
-      const workflow = buildBranchDeployWorkflow('railway', preview, migration);
-      const inputHash = githubActionsWorkflowInputHash({ provider: 'railway', target: preview, migration });
+      const workflow = buildBranchDeployWorkflow('fixture-imperative', preview, migration);
+      const inputHash = githubActionsWorkflowInputHash({ provider: 'fixture-imperative', target: preview, migration });
       acceptWorkflow(project, envRepo, environmentId, workflow, { binding: { inputHash, contentHash: sha256(workflow.content) } });
       const select = { project, environmentName: 'production', environmentSpec, environment: envRepo.findById(environmentId) };
       for (const intent of ['use-installed', 'publish', 'rollback'] as const) {
@@ -926,7 +936,7 @@ describe('ci-deploy.service', () => {
         environments: { production, [source]: CI_ENVIRONMENT_SPEC },
       });
       envRepo.create({ projectId: project.id, name: source, platformBindings: {
-        provider: 'railway', projectId: 'rail-project', environmentId: 'stage-env', services: { web: { serviceId: 'stage-web' } },
+        provider: 'fixture-imperative', projectId: 'rail-project', environmentId: 'stage-env', services: { web: { serviceId: 'stage-web' } },
       } });
       // Archived output and accepted input hash from 9a2c3f88, with this unchanged spec.
       const archivedStaging = gunzipSync(fs.readFileSync(new URL('./fixtures/published-staging-promotion.yml.gz', import.meta.url))).toString();
@@ -934,11 +944,17 @@ describe('ci-deploy.service', () => {
       const acceptedContent = source === 'staging' ? archivedStaging : archivedStaging.replaceAll('staging', 'qa')
         .replace('d3c5b62156a19cb15f861b4cf7c6b4aa1df047f742b46db762b71f0e10f2c717', '35bd5be6d7a12a719827ea4f29da93d36233f234faed572e06ce971dfebf0340');
       if (source === 'qa') expect(sha256(acceptedContent)).toBe('1ba68f177e6cc2c2f51531a15336382c24f41b68f3c2f320d5e1b96f8c9a94b2');
-      const oldHash = source === 'qa' ? 'c6bd3d0b2d0ec7c7b908f604989c314865b13e72fde88ee6e92c98ad113bb376' : '126979a2a6b86be69ff5095370775a32268dc15917e303b5a91eb91147739b48';
       const { targets, migrationFor } = resolveBranchDeployTargets(project);
       const target = targets.find(target => target.environmentName === 'production')!;
       const migration = migrationFor(target);
-      const workflow = buildBranchDeployWorkflow('railway', target, migration);
+      const workflow = buildBranchDeployWorkflow('fixture-imperative', target, migration);
+      const historical = resolveBranchDeployTargets(project, { target: 'production', source }, 'production');
+      const promoted = historical.targets.find(candidate => candidate.environmentName === 'production')!;
+      const oldHash = githubActionsWorkflowInputHash({
+        provider: 'fixture-imperative',
+        target: promoted,
+        migration: historical.migrationFor(promoted),
+      }, 0, 9);
       acceptWorkflow(project, envRepo, environmentId, workflow, { acceptedContent,
         binding: { contentHash: sha256(acceptedContent), inputHash: oldHash, managedPaths: [workflow.path] } });
       const params = { project, environmentName: 'production', environmentSpec, environment: envRepo.findById(environmentId) };
@@ -1000,7 +1016,7 @@ describe('ci-deploy.service', () => {
       const desired = resolveManagedWorkflowContract(selection);
       if (!desired.ok) throw new Error(desired.error);
       const protectedTarget = { ...protectedContract.target, deploymentContractFingerprint: desired.target.deploymentContractFingerprint };
-      const acceptedWorkflow = buildBranchDeployWorkflow('railway', protectedTarget, { includeStep: false });
+      const acceptedWorkflow = buildBranchDeployWorkflow('fixture-imperative', protectedTarget, { includeStep: false });
       const binding = { contentHash: sha256(acceptedWorkflow.content), inputHash: protectedContract.inputHash, managedPaths: [acceptedWorkflow.path] };
       acceptWorkflow(project, envRepo, environmentId, acceptedWorkflow, { binding });
       const inspect = async () => {
@@ -1076,15 +1092,15 @@ describe('ci-deploy.service', () => {
         secrets: { SHARED: { ownership: 'delegated', principal: 'owner', environments: ['production', 'staging'] } },
         environments: { production, staging: CI_ENVIRONMENT_SPEC } });
       envRepo.create({ projectId: project.id, name: 'staging', platformBindings: {
-        provider: 'railway', projectId: 'rail-project', environmentId: 'stage-env', services: { web: { serviceId: 'stage-web' } },
+        provider: 'fixture-imperative', projectId: 'rail-project', environmentId: 'stage-env', services: { web: { serviceId: 'stage-web' } },
       } });
       const spec = store.get(project)!.spec;
       expect(legacyEnvironmentDeploymentContractHash(spec, 'staging')).not.toBe(environmentDeploymentContractHash(spec, 'staging'));
       const { targets } = resolveBranchDeployTargets(project);
       const migration = { includeStep: false };
       const target = targets.find(t => t.environmentName === 'production')!;
-      const workflow = buildBranchDeployWorkflow('railway', target, migration);
-      const inputHash = githubActionsWorkflowInputHash({ provider: 'railway', target, migration }, 1, 9);
+      const workflow = buildBranchDeployWorkflow('fixture-imperative', target, migration);
+      const inputHash = githubActionsWorkflowInputHash({ provider: 'fixture-imperative', target, migration }, 1, 9);
       const acceptedContent = gunzipSync(fs.readFileSync(new URL('./fixtures/published-staging-promotion.yml.gz', import.meta.url))).toString();
       expect(acceptedContent).not.toContain('legacyDeploymentContractFingerprint');
       acceptWorkflow(project, envRepo, environmentId, workflow, { acceptedContent,
@@ -1100,7 +1116,7 @@ describe('ci-deploy.service', () => {
       const { targets } = resolveBranchDeployTargets(project);
       const migration = { includeStep: false };
       const workflow = expectedWorkflow(project);
-      const inputHash = githubActionsWorkflowInputHash({ provider: 'railway', target: targets[0]!, migration }, 1, 9);
+      const inputHash = githubActionsWorkflowInputHash({ provider: 'fixture-imperative', target: targets[0]!, migration }, 1, 9);
       const acceptedContent = workflow.content + '\n# previously reviewed bytes\n';
       acceptWorkflow(project, envRepo, environmentId, workflow, { acceptedContent,
         binding: { ...syncedBinding(project, acceptedContent), inputHash } });
@@ -1115,7 +1131,7 @@ describe('ci-deploy.service', () => {
       seedVerifiedConnections();
       const protectedSpec = environmentSpecSchema.parse({
         ...CI_ENVIRONMENT_SPEC,
-        database: { provider: 'railway', engine: 'postgres' },
+        database: { provider: 'fixture-imperative', engine: 'postgres' },
         backups: { mode: 'daily' },
       });
       new SpecStore().replace(project, {
@@ -1131,7 +1147,7 @@ describe('ci-deploy.service', () => {
       // this policy into target, and therefore into the accepted input hash.
       // Removing that input requires review even without a global revision bump.
       const oldInputHash = canonicalJsonSha256({
-        version: 1, rendererRevision, provider: 'railway',
+        version: 1, rendererRevision, provider: 'fixture-imperative',
         target: { ...target, backupPolicy: historicalBackupGates.backupPolicy },
         migration: { includeStep: migration.includeStep,
           ...(migration.includeStep && migration.command ? { command: migration.command } : {}) },
@@ -1192,7 +1208,7 @@ describe('ci-deploy.service', () => {
       const { project, envRepo, environmentId } = seedProjectWithSpec();
       seedVerifiedConnections();
       const disabled = environmentSpecSchema.parse({ ...CI_ENVIRONMENT_SPEC,
-        database: { provider: 'railway', engine: 'postgres' },
+        database: { provider: 'fixture-imperative', engine: 'postgres' },
         backups: { mode: 'disabled', reason: 'Disposable data with no managed backup program.' },
       });
       new SpecStore().replace(project, { version: 1, project: project.name, environments: { production: disabled } });
@@ -1201,8 +1217,8 @@ describe('ci-deploy.service', () => {
       const target = { ...targets[0] };
       delete target.providerImageUris; delete target.programFingerprint; delete target.deploymentContractFingerprint;
       // The old resolver recorded this disabled metadata despite emitting no gate.
-      const oldInputHash = canonicalJsonSha256({ version: 1, rendererRevision: 7, provider: 'railway',
-        target: { ...target, backupPolicy: { mode: 'disabled', credentialNames: ['RAILWAY_API_TOKEN'] } },
+      const oldInputHash = canonicalJsonSha256({ version: 1, rendererRevision: 7, provider: 'fixture-imperative',
+        target: { ...target, backupPolicy: { mode: 'disabled', credentialNames: ['FIXTURE_API_TOKEN'] } },
         migration: { includeStep: migration.includeStep },
       });
       const workflow = expectedWorkflow(project);
@@ -1300,7 +1316,7 @@ describe('ci-deploy.service', () => {
       const migration = migrationFor(targets[0]!);
       const target = targets[0];
       const hash = (imageUri: string) => githubActionsWorkflowInputHash({
-        provider: 'railway',
+        provider: 'fixture-imperative',
         target: { ...target, providerImageUris: [imageUri] },
         migration,
       });
@@ -1346,7 +1362,7 @@ describe('ci-deploy.service', () => {
             [workflow.path]: {
               contentHash: sha256(workflow.content),
               inputHash: expectedWorkflowInputHash(project),
-              ...(legacy ? { syncedSecrets: ['RAILWAY_API_TOKEN'], syncedSecretHashes: { RAILWAY_API_TOKEN: sha256('railway-token') } } : {}),
+              ...(legacy ? { syncedSecrets: ['FIXTURE_API_TOKEN'], syncedSecretHashes: { FIXTURE_API_TOKEN: sha256('railway-token') } } : {}),
             },
           },
         },
@@ -1371,7 +1387,7 @@ describe('ci-deploy.service', () => {
       seedVerifiedConnections();
       const workflow = expectedWorkflow(project);
       const binding = syncedBinding(project, workflow.content);
-      binding.syncedEnvironmentSecretHashes.RAILWAY_API_TOKEN = sha256('rotated-old-token');
+      binding.syncedEnvironmentSecretHashes.FIXTURE_API_TOKEN = sha256('rotated-old-token');
       acceptWorkflow(project, envRepo, environmentId, workflow, { binding });
 
       const result = await planGitHubActionsDeploy({
@@ -1385,7 +1401,7 @@ describe('ci-deploy.service', () => {
         type: 'update',
         reason: `GitHub Actions deploy workflow ${workflow.path} exists but provider secrets need syncing`,
       });
-      expect(result.action?.metadata?.staleProviderSecrets).toEqual(['RAILWAY_API_TOKEN']);
+      expect(result.action?.metadata?.staleProviderSecrets).toEqual(['FIXTURE_API_TOKEN']);
     });
 
     it('plans secret resync when a bound GitHub environment secret was deleted', async () => {
@@ -1465,7 +1481,7 @@ describe('ci-deploy.service', () => {
       vi.mocked(GitHubAdapter.prototype.listEnvironmentSecrets)
         .mockResolvedValueOnce(['IMAGE_REGISTRY_USERNAME', 'IMAGE_REGISTRY_TOKEN'])
         .mockResolvedValue([
-          'RAILWAY_API_TOKEN',
+          'FIXTURE_API_TOKEN',
           'IMAGE_REGISTRY_USERNAME',
           'IMAGE_REGISTRY_TOKEN',
         ]);
@@ -1567,7 +1583,7 @@ describe('ci-deploy.service', () => {
       new ComponentRepository().create({
         environmentId,
         type: 'postgres',
-        bindings: { provider: 'railway', connectionUrl: newUrl },
+        bindings: { provider: 'fixture-imperative', connectionUrl: newUrl },
       });
       const workflow = expectedWorkflow(project);
       acceptWorkflow(project, envRepo, environmentId, workflow, {
@@ -1699,11 +1715,10 @@ describe('ci-deploy.service', () => {
       new ComponentRepository().create({
         environmentId,
         type: 'postgres',
-        externalId: 'rail-database',
-        bindings: { provider: 'railway', projectId: 'rail-project' },
+        externalId: 'cloudsql-database',
+        bindings: { provider: 'cloudsql', connectionName: 'gcp-project:us-central1:db' },
       });
-      const getDatabaseVariables = vi.spyOn(RailwayAdapter.prototype, 'getServiceVariables')
-        .mockResolvedValue({ DATABASE_PUBLIC_URL: 'postgresql://app:pw@db.example.test:5432/app' });
+      const getDatabaseAdapter = vi.spyOn(AdapterFactory.prototype, 'getDatabaseAdapter');
       const setDeploySecret = vi.spyOn(GitHubAdapter.prototype, 'setEnvironmentSecret');
       mockVerifiedGitHub();
       vi.spyOn(GitHubAdapter.prototype, 'getFileContent').mockResolvedValue(null);
@@ -1722,7 +1737,7 @@ describe('ci-deploy.service', () => {
         data: { pullRequestNumber: 42 },
       });
       expect(setDeploySecret).not.toHaveBeenCalled();
-      expect(getDatabaseVariables).not.toHaveBeenCalled();
+      expect(getDatabaseAdapter).not.toHaveBeenCalled();
       expect(envRepo.findById(environmentId)?.platformBindings.ci).toBeUndefined();
       expect(createPullRequest).toHaveBeenCalledWith(
         'davejohnson',
@@ -2003,7 +2018,7 @@ describe('ci-deploy.service', () => {
       seedVerifiedConnections();
       const environmentSpec = environmentSpecSchema.parse(CI_ENVIRONMENT_SPEC);
       const workflow = expectedWorkflow(project);
-      const retiredPath = '.github/workflows/deploy-railway-production-v1.yml';
+      const retiredPath = '.github/workflows/deploy-fixture-imperative-production-v1.yml';
       const legacyBinding: Partial<ReturnType<typeof syncedBinding>> = syncedBinding(
         project,
         workflow.content
@@ -2078,7 +2093,7 @@ describe('ci-deploy.service', () => {
       const environmentSpec = environmentSpecSchema.parse(CI_ENVIRONMENT_SPEC);
       const workflow = expectedWorkflow(project);
       const binding = syncedBinding(project, workflow.content);
-      binding.syncedEnvironmentSecretHashes.RAILWAY_API_TOKEN = sha256('previous-railway-token');
+      binding.syncedEnvironmentSecretHashes.FIXTURE_API_TOKEN = sha256('previous-railway-token');
       envRepo.updatePlatformBindings(environmentId, {
         ci: { deployBranch: { [workflow.path]: binding } },
       });
@@ -2092,7 +2107,7 @@ describe('ci-deploy.service', () => {
       });
       expect(plan.action).toMatchObject({ type: 'update' });
 
-      const railway = new ConnectionRepository().findByProvider('railway')!;
+      const railway = new ConnectionRepository().findByProvider('fixture-imperative')!;
       new ConnectionRepository().updateCredentials(
         railway.id,
         getSecretStore().encryptObject({ apiToken: 'rotated-railway-token' })
@@ -2159,7 +2174,7 @@ describe('ci-deploy.service', () => {
       new ComponentRepository().create({
         environmentId,
         type: 'postgres',
-        bindings: { provider: 'railway', connectionUrl: newUrl },
+        bindings: { provider: 'fixture-imperative', connectionUrl: newUrl },
       });
       const workflow = expectedWorkflow(project);
       envRepo.updatePlatformBindings(environmentId, {
@@ -2250,7 +2265,7 @@ describe('ci-deploy.service', () => {
       const oldTargets = resolveBranchDeployTargets(project);
       const oldTarget = oldTargets.targets[0]!;
       const oldWorkflow = buildBranchDeployWorkflow(
-        'railway',
+        'fixture-imperative',
         oldTarget,
         oldTargets.migrationFor(oldTarget),
         iosEnvironmentSpec.ios
@@ -2263,7 +2278,7 @@ describe('ci-deploy.service', () => {
             [oldWorkflow.path]: {
               contentHash: workflowFilesContentHash(oldFiles),
               inputHash: githubActionsWorkflowInputHash({
-                provider: 'railway',
+                provider: 'fixture-imperative',
                 target: oldTarget,
                 migration: oldTargets.migrationFor(oldTarget),
                 ios: iosEnvironmentSpec.ios,
@@ -2286,7 +2301,7 @@ describe('ci-deploy.service', () => {
       });
       const next = resolveBranchDeployTargets(project);
       const nextTarget = next.targets.find(value => value.environmentName === 'production')!;
-      const currentWorkflow = buildBranchDeployWorkflow('railway', nextTarget, next.migrationFor(nextTarget), environmentSpec.ios);
+      const currentWorkflow = buildBranchDeployWorkflow('fixture-imperative', nextTarget, next.migrationFor(nextTarget), environmentSpec.ios);
       const currentFiles = new Map(workflowFiles(currentWorkflow).map((file) => [file.path, file.content]));
       const retiredContent = oldWorkflow.companionFiles![0]!.content;
       vi.spyOn(GitHubAdapter.prototype, 'getFileContent').mockImplementation(
@@ -2759,7 +2774,7 @@ describe('ci-deploy.service', () => {
       expect(trigger).toHaveBeenCalledWith(
         'davejohnson',
         'billforge',
-        '.github/workflows/deploy-railway-production.yml',
+        '.github/workflows/deploy-fixture-imperative-production.yml',
         'main',
         credentialInputs
       );
@@ -2858,13 +2873,13 @@ describe('ci-deploy.service', () => {
       expect(trigger).not.toHaveBeenCalled();
     });
   });
-  it.each(['railway', "fixture-hosting"].flatMap(provider => [
+  it.each(['fixture-imperative', "fixture-hosting"].flatMap(provider => [
     { provider, order: ['production', 'staging'] },
     { provider, order: ['staging', 'production'] },
   ]))('isolates $provider migration secrets applied in $order order', async ({ provider, order }) => {
     const { project, envRepo, environmentId } = seedProjectWithSpec();
     seedVerifiedConnections();
-    if (provider !== 'railway') {
+    if (provider !== 'fixture-imperative') {
       const ci = providerRegistry.getMetadata(provider)!.orchestration!.ci!;
       const credentials = Object.fromEntries(Object.values(ci.secretCredentialKeys ?? {}).map(key => [key, 'test-credential']));
       const connection = new ConnectionRepository().create({provider, credentialsEncrypted: getSecretStore().encryptObject(credentials)});
@@ -2881,7 +2896,7 @@ describe('ci-deploy.service', () => {
         providerScope: {projectId: 'provider-project', region: 'us-central1'},
         services: {web: {serviceId: `provider-${name}-web`}} });
       new ComponentRepository().create({environmentId: id, type: 'postgres', bindings: {
-        provider: 'railway', connectionUrl: `postgresql://app:fixture@${name}.example.test:5432/app`,
+        provider: 'fixture-imperative', connectionUrl: `postgresql://app:fixture@${name}.example.test:5432/app`,
       }});
     }
     new SpecStore().replace(project, { ...new SpecStore().get(project)!.spec, environments: { production: envSpec, staging: envSpec }});

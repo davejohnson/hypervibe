@@ -1,4 +1,5 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, beforeAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { registerImperativeFixtureProvider, unregisterImperativeFixtureProvider } from '../../test/imperative-fixture-provider.js';
 import { expectActionableConnectionSetup, parseToolEnvelope } from './tool-result.js';
 import { mkdtempSync, rmSync } from 'fs';
 import { tmpdir } from 'os';
@@ -25,7 +26,6 @@ import * as awsEngine from '../../application/infrastructure-engine-aws.js';
 import { BatchGetBuildsCommand, BatchGetProjectsCommand, CodeBuildClient } from '@aws-sdk/client-codebuild';
 import { CloudWatchLogsClient, FilterLogEventsCommand } from '@aws-sdk/client-cloudwatch-logs';
 import { CloudRunAdapter } from '../../adapters/providers/gcp/cloudrun.adapter.js';
-import '../../adapters/providers/railway/railway.adapter.js';
 import {
   registerSendGridPluginForTest,
   unregisterSendGridPluginForTest,
@@ -35,6 +35,9 @@ import {
   unregisterStripePluginForTest,
   type StripePluginModule,
 } from '../../test/stripe-plugin-fixture.js';
+
+beforeAll(() => { registerImperativeFixtureProvider('fixture-imperative'); });
+afterAll(() => { unregisterImperativeFixtureProvider('fixture-imperative'); });
 
 let tempDir: string;
 let stripePlugin: StripePluginModule;
@@ -212,7 +215,7 @@ describe('hv_logs', () => {
   });
 
   it('reads the exact AWS image build before its first workload is created', async () => {
-    const project = new ProjectRepository().create({ name: 'build-test', defaultPlatform: 'railway', gitRemoteUrl: 'https://github.com/example/build-test' });
+    const project = new ProjectRepository().create({ name: 'build-test', defaultPlatform: 'fixture-imperative', gitRemoteUrl: 'https://github.com/example/build-test' });
     const region = 'us-west-2';
     const accountId = '111122223333';
     const prefix = 'hv-build-test-preview';
@@ -266,9 +269,9 @@ describe('hv_logs', () => {
   });
 
   it('keeps application delivery separate from a provider-confirmed receipt for the same request', async () => {
-    const project = new ProjectRepository().create({ name: 'receipt-trace', defaultPlatform: 'railway', gitRemoteUrl: 'https://github.com/example/receipt-trace' });
+    const project = new ProjectRepository().create({ name: 'receipt-trace', defaultPlatform: 'fixture-imperative', gitRemoteUrl: 'https://github.com/example/receipt-trace' });
     new EnvironmentRepository().create({ projectId: project.id, name: 'production',
-      platformBindings: { provider: 'railway', services: { worker: { serviceId: 'worker-id' } } } });
+      platformBindings: { provider: 'fixture-imperative', services: { worker: { serviceId: 'worker-id' } } } });
     new ConnectionRepository().create({ provider: 'sendgrid', scope: 'example/receipt-trace',
       credentialsEncrypted: getSecretStore().encryptObject({ apiKey: 'synthetic-project-key' }) });
     const reference = 'b45ae515-422b-45e2-8aa5-60aaeb6f6c8f';
@@ -330,9 +333,9 @@ describe('hv_logs', () => {
   });
 
   it('follows only the supplied support reference across a retry and preserves unknown delivery', async () => {
-    const project = new ProjectRepository().create({ name: 'trace-test', defaultPlatform: 'railway' });
+    const project = new ProjectRepository().create({ name: 'trace-test', defaultPlatform: 'fixture-imperative' });
     const environment = new EnvironmentRepository().create({ projectId: project.id, name: 'production',
-      platformBindings: { provider: 'railway', services: { web: { serviceId: 'w' }, worker: { serviceId: 'j' } } } });
+      platformBindings: { provider: 'fixture-imperative', services: { web: { serviceId: 'w' }, worker: { serviceId: 'j' } } } });
     const reference = 'b45ae515-422b-45e2-8aa5-60aaeb6f6c8f';
     const other = '5ce8bb38-c7f3-4905-8501-b5aad65a2ad9';
     const readProviderLogs = vi.fn(async ({ serviceName, environment: scope }) => {
@@ -463,20 +466,20 @@ describe('hv_logs', () => {
   it('returns project-scoped hosting setup before reading provider logs', async () => {
     const project = new ProjectRepository().create({
       name: 'provider-logs-app',
-      defaultPlatform: 'railway',
+      defaultPlatform: 'fixture-imperative',
       gitRemoteUrl: 'https://github.com/davejohnson/provider-logs-app',
     });
     new EnvironmentRepository().create({
       projectId: project.id,
       name: 'staging',
-      platformBindings: { provider: 'railway', services: { web: { serviceId: 'svc-web' } } },
+      platformBindings: { provider: 'fixture-imperative', services: { web: { serviceId: 'svc-web' } } },
     });
     const t = await makeClient();
     const result = await t.call('hv_logs', { project: project.name, env: 'staging', source: 'service' });
 
     expect(result.error.code).toBe('MISSING_CONNECTION');
     expectActionableConnectionSetup(result.error.details.connectionSetup, {
-      provider: 'railway',
+      provider: 'fixture-imperative',
       project: project.name,
       scope: 'davejohnson/provider-logs-app',
     });
@@ -486,13 +489,13 @@ describe('hv_logs', () => {
   it('returns a provider error with the failed operation and network cause', async () => {
     const project = new ProjectRepository().create({
       name: 'provider-error-app',
-      defaultPlatform: 'railway',
+      defaultPlatform: 'fixture-imperative',
     });
     new EnvironmentRepository().create({
       projectId: project.id,
       name: 'staging',
       platformBindings: {
-        provider: 'railway',
+        provider: 'fixture-imperative',
         projectId: 'project-1',
         environmentId: 'environment-1',
         services: { worker: { serviceId: 'service-1' } },
@@ -524,7 +527,7 @@ describe('hv_logs', () => {
       error: {
         code: 'PROVIDER_ERROR',
         details: {
-          provider: 'railway',
+          provider: 'fixture-imperative',
           operation: 'service log read',
           message: 'fetch failed',
           cause: 'getaddrinfo ENOTFOUND backboard.railway.app',
@@ -532,7 +535,7 @@ describe('hv_logs', () => {
         },
       },
     });
-    expect(result.error.message).toContain('railway service log read failed');
+    expect(result.error.message).toContain('fixture-imperative service log read failed');
     await t.close();
   });
 
@@ -541,14 +544,14 @@ describe('hv_logs', () => {
     new EnvironmentRepository().create({
       projectId: project.id,
       name: 'staging',
-      platformBindings: { provider: 'railway', services: {} },
+      platformBindings: { provider: 'fixture-imperative', services: {} },
     });
     new SpecStore().replace(project, projectSpecSchema.parse({
       version: 1,
       project: project.name,
       environments: {
         staging: {
-          hosting: { provider: 'railway' },
+          hosting: { provider: 'fixture-imperative' },
           services: { web: { workloadKind: 'web' } },
           payments: {
             stripe: {
@@ -589,7 +592,7 @@ describe('hv_logs', () => {
     new EnvironmentRepository().create({
       projectId: project.id,
       name: 'staging',
-      platformBindings: { provider: 'railway', projectId: 'rp-1', services: {} },
+      platformBindings: { provider: 'fixture-imperative', projectId: 'rp-1', services: {} },
     });
     const t = await makeClient();
     const result = await t.call('hv_logs', { project: 'obs-empty-app', env: 'staging', source: 'service' });
@@ -612,14 +615,14 @@ describe('hv_logs', () => {
     new EnvironmentRepository().create({
       projectId: project.id,
       name: 'staging',
-      platformBindings: { provider: 'railway', services: {} },
+      platformBindings: { provider: 'fixture-imperative', services: {} },
     });
     new SpecStore().replace(project, projectSpecSchema.parse({
       version: 1,
       project: project.name,
       environments: {
         staging: {
-          hosting: { provider: 'railway' },
+          hosting: { provider: 'fixture-imperative' },
           services: { web: { workloadKind: 'web' } },
           payments: {
             stripe: {
@@ -697,13 +700,13 @@ describe('hv_logs', () => {
   it('uses limit as a build-log tail and warns instead of failing on harmless extra selectors', async () => {
     const project = new ProjectRepository().create({
       name: 'build-log-app',
-      defaultPlatform: 'railway',
+      defaultPlatform: 'fixture-imperative',
     });
     new EnvironmentRepository().create({
       projectId: project.id,
       name: 'staging',
       platformBindings: {
-        provider: 'railway',
+        provider: 'fixture-imperative',
         projectId: 'project-1',
         environmentId: 'environment-1',
         services: { web: { serviceId: 'service-1' } },
@@ -752,13 +755,13 @@ describe('hv_logs', () => {
   it('does not count a build log terminal newline as an empty tail line', async () => {
     const project = new ProjectRepository().create({
       name: 'newline-build-log-app',
-      defaultPlatform: 'railway',
+      defaultPlatform: 'fixture-imperative',
     });
     new EnvironmentRepository().create({
       projectId: project.id,
       name: 'staging',
       platformBindings: {
-        provider: 'railway',
+        provider: 'fixture-imperative',
         projectId: 'project-1',
         environmentId: 'environment-1',
         services: { web: { serviceId: 'service-1' } },
@@ -795,13 +798,13 @@ describe('hv_logs', () => {
   it('applies errorsOnly to Railway service logs and enforces the requested output limit', async () => {
     const project = new ProjectRepository().create({
       name: 'filtered-service-log-app',
-      defaultPlatform: 'railway',
+      defaultPlatform: 'fixture-imperative',
     });
     new EnvironmentRepository().create({
       projectId: project.id,
       name: 'staging',
       platformBindings: {
-        provider: 'railway',
+        provider: 'fixture-imperative',
         projectId: 'project-1',
         environmentId: 'environment-1',
         services: { web: { serviceId: 'service-1' } },
@@ -848,13 +851,13 @@ describe('hv_logs', () => {
   it('does not broaden an unknown service selector to all deployments', async () => {
     const project = new ProjectRepository().create({
       name: 'deployment-service-selector-app',
-      defaultPlatform: 'railway',
+      defaultPlatform: 'fixture-imperative',
     });
     new EnvironmentRepository().create({
       projectId: project.id,
       name: 'staging',
       platformBindings: {
-        provider: 'railway',
+        provider: 'fixture-imperative',
         projectId: 'project-1',
         environmentId: 'environment-1',
         services: { web: { serviceId: 'service-1' } },
@@ -914,7 +917,7 @@ describe('hv_health', () => {
 
   it('errors when the service has no URL binding', async () => {
     const project = new ProjectRepository().create({ name: 'health-app' });
-    new EnvironmentRepository().create({ projectId: project.id, name: 'staging', platformBindings: { provider: 'railway', services: {} } });
+    new EnvironmentRepository().create({ projectId: project.id, name: 'staging', platformBindings: { provider: 'fixture-imperative', services: {} } });
     new ServiceRepository().create({ projectId: project.id, name: 'web', buildConfig: {}, envVarSpec: {} });
     const t = await makeClient();
     const result = await t.call('hv_health', { project: 'health-app', env: 'staging', service: 'web' });
@@ -930,12 +933,12 @@ describe('hv_health', () => {
     const services = { production: 'web', storefront: 'shop' };
     for (const [name, service] of Object.entries(services)) {
       new EnvironmentRepository().create({ projectId: project.id, name, platformBindings: {
-        provider: 'railway', services: { [service]: { serviceId: 'svc-' + name, url: `https://${name}.example.com` } },
+        provider: 'fixture-imperative', services: { [service]: { serviceId: 'svc-' + name, url: `https://${name}.example.com` } },
       } });
     }
     new SpecStore().replace(project, projectSpecSchema.parse({
       version: 1, project: project.name, primaryEnvironment: 'storefront',
-      environments: Object.fromEntries(Object.entries(services).map(([name, service]) => [name, { hosting: { provider: 'railway' }, services: { [service]: {} } }])),
+      environments: Object.fromEntries(Object.entries(services).map(([name, service]) => [name, { hosting: { provider: 'fixture-imperative' }, services: { [service]: {} } }])),
     }));
     const t = await makeClient();
     try {
@@ -953,7 +956,7 @@ describe('hv_health', () => {
       projectId: project.id,
       name: 'staging',
       platformBindings: {
-        provider: 'railway',
+        provider: 'fixture-imperative',
         services: {
           web: { serviceId: 'svc-web', url: 'https://web.example.com' },
         },
@@ -964,7 +967,7 @@ describe('hv_health', () => {
       project: project.name,
       environments: {
         staging: {
-          hosting: { provider: 'railway' },
+          hosting: { provider: 'fixture-imperative' },
           services: {
             web: {
               workloadKind: 'web',
@@ -1061,14 +1064,14 @@ describe('hv_health', () => {
     vi.stubGlobal('fetch', vi.fn(async () => new Response('ok', { status: 200 })));
     const project = new ProjectRepository().create({
       name: 'cross-environment-health',
-      defaultPlatform: 'railway',
+      defaultPlatform: 'fixture-imperative',
     });
     for (const environment of ['staging', 'production']) {
       new EnvironmentRepository().create({
         projectId: project.id,
         name: environment,
         platformBindings: {
-          provider: 'railway',
+          provider: 'fixture-imperative',
           services: {
             web: {
               serviceId: `${environment}-web`,
@@ -1085,7 +1088,7 @@ describe('hv_health', () => {
       environments: Object.fromEntries(['staging', 'production'].map((environment) => [
         environment,
         {
-          hosting: { provider: 'railway' },
+          hosting: { provider: 'fixture-imperative' },
           services: {
             web: { workloadKind: 'web', public: true, healthCheckPath: '/health' },
             worker: { workloadKind: 'worker' },
@@ -1099,7 +1102,7 @@ describe('hv_health', () => {
     vi.spyOn(adapterFactory, 'getProviderAdapter').mockResolvedValue({
       success: true,
       adapter: {
-        name: 'railway',
+        name: 'fixture-imperative',
         getDeployStatus: async (_environment: unknown, serviceId: string) => ({
           status: serviceId.startsWith('production-') ? 'CRASHED' : 'deployed',
         }),
@@ -1117,8 +1120,8 @@ describe('hv_health', () => {
     expect(result.data.check.ok).toBe(true);
     expect(result.data.deploymentHealth.state).toBe('failed');
     expect(result.data.deploymentHealth.failures).toEqual([
-      { environment: 'production', provider: 'railway', service: 'web', status: 'CRASHED' },
-      { environment: 'production', provider: 'railway', service: 'worker', status: 'CRASHED' },
+      { environment: 'production', provider: 'fixture-imperative', service: 'web', status: 'CRASHED' },
+      { environment: 'production', provider: 'fixture-imperative', service: 'worker', status: 'CRASHED' },
     ]);
     expect(result.hint).toContain('production/web');
     await t.close();

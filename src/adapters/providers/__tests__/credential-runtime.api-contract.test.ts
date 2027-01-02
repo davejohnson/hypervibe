@@ -1,6 +1,5 @@
 import { CloudRunAdapter } from '../gcp/cloudrun.adapter.js';
 import { afterEach, expect, it, vi } from 'vitest';
-import { RailwayAdapter } from '../railway/railway.adapter.js';
 import type { Environment } from '../../../domain/entities/environment.entity.js';
 import type { Service } from '../../../domain/entities/service.entity.js';
 
@@ -15,7 +14,7 @@ const environment = (platformBindings: Record<string, unknown>): Environment => 
 const options = { requireCredentialUpdate: true, deferDeployment: true };
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); vi.unstubAllEnvs(); });
 
-it.each([RailwayAdapter, CloudRunAdapter])('declares selected credential effects separately from ordinary deployment (%s)', Adapter => {
+it.each([CloudRunAdapter])('declares selected credential effects separately from ordinary deployment (%s)', Adapter => {
   const adapter = new Adapter();
   expect(['deferred', 'provider-rollout']).toContain((adapter.capabilities as any).credentialUpdateActivation);
   expect(['readback', 'acknowledgement']).toContain((adapter.capabilities as any).credentialValueEvidence);

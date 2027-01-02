@@ -1,9 +1,9 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, beforeAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { registerImperativeFixtureProvider, unregisterImperativeFixtureProvider } from '../../test/imperative-fixture-provider.js';
 import { connectToolClient, setupToolDatabase } from './tool-client.js';
 import { expectActionableConnectionSetup } from './tool-result.js';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { createMcpCommandRegistrar } from '../../interfaces/mcp/adapter.js';
-import '../../adapters/providers/railway/railway.adapter.js';
 import '../../adapters/providers/gcp/cloudrun.adapter.js';
 import { ProjectRepository } from '../../adapters/db/repositories/project.repository.js';
 import { ConnectionRepository } from '../../adapters/db/repositories/connection.repository.js';
@@ -15,6 +15,9 @@ import { registerHvCiTools } from '../hv-ci.tools.js';
 import { SpecStore } from '../../domain/spec/spec.store.js';
 import { environmentDeploymentContractHash } from '../../domain/services/deployment-contract.service.js';
 import * as credentialActivation from '../../adapters/providers/github/github-credential-activation.js';
+
+beforeAll(() => { registerImperativeFixtureProvider('fixture-imperative'); });
+afterAll(() => { unregisterImperativeFixtureProvider('fixture-imperative'); });
 
 beforeEach(setupToolDatabase);
 beforeEach(() => {
@@ -29,7 +32,7 @@ afterEach(() => { vi.restoreAllMocks(); });
 function seedProject(policies?: Record<string, unknown>) {
   return new ProjectRepository().create({
     name: 'billforge',
-    defaultPlatform: 'railway',
+    defaultPlatform: 'fixture-imperative',
     gitRemoteUrl: 'https://github.com/davejohnson/billforge',
     ...(policies ? { policies } : {}),
   });
@@ -407,167 +410,82 @@ describe('hv_ci_status', () => {
     await t.close();
   });
 
-  it('diagnoses GHCR image pull permission failures from GitHub Actions logs', async () => {
+  it('diagnoses deprecated actions/github-script@v7 and delegates provider workflow log diagnostics', async () => {
     const project = seedProject();
-    vi.spyOn(GitHubAdapter.prototype, 'listWorkflowRunJobs').mockResolvedValue({
-      total_count: 1,
-      jobs: [failedDeployJob],
+    const { providerRegistry } = await import('../../domain/registry/provider.registry.js');
+    const existing = providerRegistry.get('fixture-imperative')!;
+    const diagnoseWorkflowLog = vi.fn((text: string, imageKeySetup: () => unknown) => {
+      if (!text.includes('403 Forbidden')) return [];
+      const connectionSetup = imageKeySetup();
+      return [{
+        code: 'GHCR_IMAGE_PULL_FORBIDDEN',
+        severity: 'error' as const,
+        summary: 'Registry pull was rejected with 403 Forbidden.',
+        evidence: '403 Forbidden',
+        next: connectionSetup ? ['Follow connectionSetup to add the package key.'] : ['Verify package permissions.'],
+        ...(connectionSetup ? { connectionSetup: connectionSetup as any } : {}),
+      }];
     });
-    vi.spyOn(GitHubAdapter.prototype, 'getWorkflowJobLogs').mockResolvedValue([
-      'Run docker buildx imagetools inspect "ghcr.io/***/apreskeys.com:dde84d02" >/dev/null',
-      'ERROR: unexpected status from HEAD request to https://ghcr.io/v2/***/apreskeys.com/manifests/dde84d02: 403 Forbidden',
-      'Error: Process completed with exit code 1.',
-    ].join('\n'));
-    const t = await makeClient();
-
-    const logs = (repo?: string) => t.call('hv_ci_status', { project: project.name, include: ['logs'], runId: 123, repo });
-    const expectNoKey = (result: Awaited<ReturnType<typeof logs>>) => {
-      expect(result.data.diagnostics[0].code).toBe('GHCR_IMAGE_PULL_FORBIDDEN');
-      expect(JSON.stringify(result)).not.toMatch(/settings\/tokens|packageReadToken/);
-    };
-    expectNoKey(await logs());
-    new SpecStore().replace(project, {
-      version: 1, project: project.name, gitRemoteUrl: project.gitRemoteUrl,
-      environments: { site: { hosting: { provider: 'railway' }, services: { web: {} },
-        deploy: { strategy: 'branch', trigger: 'ci', branch: 'main' } } },
+    providerRegistry.unregister('fixture-imperative');
+    providerRegistry.register({
+      ...existing,
+      metadata: {
+        ...existing.metadata,
+        orchestration: {
+          ...existing.metadata.orchestration,
+          ci: {
+            ...existing.metadata.orchestration!.ci!,
+            diagnoseWorkflowLog,
+          },
+        },
+      },
     });
-    const res = await logs();
+    try {
+      vi.spyOn(GitHubAdapter.prototype, 'listWorkflowRunJobs').mockResolvedValue({
+        total_count: 1,
+        jobs: [{ ...failedDeployJob, started_at: '2026-07-04T18:16:30Z', completed_at: '2026-07-04T18:17:00Z' }],
+      });
+      vi.spyOn(GitHubAdapter.prototype, 'getWorkflowJobLogs').mockResolvedValue([
+        'Node 20 is being deprecated. This workflow is running with Node 24 by default.',
+        'Run actions/github-script@v7',
+        'ERROR: unexpected status from HEAD request to https://ghcr.io/v2/***/apreskeys.com/manifests/dde84d02: 403 Forbidden',
+      ].join('\n'));
+      const t = await makeClient();
 
-    expect(res.ok).toBe(true);
-    expect(res.data.diagnostics).toContainEqual(expect.objectContaining({
-      code: 'GHCR_IMAGE_PULL_FORBIDDEN',
-      jobId: 99,
-      jobName: 'deploy',
-    }));
-    expect(res.data.diagnostics[0].summary).toContain('Railway will show no new deploy attempt');
-    expect(res.data.diagnostics[0].next).toContainEqual(expect.stringContaining(res.data.diagnostics[0].connectionSetup.recommendedSetupUrl));
-    expect(res.data.diagnostics[0].next).toContainEqual(expect.stringContaining('action="connect" role="packageReadToken"'));
-    expect(res.data.diagnostics[0].connectionSetup?.recommendedSetupUrl).toContain('https://github.com/settings/tokens/new?');
-    const link = new URL(res.data.diagnostics[0].connectionSetup.recommendedSetupUrl);
-    expect(link.searchParams.get('scopes')).toBe('read:packages');
-    expect(link.searchParams.get('description')).toBe('billforge: HYPERVIBE_GITHUB_PACKAGES_TOKEN (read:packages)');
-    expect(res.agentInstruction?.message).toContain('Never use browser automation');
-    expectNoKey(await logs('example/other'));
-    new ConnectionRepository().upsertVerifiedBatch([{ provider: 'github', scope: 'davejohnson/*',
-      credentialsEncrypted: getSecretStore().encryptObject({ apiToken: 'verified-owner' }) }]);
-    const scoped = await logs();
-    expect(scoped.data.diagnostics[0].connectionSetup.credentialExample)
-      .toBe('hv_connections project="billforge" provider="github" scope="davejohnson/*" action="connect" role="packageReadToken"');
-    await t.close();
-  });
+      new SpecStore().replace(project, {
+        version: 1, project: project.name, gitRemoteUrl: project.gitRemoteUrl,
+        environments: { site: { hosting: { provider: 'fixture-imperative' }, services: { web: {} },
+          deploy: { strategy: 'branch', trigger: 'ci', branch: 'main' } } },
+      });
+      const res = await t.call('hv_ci_status', { project: project.name, include: ['logs'], runId: 123 });
 
-  it('diagnoses old Railway deploy workflow GraphQL polling failures', async () => {
-    seedProject();
-    vi.spyOn(GitHubAdapter.prototype, 'listWorkflowRunJobs').mockResolvedValue({
-      total_count: 1,
-      jobs: [{ ...failedDeployJob, started_at: '2026-07-04T18:16:30Z', completed_at: '2026-07-04T18:17:00Z' }],
-    });
-    vi.spyOn(GitHubAdapter.prototype, 'getWorkflowJobLogs').mockResolvedValue([
-      'Node 20 is being deprecated. This workflow is running with Node 24 by default.',
-      'Run actions/github-script@v7',
-      'Error: Railway API 400: {"errors":[{"message":"Problem processing request","traceId":"7784396596033792361"}]}',
-      'at async waitForDeployment (eval at callAsyncFunction, <anonymous>:83:18)',
-    ].join('\n'));
-    const t = await makeClient();
-
-    const res = await t.call('hv_ci_status', { project: 'billforge', include: ['logs'], runId: 123 });
-
-    expect(res.ok).toBe(true);
-    expect(res.data.diagnostics).toContainEqual(expect.objectContaining({
-      code: 'GITHUB_SCRIPT_NODE20_DEPRECATED',
-      jobId: 99,
-      jobName: 'deploy',
-    }));
-    expect(res.data.diagnostics).toContainEqual(expect.objectContaining({
-      code: 'RAILWAY_DEPLOY_POLLING_GRAPHQL_400',
-      jobId: 99,
-      jobName: 'deploy',
-    }));
-    const railwayDiagnostic = res.data.diagnostics.find((entry: { code: string }) => entry.code === 'RAILWAY_DEPLOY_POLLING_GRAPHQL_400');
-    expect(railwayDiagnostic.summary).toContain('serviceInstanceDeployV2');
-    expect(railwayDiagnostic.next).toContainEqual(expect.stringContaining('hv_plan + hv_apply'));
-    await t.close();
-  });
-
-  it('diagnoses Railway missing service instances from deploy workflow logs', async () => {
-    seedProject();
-    vi.spyOn(GitHubAdapter.prototype, 'listWorkflowRunJobs').mockResolvedValue({
-      total_count: 1,
-      jobs: [{
-        id: 101,
-        run_id: 456,
-        name: 'deploy',
-        status: 'completed',
-        conclusion: 'failure',
-        started_at: '2026-07-04T18:16:30Z',
-        completed_at: '2026-07-04T18:17:00Z',
-        html_url: 'https://github.com/davejohnson/billforge/actions/runs/456/job/101',
-        steps: [],
-      }],
-    });
-    vi.spyOn(GitHubAdapter.prototype, 'getWorkflowJobLogs').mockResolvedValue([
-      '##[error]Unhandled error: Error: Railway GraphQL error during DeployServiceImage variables={"serviceId":"svc-web","environmentId":"env-staging"}: Service Instance not found',
-      '##[error]Railway service svc-web has no service instance in environment env-staging. Re-run Hypervibe hv_plan/hv_apply.',
-    ].join('\n'));
-    const t = await makeClient();
-
-    const res = await t.call('hv_ci_status', { project: 'billforge', include: ['logs'], runId: 456 });
-
-    expect(res.ok).toBe(true);
-    expect(res.data.diagnostics).toContainEqual(expect.objectContaining({
-      code: 'RAILWAY_SERVICE_INSTANCE_MISSING',
-      jobId: 101,
-      jobName: 'deploy',
-    }));
-    const diagnostic = res.data.diagnostics.find((entry: { code: string }) => entry.code === 'RAILWAY_SERVICE_INSTANCE_MISSING');
-    expect(diagnostic.summary).toContain('no service instance');
-    expect(diagnostic.next).toContainEqual(expect.stringContaining('hv_plan'));
-    await t.close();
-  });
-
-  it('does not mistake generated script text for a missing service instance', async () => {
-    seedProject();
-    vi.spyOn(GitHubAdapter.prototype, 'listWorkflowRunJobs').mockResolvedValue({
-      total_count: 1,
-      jobs: [{
-        id: 102,
-        run_id: 457,
-        name: 'deploy',
-        status: 'completed',
-        conclusion: 'failure',
-        started_at: '2026-07-04T18:16:30Z',
-        completed_at: '2026-07-04T18:17:00Z',
-        html_url: 'https://github.com/davejohnson/billforge/actions/runs/457/job/102',
-        steps: [],
-      }],
-    });
-    vi.spyOn(GitHubAdapter.prototype, 'getWorkflowJobLogs').mockResolvedValue([
-      'script: |',
-      "  throw new Error('Railway service ' + serviceId",
-      "    + ' has no service instance in environment ' + environmentId);",
-      '##[error]Unhandled error: Error: Railway API 503 during DeploymentStatus: upstream connection termination',
-    ].join('\n'));
-    const t = await makeClient();
-
-    const res = await t.call('hv_ci_status', { project: 'billforge', include: ['logs'], runId: 457 });
-
-    expect(res.ok).toBe(true);
-    expect(res.data.diagnostics).not.toContainEqual(expect.objectContaining({
-      code: 'RAILWAY_SERVICE_INSTANCE_MISSING',
-    }));
-    expect(res.data.diagnostics).toContainEqual(expect.objectContaining({
-      code: 'RAILWAY_API_TRANSIENT_FAILURE',
-      jobId: 102,
-      jobName: 'deploy',
-    }));
-    await t.close();
+      expect(res.ok).toBe(true);
+      expect(diagnoseWorkflowLog).toHaveBeenCalled();
+      expect(res.data.diagnostics).toContainEqual(expect.objectContaining({
+        code: 'GITHUB_SCRIPT_NODE20_DEPRECATED',
+        jobId: 99,
+        jobName: 'deploy',
+      }));
+      expect(res.data.diagnostics).toContainEqual(expect.objectContaining({
+        code: 'GHCR_IMAGE_PULL_FORBIDDEN',
+        jobId: 99,
+        jobName: 'deploy',
+      }));
+      const ghcr = res.data.diagnostics.find((entry: { code: string }) => entry.code === 'GHCR_IMAGE_PULL_FORBIDDEN');
+      expect(ghcr.connectionSetup?.recommendedSetupUrl).toContain('https://github.com/settings/tokens/new?');
+      expect(res.agentInstruction?.message).toContain('Never use browser automation');
+      await t.close();
+    } finally {
+      providerRegistry.unregister('fixture-imperative');
+      providerRegistry.register(existing);
+    }
   });
 });
 
 describe('hv_ci_trigger', () => {
   it('uses the shared credential preparation and evidence hooks for legacy GitHub commands', async () => {
     const project = seedProject();
-    new SpecStore().replace(project, { version: 1, project: project.name, environments: { production: { hosting: { provider: 'railway' }, services: { web: {} } } } });
+    new SpecStore().replace(project, { version: 1, project: project.name, environments: { production: { hosting: { provider: 'fixture-imperative' }, services: { web: {} } } } });
     const prepared = { credential_operations: JSON.stringify({ web: { operationId: 'op', serviceId: 'service' } }) };
     const prepare = vi.spyOn(credentialActivation, 'prepareGitHubCredentialRollout').mockResolvedValue(prepared);
     const observe = vi.spyOn(credentialActivation, 'observeGitHubCredentialRollout').mockResolvedValue([{ service: 'web', operationId: 'op', deploymentIds: ['new'] }]);
@@ -630,7 +548,7 @@ describe('hv_ci_trigger', () => {
       gitRemoteUrl: project.gitRemoteUrl!,
       environments: {
         production: {
-          hosting: { provider: 'railway' },
+          hosting: { provider: 'fixture-imperative' },
           services: { web: { startCommand: 'npm start' } },
           deploy: { strategy: 'branch' as const, trigger: 'ci' as const, branch: 'main' },
         },
@@ -652,7 +570,7 @@ describe('hv_ci_trigger', () => {
     const t = await makeClient();
     const res = await t.call('hv_ci_trigger', {
       project: project.name,
-      definition: '.github/workflows/deploy-railway-production.yml',
+      definition: '.github/workflows/deploy-fixture-imperative-production.yml',
       ref: 'main',
     });
 
@@ -686,7 +604,7 @@ describe('hv_ci_trigger', () => {
       gitRemoteUrl: project.gitRemoteUrl!,
       environments: {
         production: {
-          hosting: { provider: 'railway' },
+          hosting: { provider: 'fixture-imperative' },
           services: { web: { startCommand: 'npm start' } },
           deploy: { strategy: 'branch' as const, trigger: 'ci' as const, branch: 'main' },
         },
@@ -707,7 +625,7 @@ describe('hv_ci_trigger', () => {
     // 1. Pre-gate workflow without HYPERVIBE_APPLIED_SPEC_HASH must not be falsely refused even when a hash variable exists.
     const legacyRes = await t.call('hv_ci_trigger', {
       project: project.name,
-      definition: '.github/workflows/deploy-railway-production.yml',
+      definition: '.github/workflows/deploy-fixture-imperative-production.yml',
       ref: 'release/v1',
     });
     expect(legacyRes.ok).toBe(true);
@@ -722,7 +640,7 @@ describe('hv_ci_trigger', () => {
     });
     const missingRes = await t.call('hv_ci_trigger', {
       project: project.name,
-      definition: '.github/workflows/deploy-railway-production.yml',
+      definition: '.github/workflows/deploy-fixture-imperative-production.yml',
       ref: 'main',
       inputs: { commit_sha: commitSha },
     });
@@ -746,7 +664,7 @@ describe('hv_ci_trigger', () => {
       gitRemoteUrl: project.gitRemoteUrl!,
       environments: {
         production: {
-          hosting: { provider: 'railway' },
+          hosting: { provider: 'fixture-imperative' },
           services: { web: { startCommand: 'npm start' } },
           deploy: { strategy: 'branch' as const, trigger: 'ci' as const, branch: 'main' },
         },
@@ -764,7 +682,7 @@ describe('hv_ci_trigger', () => {
     const t = await makeClient();
     const rollbackRes = await t.call('hv_ci_trigger', {
       project: project.name,
-      definition: '.github/workflows/deploy-railway-production.yml',
+      definition: '.github/workflows/deploy-fixture-imperative-production.yml',
       ref: 'main',
       inputs: { rollback: 'true', commit_sha: 'b'.repeat(40) },
     });
@@ -774,7 +692,7 @@ describe('hv_ci_trigger', () => {
     getVar.mockResolvedValue({ name: 'HYPERVIBE_APPLIED_SPEC_HASH', value: desiredHash });
     const matchRes = await t.call('hv_ci_trigger', {
       project: project.name,
-      definition: '.github/workflows/deploy-railway-production.yml',
+      definition: '.github/workflows/deploy-fixture-imperative-production.yml',
       ref: 'main',
     });
     expect(matchRes.ok).toBe(true);
@@ -783,7 +701,7 @@ describe('hv_ci_trigger', () => {
     getVar.mockRejectedValue(new Error('GitHub variable read rate limited'));
     const failOpenRes = await t.call('hv_ci_trigger', {
       project: project.name,
-      definition: '.github/workflows/deploy-railway-production.yml',
+      definition: '.github/workflows/deploy-fixture-imperative-production.yml',
       ref: 'main',
     });
     expect(failOpenRes.ok).toBe(true);

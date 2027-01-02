@@ -193,10 +193,6 @@ export async function planRecaptcha(ctx: CommandContext, target: Target, scope: 
       const pair = { siteKey: intent.before.siteKey };
       const result = await previewRecaptchaDelivery(ctx, target, source.selected, pair);
       if (result.kind === 'blocked') return { blocked: result.message };
-      if (result.kind === 'railway') {
-        const { planId, confirmActions, actions } = result;
-        return { planId, confirmActions, actions };
-      }
       if (!result.changedSlots.length) return save(ctx, target, { ...base, decision: 'matched' });
       return save(ctx, target, { ...base, decision: 'install', delivery: { pair, evidence: result.evidence } }, result.changedSlots);
     }
@@ -222,14 +218,6 @@ async function verifiedValues(source: Source, intent: GoogleKeyIntent): Promise<
   return source.google.pair(intent.before.siteKey);
 }
 
-export async function verifyRecaptchaInstallSource(ctx: CommandContext, target: Target, pair: RecaptchaValues): Promise<boolean> {
-  try {
-    const source = await access(ctx, target);
-    const fresh = await verifiedValues(source, await keyIntent(source, target));
-    return fresh.siteKey === pair.siteKey && fresh.legacySecret === pair.legacySecret;
-  } catch { return false; }
-}
-
 async function execute(ctx: CommandContext, target: Target, review: PrivateReview): Promise<ActionResult> {
   try {
     const source = await access(ctx, target);
@@ -250,7 +238,7 @@ async function execute(ctx: CommandContext, target: Target, review: PrivateRevie
       const result = await previewRecaptchaDelivery(ctx, target, slots, pair);
       if (result.kind === 'blocked') return stop(result.message);
       if (!result.changedSlots.length) return { success: true, message: 'The declared runtime secret slots already match the verified Google pair.' };
-      const next = result.kind === 'railway' ? result : save(ctx, target,
+      const next = save(ctx, target,
         { ...review, decision: 'install', delivery: { pair, evidence: result.evidence } }, result.changedSlots);
       const origin = await currentLocalReviewOrigin().catch(() => undefined);
       return { success: true, message: 'The private read completed. Open the destination plan with hv_runs and review its exact slot changes before approving the installation.',

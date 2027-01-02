@@ -11,10 +11,15 @@ import * as launch from '../../application/launch.js';
 import { preflightRepoSpecWrite } from '../../domain/spec/repo-spec-file.js';
 import { projectSpecSchema } from '../../domain/spec/spec.schema.js';
 import { runWithWorkspaceDirectories } from '../../lib/workspace-context.js';
+import {
+  registerImperativeFixtureProvider,
+  unregisterImperativeFixtureProvider,
+} from '../../test/imperative-fixture-provider.js';
 
 let temp: string;
 let root: string;
 beforeEach(() => {
+  registerImperativeFixtureProvider();
   temp = mkdtempSync(path.join(os.tmpdir(), 'hv-read-only-plan-'));
   root = path.join(temp, 'checkout');
   mkdirSync(root);
@@ -26,17 +31,18 @@ beforeEach(() => {
   vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('No provider in this fixture'));
 });
 afterEach(() => {
+  unregisterImperativeFixtureProvider();
   vi.restoreAllMocks();
   vi.unstubAllEnvs();
   SqliteAdapter.resetInstance();
   rmSync(temp, { recursive: true, force: true });
 });
 
-function fixture() {
+function fixture(provider: 'fixture-hosting' | 'cloudrun' = 'fixture-hosting') {
   const ctx = createCommandContext();
   const project = ctx.repos.projects.create({ name: 'checkout' });
   const spec = projectSpecSchema.parse({ version: 1, project: project.name, environments: {
-    staging: { hosting: { provider: 'railway' }, production: false, services: { web: { public: true } } },
+    staging: { hosting: { provider }, production: false, services: { web: { public: true } } },
   } });
   const specs = new ProjectSpecRepository();
   specs.insert(project.id, 1, spec);
@@ -59,7 +65,6 @@ function fixture() {
 const previews = [
   ['plan', 'hv_plan', { env: 'staging' }],
   ['migrate', 'hv_migrate', { from: 'staging', to: 'candidate' }],
-  ['inspectSource', 'hv_migrate', { from: 'staging', to: 'candidate', inspectSource: true }],
 ] as const;
 
 it.each(previews.flatMap(([label, command, input]) => ['settings', 'bindings'].map(change => ({ label, command, input, change }))))
@@ -69,7 +74,7 @@ it.each(previews.flatMap(([label, command, input]) => ['settings', 'bindings'].m
     f.spec.environments.staging!.services.web!.startCommand = 'npm run reviewed';
     writeFileSync(f.specPath, JSON.stringify(f.spec));
   } else writeFileSync(path.join(root, '.hypervibe/bindings.json'), JSON.stringify({
-    version: 1, project: f.spec.project, environments: { candidate: { platformBindings: { provider: 'railway', projectId: 'checkout-only' } } },
+    version: 1, project: f.spec.project, environments: { candidate: { platformBindings: { provider: 'cloudrun', projectId: 'checkout-only' } } },
   }));
   const before = f.state();
   const result = await f.run(command, input);
@@ -78,7 +83,7 @@ it.each(previews.flatMap(([label, command, input]) => ['settings', 'bindings'].m
 });
 
 it('keeps a new migration target out of the saved setup and checkout pending approval', async () => {
-  const f = fixture();
+  const f = fixture('cloudrun');
   vi.spyOn(launch, 'launchEnvironment').mockResolvedValue({ status: 'blocked', message: 'No cloud connected' });
   const before = f.state();
   const input = { from: 'staging', to: 'candidate' };
@@ -116,13 +121,15 @@ it('preflights a spec write without editing .gitignore', () => {
 });
 
 it('records a reviewed teammate checkout and continues with its setup and provider identities', async () => {
-  const spec = { version: 1, project: 'checkout', environments: { staging: {
-    production: false, hosting: { provider: 'railway' }, services: { web: { public: true } },
-  } } };
-  const bindings = { provider: 'railway', projectId: 'shared-project', environmentId: 'shared-stage' };
+  const spec = { version: 1, project: 'checkout', environments: {
+    staging: { production: false, hosting: { provider: 'fixture-hosting' }, services: { web: { public: true } } },
+    source: { production: false, hosting: { provider: 'cloudrun' }, services: { web: { public: true } } },
+  } };
+  const bindings = { provider: 'fixture-hosting', projectId: 'shared-project', environmentId: 'shared-stage' };
+  const sourceBindings = { provider: 'cloudrun', projectId: 'shared-gcp-project', environmentId: 'us-central1' };
   writeFileSync(path.join(root, '.hypervibe/spec.json'), JSON.stringify(spec));
   writeFileSync(path.join(root, '.hypervibe/bindings.json'), JSON.stringify({ version: 1, project: spec.project,
-    environments: { staging: { platformBindings: bindings } } }));
+    environments: { staging: { platformBindings: bindings }, source: { platformBindings: sourceBindings } } }));
   writeFileSync(path.join(root, 'Dockerfile'), 'FROM scratch\n');
   execFileSync('git', ['add', '.'], { cwd: root });
   execFileSync('git', ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', 'Reviewed setup'], { cwd: root });
@@ -145,11 +152,11 @@ it('records a reviewed teammate checkout and continues with its setup and provid
   const plan = await run('hv_plan', { env: 'staging', includeEnvFile: false });
   expect(plan.ok, plan.error?.message).toBe(true);
   expect(plan.data).toMatchObject({ environment: 'staging', specRevision: before.revision });
-  const preview = await run('hv_migrate', { from: 'staging', to: 'candidate' });
+  const preview = await run('hv_migrate', { from: 'source', to: 'candidate' });
   expect(preview).toMatchObject({ ok: true, data: { status: 'needs_setup_approval' } });
   expect(journal.findLatest(project.id)).toEqual(before);
   const { confirmSetup } = preview.data as { confirmSetup: string };
-  expect(await run('hv_migrate', { from: 'staging', to: 'candidate', confirmSetup }))
+  expect(await run('hv_migrate', { from: 'source', to: 'candidate', confirmSetup }))
     .toMatchObject({ ok: true, data: { status: 'setup_saved' } });
   expect(ctx.repos.environments.findByProjectAndName(project.id, 'staging')?.platformBindings).toMatchObject(bindings);
 });

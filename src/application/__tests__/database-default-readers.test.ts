@@ -32,7 +32,7 @@ describe('database defaults at committed and local spec boundaries', () => {
   });
 
   it.each([
-    ['railway', 'railway'], ['cloudrun', 'cloudsql'], ['aws', 'rds'], ['azure', 'azure-postgres'],
+    ['cloudrun', 'cloudsql'], ['aws', 'rds'], ['azure', 'azure-postgres'],
   ])('interprets the same %s database declaration in every parser', (host, expected) => {
     const raw = JSON.stringify(document(host));
     root = mkdtempSync(join(tmpdir(), 'hv-database-default-'));
@@ -58,21 +58,21 @@ describe('database defaults at committed and local spec boundaries', () => {
   });
 
   it('preserves an explicitly selected database and its settings', () => {
-    const input = document('cloudrun', { provider: 'railway', engine: 'postgres' });
+    const input = document('cloudrun', { provider: 'rds', engine: 'postgres' });
     expect(projectSpecSchema.parse(input).environments.production.database).toMatchObject(input.environments.production.database!);
     expect(inspect(JSON.stringify(input)).environments[0].declaredProviders)
-      .toContainEqual({ capability: 'database', provider: 'railway' });
+      .toContainEqual({ capability: 'database', provider: 'rds' });
   });
 
   it('leaves an environment without a database declaration alone', () => {
-    const input = document('railway');
+    const input = document('cloudrun');
     delete (input.environments.production as { database?: unknown }).database;
     expect(projectSpecSchema.parse(input).environments.production.database).toBeUndefined();
     expect(inspect(JSON.stringify(input)).environments[0].features).not.toContain('database');
   });
 
   it.each([
-    ['unknown-host', undefined], ['railway', null], ['cloudrun', ''], ['aws', 1],
+    ['unknown-host', undefined], ['azure', null], ['cloudrun', ''], ['aws', 1],
   ])('rejects unresolved or invalid %s database provider %s', (host, provider) => {
     const input = document(host as string, { provider });
     expect(projectSpecSchema.safeParse(input).success).toBe(false);

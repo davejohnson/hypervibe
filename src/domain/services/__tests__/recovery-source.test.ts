@@ -7,7 +7,6 @@ import { providerRegistry } from '../../registry/provider.registry.js';
 // Reconstructed identities from the eight native models checked in
 // docs/recovery-contract.md, not claims that recovery adapters exist for all.
 const sources: RecoverySourceIdentity[] = [
-  { provider: 'railway', primaryExternalId: 'service', providerScope: { projectId: 'project', environmentId: 'production' }, resourceIdentity: { volumeId: 'volume', volumeInstanceId: 'instance' } },
   { provider: 'cloudsql', primaryExternalId: 'instance', providerScope: { projectId: 'project', region: 'us-central1' }, resourceIdentity: {} },
   { provider: 'rds', primaryExternalId: 'arn:aws:rds:us-east-1:123456789012:db:primary', providerScope: { accountId: '123456789012', region: 'us-east-1' }, resourceIdentity: {} },
   { provider: 'azure-postgres', primaryExternalId: '/subscriptions/sub/resourceGroups/group/providers/Microsoft.DBforPostgreSQL/flexibleServers/primary', providerScope: { subscriptionId: 'sub', resourceGroup: 'group' }, resourceIdentity: {} },

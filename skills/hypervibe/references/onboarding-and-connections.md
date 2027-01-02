@@ -103,10 +103,10 @@ Unknown credential-chain errors do not establish missing authentication.
 - **GitHub:** `hv_connections provider="github" action="connect"` signs in through
   the browser with a short code so the person chooses repositories (no personal
   token needed); call it again to wait for approval. Only when `connectionSetup`
-  requests a separate `read:packages` key for Railway to pull a private image,
+  requests a separate `read:packages` key for a host to pull a private image,
   share the prefilled link and run
   `hv_connections provider="github" action="connect" role="packageReadToken"`.
-- **SendGrid, Railway, Cloudflare:** `hv_connections` with
+- **SendGrid, Cloudflare:** `hv_connections` with
   `action="connect"` (once `@hypervibe/plugin-sendgrid` is installed for
   SendGrid, and with `scope="<domain>"` once `@hypervibe/plugin-cloudflare` is
   installed for Cloudflare) opens a local page
@@ -266,7 +266,7 @@ When the returned `credentialExample` uses `action="connect"`, run it: Hypervibe
 starts a local page where the person signs in or pastes the key and stores it
 encrypted. Nothing is saved in the app's `.env` and nothing goes through chat.
 Share the returned link in chat and call again when they finish. This covers GitHub,
-AWS, Azure, Cloudflare, SendGrid, Railway and the GitHub package key.
+AWS, Azure, Cloudflare, SendGrid, and the GitHub package key.
 
 Otherwise explain where the user should save the credential privately and use the returned
 `credentialExample` with its real local path. Prefer `credentialsRef` or the
@@ -283,7 +283,7 @@ Do not assume they should be invited to the provider or granted wider access.
 
 - **OpenAI & Anthropic (GitHub Actions, Cloud Run, AWS ECS, Azure Container Apps):**
   offer **keyless Workload Identity Federation (OIDC)** before asking for a static
-  API key (Railway has no workload identity and still uses static secrets).
+  API key.
 - **Gemini on Google Cloud Run (Vertex AI):** no external OIDC setup is needed.
   Declare `secrets.GEMINI_API_KEY` with `ownership: "federated"`,
   `provider: "gemini"`, and `federation: { location: "global" }` (or a region
@@ -292,7 +292,7 @@ Do not assume they should be invited to the provider or granted wider access.
   (or `hv_connections provider="cloudrun" action="prepare" vertexAiAccess="user"`),
   injects `GOOGLE_GENAI_USE_VERTEXAI=true`, `GOOGLE_CLOUD_PROJECT`, and
   `GOOGLE_CLOUD_LOCATION`, and blocks conflicting static `GEMINI_API_KEY` or
-  `GOOGLE_API_KEY` secrets. (AWS, Azure, Railway, and GitHub Actions use static
+  `GOOGLE_API_KEY` secrets. (AWS, Azure, and GitHub Actions use static
   delegated keys for Gemini.)
 
 For OpenAI and Anthropic OIDC:
@@ -422,15 +422,13 @@ same Google project can also supply access.
    the existing key in private state. Plan again to review its ownership label
    and domain changes. Continue until the plan verifies the key with no changes.
 4. Run `hv_plan scope="recaptcha-install"`. For native assessments, review
-   only the website key. A matching key needs no change. Railway can still
-   ask you to accept a matching key for its declared owner. When
+   only the website key. A matching key needs no change. When
    `legacySecretSlot` is declared, approve the private read separately. Its
    receipt confirms matching values or identifies the installation plan.
    Use `hv_apply` only for approved changes to the selected destination.
    Activate the values through the app’s normal release workflow.
 5. The private installation path uses environment-wide delegated runtime
-   slots. Railway requires an existing managed-CI environment. Google Cloud,
-   AWS and Azure require a verifiable native runtime secret store. Missing
+   slots. Google Cloud, AWS and Azure require a verifiable native runtime secret store. Missing
    access or uncertain writes block. Re-plan the private installation after
    resolving access to check which slots still differ. Keep the original
    private Hypervibe state for subsequent key updates. Removing the declaration
@@ -452,8 +450,7 @@ and [legacy secret retrieval](https://docs.cloud.google.com/recaptcha/docs/refer
 ## Cloudflare Turnstile for a website
 
 Use this flow when the app's public forms need a bot check and the environment
-runs on Google Cloud, AWS or Azure. Railway environments are not supported; use
-ordinary delegated secrets there. Cloudflare owns the widget whichever cloud
+runs on Google Cloud, AWS or Azure. Cloudflare owns the widget whichever cloud
 hosts the app. Ask which Cloudflare account and
 environment should own it if the repository does not identify them.
 
@@ -507,8 +504,7 @@ or an auth vendor) need no Hypervibe connection. Use this template:
    `"services": ["<service>", ...]` to that secret (delegated or
    Hypervibe-generated). Only those services receive it in each listed
    environment, and only they can read it from the cloud's secret store;
-   omit it to give the key to every service. Google Cloud, AWS and Azure;
-   Railway refuses it. On Google Cloud `hv_plan` stops and names one extra
+   omit it to give the key to every service (supported on Google Cloud, AWS and Azure). On Google Cloud `hv_plan` stops and names one extra
    step that needs a Google Cloud administrator sign-in
    (`hv_connections ... action="prepare" secretScopeAccess="lifecycle"`,
    preview then confirm). Read that step's result: a secret listed under
@@ -529,8 +525,7 @@ or an auth vendor) need no Hypervibe connection. Use this template:
    that the app verifies signatures.
 
 When the app needs a database, declare `database: {}` or omit `database.provider`
-from its database settings to use the hosting platform's own database (Railway
-Postgres, Cloud SQL, RDS or Azure PostgreSQL). Preserve an explicit provider choice.
+from its database settings to use the hosting platform's own database (Cloud SQL, RDS or Azure PostgreSQL). Preserve an explicit provider choice.
 Leave the database block absent when the app does not need a database.
 
 New Google Cloud environments use the app's Google project by default. AWS

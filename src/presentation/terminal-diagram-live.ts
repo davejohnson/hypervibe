@@ -114,7 +114,7 @@ export function liveOverlayFromCommands(
     }
   }
 
-  // Extract Railway / observed service endpoints if present
+  // Extract observed service endpoints if present
   const observed = asRecord(statusData?.observed);
   const observedServices = asRecord(observed?.services);
   if (observedServices) {

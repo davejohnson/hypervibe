@@ -1,20 +1,23 @@
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, beforeAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { registerImperativeFixtureProvider, unregisterImperativeFixtureProvider } from '../../../test/imperative-fixture-provider.js';
 import { SqliteAdapter } from '../../../adapters/db/sqlite.adapter.js';
 import { ConnectionRepository } from '../../../adapters/db/repositories/connection.repository.js';
 import { EnvironmentRepository } from '../../../adapters/db/repositories/environment.repository.js';
 import { ProjectRepository } from '../../../adapters/db/repositories/project.repository.js';
 import { RunRepository } from '../../../adapters/db/repositories/run.repository.js';
 import { PublicDnsClient } from '../../../adapters/dns/public-dns.client.js';
-import '../../../adapters/providers/railway/railway.adapter.js';
 import type { ObservedState } from '../../ports/observe.port.js';
 import type { IProviderAdapter } from '../../ports/provider.port.js';
 import { SpecStore } from '../../spec/spec.store.js';
 import { adapterFactory } from '../../services/adapter.factory.js';
 import * as maintenanceService from '../../services/environment-maintenance.service.js';
 import { PlanService } from '../plan.service.js';
+
+beforeAll(() => { registerImperativeFixtureProvider('fixture-imperative'); });
+afterAll(() => { unregisterImperativeFixtureProvider('fixture-imperative'); });
 
 let directory: string;
 
@@ -33,9 +36,9 @@ afterEach(() => {
 
 function pausedApplication() {
   const project = new ProjectRepository().create({
-    name: 'paused-app', defaultPlatform: 'railway', gitRemoteUrl: 'https://github.com/example/paused-app',
+    name: 'paused-app', defaultPlatform: 'fixture-imperative', gitRemoteUrl: 'https://github.com/example/paused-app',
   });
-  for (const provider of ['railway', 'cloudflare']) {
+  for (const provider of ['fixture-imperative', 'cloudflare']) {
     const connections = new ConnectionRepository();
     const connection = connections.create({ provider, credentialsEncrypted: 'unused-at-stubbed-provider-boundary' });
     connections.updateStatus(connection.id, 'verified');
@@ -43,7 +46,7 @@ function pausedApplication() {
   const spec = {
     version: 1 as const, project: project.name, gitRemoteUrl: project.gitRemoteUrl,
     environments: { production: {
-      hosting: { provider: 'railway' },
+      hosting: { provider: 'fixture-imperative' },
       domain: 'app.example.com',
       deploy: { strategy: 'branch' as const, trigger: 'native' as const, branch: 'release' },
       services: { web: { startCommand: 'npm run new-server' } },
@@ -56,7 +59,7 @@ function pausedApplication() {
   const environment = environments.create({
     projectId: project.id, name: 'production',
     platformBindings: {
-      provider: 'railway', projectId: 'provider-project', environmentId: 'provider-environment',
+      provider: 'fixture-imperative', projectId: 'provider-project', environmentId: 'provider-environment',
       services: { web: { serviceId: 'web-id' } },
       maintenance: {
         state: 'active', mode: 'application',
@@ -69,7 +72,7 @@ function pausedApplication() {
     },
   });
   const observed: ObservedState = {
-    provider: 'railway', observedAt: new Date().toISOString(), projectExists: true,
+    provider: 'fixture-imperative', observedAt: new Date().toISOString(), projectExists: true,
     projectId: 'provider-project', environmentId: 'provider-environment',
     services: [{
       name: 'web', externalId: 'web-id', workloadKind: 'web', customDomains: [],
@@ -81,7 +84,7 @@ function pausedApplication() {
     databases: [], partial: false, warnings: [],
   };
   const adapter = {
-    name: 'railway',
+    name: 'fixture-imperative',
     capabilities: { supportsObserve: true },
     observe: vi.fn(async () => structuredClone(observed)),
     isGitHubRepoAccessible: vi.fn(async () => true),

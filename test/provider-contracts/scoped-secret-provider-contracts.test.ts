@@ -1,14 +1,12 @@
 import { reviewedOperationProviders } from './operations-scope.js';
 import { describe, expect, it } from 'vitest';
 import '../../src/application/providers.js';
-import { RailwayAdapter } from '../../src/adapters/providers/railway/railway.adapter.js';
 import { CloudRunAdapter } from '../../src/adapters/providers/gcp/cloudrun.adapter.js';
 import { AwsEngineAdapter } from '../../src/adapters/providers/aws/aws-engine.adapter.js';
 import { AzureEngineAdapter } from '../../src/adapters/providers/azure/azure-engine.adapter.js';
 import type { IHostingAdapter } from '../../src/domain/ports/hosting.port.js';
 
 const legacyReviewed: Array<[string, Pick<IHostingAdapter, 'capabilities'> & Partial<Pick<IHostingAdapter, 'observe' | 'setEnvVars'>>, boolean]> = [
-  ['railway', new RailwayAdapter(), true],
   ['cloudrun', new CloudRunAdapter(), false],
 ];
 // Engine access is reviewed separately: these are not legacy IHostingAdapters.

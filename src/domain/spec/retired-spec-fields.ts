@@ -39,6 +39,7 @@ const RETIRED_BACKUP_RUNNER_FIELDS = [
   'destination',
   'runnerImage',
   'fileReferenceQueries',
+  'retireArchive',
 ] as const;
 
 export interface RetiredSpecStripResult {

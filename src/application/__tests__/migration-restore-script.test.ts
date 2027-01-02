@@ -3,7 +3,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { databaseRestoreScript, databaseTransferScript, manifestsMatch, parseTransferResult } from '../migration-transfer-gcp.js';
+import { databaseTransferScript, manifestsMatch, parseTransferResult } from '../migration-transfer-gcp.js';
 
 const manifest = { tables: { 'public.invoices': '1:42' }, totalRows: '1', version: '160000' };
 const privateDiagnostic = 'private-customer-row-value';
@@ -71,7 +71,6 @@ function executeRestore(script: string, restoreExit: number, diagnostic: string)
 
 describe.each([
   { name: 'direct database transfer', script: databaseTransferScript },
-  { name: 'private-network database restore', script: databaseRestoreScript },
 ])('$name schema-restore outcome', ({ script }) => {
   it.each([
     { diagnostic: `pg_restore: error: could not execute query: ERROR: permission denied; ${privateDiagnostic}`, label: 'schema error' },

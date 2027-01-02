@@ -80,7 +80,7 @@
         "shards": [
           {
             "id": "hosting-core",
-            "instructions": "Audit current registered hosting capabilities and the OpenTofu-managed compute lifecycle for GCP, AWS and Azure, plus retained Railway workflows. Derive the resource and capability inventory from the current provider registry and engine implementation. Cover cloud access and setup, project and service identity, deploy sources and managed CI recipes, runtime and environment wiring, maintenance, custom domains, teardown, mocked contracts, recent live evidence, and public support claims. Leave data resources and integrations to their assigned shards."
+            "instructions": "Audit current registered hosting capabilities and the OpenTofu-managed compute lifecycle for GCP, AWS and Azure. Derive the resource and capability inventory from the current provider registry and engine implementation. Cover cloud access and setup, project and service identity, deploy sources and managed CI recipes, runtime and environment wiring, maintenance, custom domains, teardown, mocked contracts, recent live evidence, and public support claims. Leave data resources and integrations to their assigned shards."
           },
           {
             "id": "hosting-edge",
@@ -88,7 +88,7 @@
           },
           {
             "id": "data-services",
-            "instructions": "Audit current registered database, cache, storage, queue, resilience, restore-drill, and data-migration capabilities and the corresponding OpenTofu-managed resources for GCP, AWS and Azure, plus retained Railway workflows. Derive the resource inventory from current provider registrations and the engine implementation. Cover private creation, scoped identity, observation, runtime wiring, data-plane behavior, retry-safe teardown, mocked contracts, recent live evidence, and public support claims."
+            "instructions": "Audit current registered database, cache, storage, queue, resilience, restore-drill, and data-migration capabilities and the corresponding OpenTofu-managed resources for GCP, AWS and Azure. Derive the resource inventory from current provider registrations and the engine implementation. Cover private creation, scoped identity, observation, runtime wiring, data-plane behavior, retry-safe teardown, mocked contracts, recent live evidence, and public support claims."
           },
           {
             "id": "integrations",
@@ -103,7 +103,6 @@
           "docs.aws.amazon.com",
           "docs.cloud.google.com",
           "docs.github.com",
-          "docs.railway.com",
           "docs.stripe.com",
           "learn.microsoft.com",
           "platform.openai.com",
