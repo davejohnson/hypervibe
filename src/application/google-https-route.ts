@@ -105,6 +105,7 @@ export async function observeGoogleHttps(context: EngineContext, selected: Desir
   const absent: FrontendObservation = { phase: 'authorize', records: [], fingerprint: 'absent', publicReady: false };
   if (hosts.length === 1 && authorizations[0] === undefined && !prepareOnly) return absent;
   const state = await engine.inspectState({ backend: gcpEngineBackend, state: context.state, auth: context.auth, configuration: { files: {}, resources: {} },
+    exactIntegerField: 'forwarding_rule_id',
     project: value => stateSchema.parse(value).values?.root_module.resources.filter(r => frontendAddress(r.address) && r.mode === 'managed')
       .map(r => ({ address: r.address, tainted: r.tainted, id: r.values.id, native: r.values.forwarding_rule_id, dns: r.values.dns_resource_record })) ?? [] });
   if (!state.ok) throw new Error(proofError);
