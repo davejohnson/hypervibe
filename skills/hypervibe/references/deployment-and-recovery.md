@@ -457,8 +457,21 @@ changes, a forwarding Worker transfer or a release. Review each option inside
 The deployment identity needs the existing frontend access plus
 `compute.securityPolicies.{create,get,update,use,delete}` and
 `compute.backendServices.setSecurityPolicy`. The permission check grants
-nothing. If access is missing, stop for a separate scoped access review.
-Keep foreign or enforced policies intact. Do not grant a broad administrator role.
+nothing. Keep foreign or enforced policies intact. If only create, update and
+delete are missing, offer a separate access review. For a Hypervibe-created
+project with preview selected, use `hv_connections action="prepare" provider="cloudrun"
+frontendAccess="armorPreview"` with the exact project and environment. Omit
+the deadline on preview. Only the saved browser continuation can apply it.
+
+This role permits the deployment account to change **any** Cloud Armor policy
+in that Google project. [Google marks the three custom permissions as testing
+and advises against production use](https://docs.cloud.google.com/iam/docs/custom-roles-permissions-support).
+Discuss this limitation before seeking approval. The [time condition](https://docs.cloud.google.com/iam/docs/configuring-temporary-access)
+expires one hour from preview. The role and expired binding remain. Verify
+permissions again in a new infrastructure plan before any firewall change.
+The existing checks also require these rights for future plans with a policy.
+If needed, renew through a fresh review after expiry, before removing the
+preview setting for rollback. Do not grant a broad administrator role.
 
 Remove the relevant option and review the inverse change to restore direct
 ingress or detach the preview. Verify recovery

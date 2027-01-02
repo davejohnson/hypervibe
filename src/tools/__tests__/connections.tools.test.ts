@@ -49,6 +49,7 @@ import { runGcpBootstrap } from '../../domain/services/gcp-bootstrap.service.js'
 import { runGcpProjectRemoval } from '../../application/gcp-project-removal.js';
 import { runAwsSetupRemoval } from '../../application/aws-setup-removal.js';
 import { runAzureSetupRemoval } from '../../application/azure-setup-removal.js';
+import * as googleLogin from '../../application/cloud-login.js';
 import * as cloudPrepare from '../../domain/services/cloud-prepare.execute.js';
 import * as gcpSetup from '../../domain/services/gcp-project-setup.service.js';
 import { GcpBootstrapClient } from '../../adapters/providers/gcp/gcp-bootstrap.client.js';
@@ -997,6 +998,62 @@ describe('hv_connections', () => {
       expect(prepare).toHaveBeenLastCalledWith(expect.objectContaining({ authorization: { mode: 'browser_approval', planId },
         recaptchaAccess: 'assessments', adminAuth: 'default', environmentProjectId: 'web-app-project' }));
     } finally { prepare.mockRestore(); await client.close(); }
+  });
+
+  it('routes temporary Cloud Armor access through the saved Google target and rejects identity overrides', async () => {
+    const project = new ProjectRepository().create({ name: 'armored', defaultPlatform: 'cloudrun' });
+    new ProjectSpecRepository().insert(project.id, 1, { version: 1, project: project.name, environments: {
+      live: { hosting: { provider: 'cloudrun', gcpProjectId: 'web-app-project' }, services: {} },
+    } });
+    const target = vi.spyOn(googleLogin, 'googleSetupOperator');
+    const prepare = vi.spyOn(cloudPrepare, 'runCloudPrepare');
+    const run = vi.spyOn(gcpSetup, 'runGcpProjectSetup');
+    const input = { project: project.name, environment: 'live', provider: 'cloudrun', action: 'prepare',
+      frontendAccess: 'armorPreview' };
+    const client = await makeClient();
+    try {
+      for (const other of [{ confirm: true }, { deployServiceAccountEmail: 'other@web-app-project.iam.gserviceaccount.com' },
+        { budgetAccess: true }, { gcpProjectId: 'other-project' }, { adminAuth: 'default' }]) {
+        expect((await client.call('hv_connections', { ...input, ...other })).ok).toBe(false);
+      }
+      expect(target).not.toHaveBeenCalled();
+      const absent = await client.call('hv_connections', input);
+      expect(absent.ok).toBe(false);
+      expect(target, absent.error?.message).toHaveBeenCalledWith(expect.anything(), project.name, 'live', 'compute.googleapis.com');
+      expect(prepare).not.toHaveBeenCalled();
+      expect(run).not.toHaveBeenCalled();
+      const planId = 'setup-16a21ebf-67bb-4363-9774-d625a84c5b13';
+      const projectId = 'web-app-project';
+      const deploy = 'hypervibe-deploy@web-app-project.iam.gserviceaccount.com';
+      const account = { projectId, email: deploy, uniqueId: '98765' };
+      const operator = { projectId, deploy, client: { getServiceAccount: async () => account },
+        identity: { project: 'projects/123', operator: 'selected', environment: 'live' },
+        setup: { projectId: project.id, gcpProjectId: projectId, authorizationPolicy: 'browser_only' },
+        declared: { googleHttpsLoadBalancer: { cloudArmorPreview: true } } };
+      target.mockResolvedValue(operator as unknown as Awaited<ReturnType<typeof googleLogin.googleSetupOperator>>);
+      run.mockResolvedValue({ success: true, mode: 'preview', planId, actions: [{
+        id: 'test-grant', type: 'create', resource: { kind: 'project', name: 'Grant', provider: 'gcp' }, verified: true, reason: 'grant',
+      }] });
+      const start = Date.now();
+      const preview = await client.call('hv_connections', input);
+      expect(preview.ok, preview.error?.message).toBe(true);
+      const retry = preview.confirmation.retryInput;
+      expect(retry).toMatchObject({ ...input, gcpSetupPlanId: planId });
+      const until = Date.parse(retry.cloudArmorExpiresAt);
+      expect(until).toBeGreaterThanOrEqual(start + 3600000);
+      expect(until).toBeLessThanOrEqual(Date.now() + 3600000);
+      expect((await client.call('hv_connections', { ...input, gcpSetupPlanId: planId })).ok).toBe(false);
+      expect((await client.call('hv_connections', { ...input, cloudArmorExpiresAt: retry.cloudArmorExpiresAt })).ok).toBe(false);
+      run.mockResolvedValueOnce({ success: true, mode: 'confirm', planId });
+      expect((await client.call('hv_connections', retry)).ok).toBe(true);
+      expect(run).toHaveBeenCalledTimes(2);
+      const first = run.mock.calls[0][0];
+      expect(run.mock.calls[1][0]).toMatchObject({ authorization: { mode: 'browser_approval', planId },
+        authenticationScope: first.authenticationScope, contribution: first.contribution });
+      account.email = 'other@web-app-project.iam.gserviceaccount.com';
+      expect((await client.call('hv_connections', retry)).ok).toBe(false);
+      expect(run).toHaveBeenCalledTimes(2);
+    } finally { await client.close(); }
   });
 
   it('uses only the selected environment and the browser decision for Google frontend permissions', async () => {

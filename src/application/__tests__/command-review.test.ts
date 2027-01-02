@@ -19,6 +19,19 @@ describe('where a saved plan can be approved', () => {
     expect(guidance.hint).not.toContain('adminAuth');
   });
 
+  it('keeps the reviewed Cloud Armor expiry with the browser plan ID', () => {
+    const id = 'setup-' + planId;
+    const expiresAt = '2027-01-01T01:00:00.000Z';
+    const input = { action: 'prepare', provider: 'cloudrun', frontendAccess: 'armorPreview' };
+    for (const decision of [pending, approved]) {
+      const result = approvalGuidance('hv_connections', id, { planId: id, expiresAt }, input, decision)!;
+      expect(result.hint).toContain(id);
+      expect(result.hint).toContain(JSON.stringify(expiresAt));
+      expect(approvalGuidance('hv_connections', id, { planId: id }, input, decision)).toBeUndefined();
+      expect(approvalGuidance('hv_connections', id, { expiresAt }, { ...input, gcpSetupPlanId: id }, decision)).toBeUndefined();
+    }
+  });
+
   it('offers chat and the review page for an ordinary plan, with the exact chat call', () => {
     const guidance = approvalGuidance('hv_plan', planId, { planId, confirmActions: ['database:postgres', 'service:old'] }, {}, pending)!;
     expect(guidance.agentInstruction.action).toBe('continue');

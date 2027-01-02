@@ -27,6 +27,7 @@ import { selectedWorkerOperator } from './project-management-state.js';
 import { prepareRecaptchaApi } from './recaptcha-api-setup.js';
 import { recaptchaConnectionScope } from './recaptcha-connection.js';
 import { commandError, commandSuccess, HvError, invalidCall, type CommandEnvelope } from './results.js';
+import { prepareArmorAccess } from './google-armor-access.js';
 import { prepareSecretScopeAccess } from './secret-scope-access.js';
 
 export interface CloudConnectionSetupInput {
@@ -44,7 +45,8 @@ export interface CloudConnectionSetupInput {
   deployServiceAccountEmail?: string;
   gcsAccess?: GcsPrepareAccess;
   memorystoreAccess?: MemorystorePrepareAccess;
-  frontendAccess?: 'lifecycle';
+  frontendAccess?: 'lifecycle' | 'armorPreview';
+  cloudArmorExpiresAt?: string;
   recaptchaAccess?: 'assessments';
   queueAccess?: QueuePrepareAccess;
   vertexAiAccess?: VertexAiPrepareAccess;
@@ -167,7 +169,7 @@ export async function executeCloudConnectionSetup(
     deployServiceAccountEmail,
     gcsAccess,
     memorystoreAccess,
-    frontendAccess,
+    frontendAccess, cloudArmorExpiresAt,
     recaptchaAccess,
     queueAccess,
     vertexAiAccess,
@@ -183,6 +185,7 @@ export async function executeCloudConnectionSetup(
     rawInput,
   } = input;
 
+  if (cloudArmorExpiresAt && frontendAccess !== 'armorPreview') return invalidCall('Use the deadline only with the saved Cloud Armor review.');
   const recaptchaApi = action === 'prepare' && provider === recaptchaProvider;
   const confirmed = isConfirmedAuthorization(authorization);
   const submittedPlanId = authorizationPlanId(authorization);
@@ -226,11 +229,23 @@ export async function executeCloudConnectionSetup(
     return commandError('VALIDATION', 'gcsAccess is supported only when preparing the shared cloudrun connection.');
   }
   if (frontendAccess && (!environment || !projectRef || suppliedOptionNames(rawInput).some(key =>
-    !['action', 'provider', 'project', 'environment', 'region', 'gcpProjectId', 'frontendAccess', 'gcpSetupPlanId'].includes(key)))) {
+    !['action', 'provider', 'project', 'environment', 'region', 'gcpProjectId', 'frontendAccess', 'cloudArmorExpiresAt', 'gcpSetupPlanId'].includes(key)))) {
     return commandError('VALIDATION', 'Select the project and environment. Use the saved deployment identity and approve HTTPS frontend access on the review page.');
   }
   if (frontendAccess && (provider !== 'cloudrun' || action !== 'prepare' || secretScopeAccess || queueAccess || vertexAiAccess || workerAccess || gcsAccess || memorystoreAccess || budgetAccess)) {
     return commandError('VALIDATION', 'Review frontendAccess by itself when preparing the Cloud Run connection for a Google HTTPS frontend.');
+  }
+  if (frontendAccess === 'armorPreview') {
+    if (gcpProjectId !== undefined || region !== undefined) return invalidCall('Use only the Google project saved for this environment.');
+    const result = await prepareArmorAccess(ctx, projectRef!, environment!, authorization, cloudArmorExpiresAt);
+    const { message, expiresAt, planId, ...access } = result;
+    if (confirmed) return commandSuccess({ ...access, expiresAt, planId }, { next: ['hv_plan'] });
+    return {
+      ...commandSuccess(result, { agentInstruction: { action: 'ask_user', message } }),
+      confirmation: { message, completeInput: true, retryInput: {
+        project: projectRef!, environment: environment!, provider, action, frontendAccess, cloudArmorExpiresAt: expiresAt, gcpSetupPlanId: planId,
+      } },
+    };
   }
   if (action === 'prepare' && memorystoreAccess && provider !== 'cloudrun') {
     return commandError('VALIDATION', 'memorystoreAccess is supported only when preparing the shared cloudrun connection.');

@@ -406,6 +406,12 @@ export class GcpBootstrapClient {
     return observeWorkerAccess(this, target, pins, this.sleep);
   }
 
+  async getProjectRole(projectId: string, roleId: string): Promise<unknown | null> {
+    this.assertProjectId(projectId);
+    if (!/^[a-zA-Z0-9_]{3,64}$/.test(roleId)) throw new Error('Invalid project role ID.');
+    return this.getNullable(`${IAM_BASE}/projects/${projectId}/roles/${roleId}`, 'project role lookup');
+  }
+
   async getProjectIamPolicy(projectId: string): Promise<GcpIamPolicy> {
     this.assertProjectId(projectId);
     const payload = await this.requestJson(
