@@ -1,6 +1,6 @@
 {
   "name": "@hypervibe/plugin-sendgrid",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Opt-in Hypervibe plugin for SendGrid domain authentication, sender identity verification, Event Webhooks, Inbound Parse, and Email Logs",
   "license": "Apache-2.0",
   "repository": {

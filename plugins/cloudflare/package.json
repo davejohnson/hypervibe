@@ -1,6 +1,6 @@
 {
   "name": "@hypervibe/plugin-cloudflare",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Opt-in Hypervibe plugin for Cloudflare DNS observation, Registrar, Turnstile, Email Routing, Single Redirects, and Worker edge maintenance",
   "license": "Apache-2.0",
   "repository": {
