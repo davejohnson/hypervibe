@@ -53,8 +53,7 @@ export function addGoogleHttpsLoadBalancer(configuration: EngineConfiguration, e
     { priority: 2147483647, action: 'allow', match: [{ versioned_expr: 'SRC_IPS_V1', config: [{ src_ip_ranges: ['*'] }] }] },
   ] }, 'https', cloudArmorPreview);
   add('google_compute_backend_service', { protocol: 'HTTP', load_balancing_scheme: 'EXTERNAL_MANAGED',
-    ...(cloudArmorPreview && { security_policy: reference('google_compute_security_policy', 'self_link'),
-      log_config: [{ enable: true, sample_rate: 1 }] }),
+    ...(cloudArmorPreview && { security_policy: reference('google_compute_security_policy', 'self_link') }),
     backend: [{ group: reference('google_compute_region_network_endpoint_group') }] });
   add('google_compute_url_map', { default_service: reference('google_compute_backend_service') });
   add('google_compute_target_https_proxy', { url_map: reference('google_compute_url_map'),

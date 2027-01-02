@@ -210,6 +210,8 @@ export async function observeGoogleHttps(context: EngineContext, selected: Desir
     throw new Error('The existing Google firewall policy is outside this review. Preserve it and verify ownership.');
   }
   if (selected.cloudArmorPreview || policy) {
+    // Older saved previews also enabled full request logging. Require a new review before applying one.
+    stamp.push('armor:preserve-logging');
     await google.requireArmorAccess();
     const current = await google.read('securityPolicies');
     if (current !== undefined) {
