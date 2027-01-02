@@ -4,7 +4,7 @@ const certificateCollections = ['dnsAuthorizations', 'certificates', 'certificat
 const computeCollections = ['backendServices', 'urlMaps', 'targetHttpsProxies', 'addresses', 'forwardingRules'] as const;
 const redirectCollections = ['urlMaps', 'targetHttpProxies', 'forwardingRules'] as const;
 type RedirectResource = typeof redirectCollections[number];
-type FrontendResource = typeof certificateCollections[number] | typeof computeCollections[number] | 'certificateMapEntries' | 'networkEndpointGroups';
+type FrontendResource = typeof certificateCollections[number] | typeof computeCollections[number] | 'certificateMapEntries' | 'networkEndpointGroups' | 'securityPolicies';
 
 /** Reads the fixed Google resource graph for one global HTTPS endpoint. */
 export class GoogleHttpsFrontendReader {
@@ -22,6 +22,19 @@ export class GoogleHttpsFrontendReader {
     const number = await this.projectNumber;
     if (!number) throw new Error('Google Cloud Resource Manager could not verify the project number for ' + this.project + '. Preserve the current DNS. Check project access and retry the preview.');
     return project === number;
+  }
+
+  async requireArmorAccess(): Promise<void> {
+    const permissions = ['compute.securityPolicies.create', 'compute.securityPolicies.get', 'compute.securityPolicies.update',
+      'compute.securityPolicies.use', 'compute.securityPolicies.delete', 'compute.backendServices.setSecurityPolicy'];
+    const response = await fetch('https://cloudresourcemanager.googleapis.com/v3/projects/' + this.project + ':testIamPermissions', {
+      method: 'POST', headers: { Authorization: 'Bearer ' + this.accessToken, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ permissions }), redirect: 'error', signal: AbortSignal.timeout(12_000),
+    });
+    if (!response.ok) throw new Error('Cannot verify Cloud Armor permissions. Check the deployment account before planning.');
+    const granted = (await response.json() as { permissions?: unknown }).permissions;
+    const missing = permissions.filter(p => !Array.isArray(granted) || !granted.includes(p));
+    if (missing.length) throw new Error('Review the deployment account’s Cloud Armor access in ' + this.project + '. Missing ' + missing.join(', ') + '.');
   }
 
   async read(resource: FrontendResource, name = this.name): Promise<unknown> {

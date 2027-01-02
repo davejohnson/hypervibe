@@ -1230,6 +1230,49 @@ describe('GCP release post-deploy health checks for private and IAP-protected Cl
     connections.updateStatus(pinned.id, 'verified');
   }
 
+  it('probes only the bound public hostname for restricted ingress and refuses a different service receipt', async () => {
+    const f = fixture('owner/app');
+    const env = f.spec.environments.staging!;
+    env.services.web!.healthCheckPath = '/health';
+    env.googleHttpsLoadBalancer = { hostname: 'app.example.com', service: 'web', loadBalancerOnly: true,
+      dns: { provider: 'cloudflare', zone: { id: 'zone', accountId: 'account', name: 'example.com' } } };
+    const target = f.ctx.repos.environments.findByProjectAndName(f.project.id, 'staging')!;
+    const bind = (service: string) => f.ctx.repos.environments.updatePlatformBindings(target.id, { engine: { kind: 'opentofu',
+      httpsFrontend: { service, hostname: 'app.example.com', proofName: '_acme-challenge_abc.app.example.com' } } });
+    const image = 'us-central1-docker.pkg.dev/demo-project/hypervibe/staging-web@sha256:' + 'b'.repeat(64);
+    f.uploadBuild.mockResolvedValue({ success: true, imageUri: image });
+    const previous = f.fetch.getMockImplementation()!;
+    const requests: string[] = [];
+    let updated = false;
+    f.fetch.mockImplementation(async (url: string | URL, init?: RequestInit) => {
+      const to = String(url);
+      if (to.includes('/services/web-staging')) {
+        if (init?.method === 'PATCH') {
+          updated = true;
+          return Response.json({ name: 'projects/demo-project/locations/us-central1/operations/op-1', done: true });
+        }
+        return Response.json({ name: 'projects/demo-project/locations/us-central1/services/web-staging',
+          uid: webUid, etag: 'service-etag', uri: 'https://web.a.run.app',
+          labels: { 'managed-by': 'hypervibe', 'hv-service': 'web' },
+          template: { containers: [{ image: updated ? image : image.replace(/b{64}$/, '0'.repeat(64)) }] },
+          terminalCondition: { state: 'CONDITION_SUCCEEDED' }, latestReadyRevision: 'r2', latestCreatedRevision: 'r2' });
+      }
+      if (to.endsWith('/health')) {
+        requests.push(to);
+        expect(new Headers(init?.headers).has('authorization')).toBe(false);
+        return new Response('healthy');
+      }
+      return previous(to, init);
+    });
+    bind('another-service');
+    expect(await f.release()).toHaveProperty('blocked');
+    expect(f.uploadBuild).not.toHaveBeenCalled();
+    expect(updated).toBe(false);
+    bind('web');
+    expect(await f.release()).toMatchObject({ results: [{ status: 'released', health: { status: 200 } }] });
+    expect(requests).toEqual(['https://app.example.com/health']);
+  });
+
   it('does not mint a Cloud Run service-audience OIDC token for gcpIap services and accepts IAP 302 without failing', async () => {
     const f = fixture('owner/app');
     registerPinnedGcpConnection();

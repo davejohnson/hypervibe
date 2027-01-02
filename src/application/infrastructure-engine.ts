@@ -27,7 +27,7 @@ import { classifyWakerReadError, type WakerReadFailure } from './waker-read-erro
 import { checkHmacCreateAccess, publishNewHmacKey, retireStorageHmacKey } from '../adapters/providers/gcp/gcp-hmac-key.js';
 import { releaseRepository, repositorySourceArchive } from './repository-source.js';
 import { canonicalJsonSha256 } from '../lib/canonical-json.js';
-import { CLOUD_RUN_REDIRECT, cloudRunHealthHeaders, cloudRunHealthProbe, healthCheckFailed, strictHealthCheck } from '../domain/services/release-health.js';
+import { CLOUD_RUN_REDIRECT, cloudRunHealthHeaders, cloudRunHealthProbe, googleHealthOrigin, healthCheckFailed, strictHealthCheck } from '../domain/services/release-health.js';
 import { EnvironmentRepository } from '../adapters/db/repositories/environment.repository.js';
 import { releaseWorkloadChanges, retainedReleaseIdentities, unknownReleaseIdentity, releaseAddress, type GcpReleaseIdentity } from './gcp-release-identities.js';
 import type { OpenTofuEngine } from '../adapters/engine/opentofu/engine.js';
@@ -1867,7 +1867,8 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
       owner: recoverySource.owner } } : {}),
     secrets: containers, retiredSecrets,
     environmentId: context.environment.id,
-    ...(selectedFrontend ? { httpsLoadBalancer: { hostname: selectedFrontend.hostname, service: selectedFrontend.service, externalHostnames: selectedFrontend.externalHostnames, redirectHttp: selectedFrontend.redirectHttp, phase: googleHttps.observed?.phase ?? 'authorize' } }
+    ...(selectedFrontend ? { httpsLoadBalancer: { hostname: selectedFrontend.hostname, service: selectedFrontend.service, externalHostnames: selectedFrontend.externalHostnames, redirectHttp: selectedFrontend.redirectHttp,
+      loadBalancerOnly: selectedFrontend.loadBalancerOnly, cloudArmorPreview: selectedFrontend.cloudArmorPreview, phase: googleHttps.observed?.phase ?? 'authorize' } }
       : engineBinding.httpsFrontend ? { retiredHttpsLoadBalancer: engineBinding.httpsFrontend.hostname, retiredExternalHostnames: engineBinding.httpsFrontend.externalHostnames } : {}),
     ...input,
     retiredServices: boundServices.filter((name) => !environmentSpec!.services[name]),
@@ -2067,6 +2068,16 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
   const domainBefore = [...new Map([...domainPlans.values()].flatMap(plan => plan.before).map(action => [action.id, action])).values()];
   const serviceActions = planned.actions.map(action => {
     const id = action.resource.name;
+    if (action.id.startsWith('google-armor-preview:') && action.type !== 'noop') {
+      return { ...action, requiresConfirm: true, reason: action.type === 'destroy'
+        ? 'Remove the preview firewall and its request logging. No blocking rules are being removed.'
+        : 'Preview SQL injection and cross-site scripting checks. Requests still pass. Google logs requests, which can include URLs and client addresses.' };
+    }
+    if (action.diff?.some(change => change.field === 'google_cloud_run_v2_service.ingress')) {
+      return { ...action, requiresConfirm: true, reason: selectedFrontend?.loadBalancerOnly && action.id === 'service:' + selectedFrontend.service
+        ? 'Allow public traffic through Google load balancing and keep internal traffic. Direct internet requests to the Cloud Run address will fail.'
+        : 'Review the change to who can reach this service, including direct access to its Cloud Run address.' };
+    }
     const original = replacementIdentities.get(id);
     if (action.id === 'secret-container:' + id && original) {
       return { ...action, reason: `Switch to workload identity and permanently delete ${id} and all its versions from Google Secret Manager. This does not revoke the key at its issuer.`,
@@ -2209,7 +2220,7 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
   const forgetFrontend: PlanAction[] = !selectedFrontend && engineBinding.httpsFrontend ? [{
     id: 'google-https-forget:' + engineBinding.httpsFrontend.hostname, type: 'update', verified: true, requiresConfirm: true,
     resource: { kind: 'domain', provider: 'gcp', name: engineBinding.httpsFrontend.hostname },
-    dependsOn: serviceActions.filter(action => ['google-https:', 'google-http-redirect:'].some(prefix => action.id === prefix + engineBinding.httpsFrontend!.hostname)).map(action => action.id),
+    dependsOn: serviceActions.filter(action => ['google-https:', 'google-http-redirect:', 'google-armor-preview:'].some(prefix => action.id === prefix + engineBinding.httpsFrontend!.hostname)).map(action => action.id),
     reason: 'Confirm Google has removed the complete HTTPS frontend and release its local ownership receipt.',
     metadata: { operation: 'gcpHttpsForget', gcpProjectId: context.gcpProjectId },
   }] : [];
@@ -2852,17 +2863,20 @@ export async function applyGcpInfrastructureEngine(ctx: CommandContext, params: 
       }
       const conflict = claimTarget();
       if (conflict) return stop(conflict);
-      const frontendMembers = members.filter(member => member.id.startsWith('google-https:') || member.id.startsWith('google-http-redirect:'));
-      if (frontendMembers.length) {
-        const envSpec = params.spec.environments[environmentName]!;
-        const desired = envSpec.googleHttpsLoadBalancer;
+      const envSpec = params.spec.environments[environmentName]!;
+      const desired = envSpec.googleHttpsLoadBalancer;
+      const frontendMembers = members.filter(member => ['google-https:', 'google-http-redirect:', 'google-armor-preview:']
+        .some(prefix => member.id.startsWith(prefix)));
+      const restrict = desired?.loadBalancerOnly && members.some(member => member.id === 'service:' + desired.service);
+      if (frontendMembers.length || restrict) {
         const current = ctx.repos.environments.findById(context.environment.id) ?? context.environment;
         const saved = (current.platformBindings.engine as EngineBinding | undefined) ?? {};
         const hostname = desired?.hostname ?? saved.httpsFrontend?.hostname;
         if (!hostname || frontendMembers.some(member => {
           const redirect = member.id.startsWith('google-http-redirect:');
-          const expected = (redirect ? 'google-http-redirect:' : 'google-https:') + hostname;
-          const selected = redirect ? desired?.redirectHttp === true : Boolean(desired);
+          const armor = member.id.startsWith('google-armor-preview:');
+          const expected = (armor ? 'google-armor-preview:' : redirect ? 'google-http-redirect:' : 'google-https:') + hostname;
+          const selected = armor ? desired?.cloudArmorPreview === true : redirect ? desired?.redirectHttp === true : Boolean(desired);
           return member.id !== expected || member.requiresConfirm !== true || (member.type === 'destroy') === selected;
         })) return stop('The saved Google HTTPS frontend and current intent differ.');
         const preparation = ctx.repos.projects.findById(params.project.id) ?? params.project;
@@ -3202,6 +3216,10 @@ export async function releaseGcpEngineServices(ctx: CommandContext, params: Engi
   const context = await resolveEngineContext(ctx, params.project, spec, environmentName);
   if ('blocked' in context) return { blocked: context.blocked };
   const engineBinding = () => (ctx.repos.environments.findById(context.environment.id)!.platformBindings.engine ?? {}) as EngineBinding;
+  const route = environmentSpec?.googleHttpsLoadBalancer;
+  if (route?.loadBalancerOnly && googleHealthOrigin(route, context.environment, route.service) === null) {
+    return { blocked: 'Verify the Google HTTPS route before running the release command.' };
+  }
   const previous = engineBinding().cutoverRelease;
   const saved = params.cutoverReleaseId && previous?.id === params.cutoverReleaseId ? previous : undefined;
   const serviceNames = params.services?.length ? params.services : Object.keys(environmentSpec!.services);
@@ -3411,7 +3429,7 @@ export async function releaseGcpEngineServices(ctx: CommandContext, params: Engi
       if (resume && (!verifiedRun || !isDeepStrictEqual(binding.releaseRun, verifiedRun))) {
         return { success: false, status: 'blocked', message: 'The release command changed. No service was switched.' };
       }
-      const result = await releaseOne(context, workload, environmentSpec!.services[name]!,
+      const result = await releaseOne(context, workload, environmentSpec!,
         verifiedRun ? { success: true, imageUri: verifiedRun.image } : await buildImage(name), !!cutover || !!verifiedRun,
         reviewed.get(`${workload.kind}/${workload.resource}`)!);
       if (verifiedRun && result.status === 'released') {
@@ -3661,18 +3679,22 @@ export async function reconcileCutoverReleaseCommand(context: EngineContext): Pr
 
 async function releaseOne(
   context: EngineContext, workload: { name: string; resource: string; kind: WorkloadKind },
-  serviceSpec: EnvironmentSpec['services'][string], build: Awaited<ReturnType<typeof buildServiceImage>>, cutover: boolean, reviewed: Record<string, any>,
+  env: EnvironmentSpec, build: Awaited<ReturnType<typeof buildServiceImage>>, cutover: boolean, reviewed: Record<string, any>,
 ): Promise<EngineReleaseResult> {
   const { name, kind, resource } = workload;
+  const serviceSpec = env.services[name]!;
   if (!build.success) return { service: name, status: 'failed', message: build.error, ...(build.logsUrl ? { buildLogsUrl: build.logsUrl } : {}) };
-  const released = await releaseGcpImage(context, name, serviceSpec, resource, kind, build.imageUri,
+  const released = await releaseGcpImage(context, name, env, resource, kind, build.imageUri,
     { start: { startCommand: serviceSpec.startCommand }, cutover, reviewed });
   return { ...released, ...(build.logsUrl ? { buildLogsUrl: build.logsUrl } : {}) };
 }
 
-async function releaseGcpImage(context: EngineContext, name: string, serviceSpec: EnvironmentSpec['services'][string],
+async function releaseGcpImage(context: EngineContext, name: string, env: EnvironmentSpec,
   resource: string, kind: WorkloadKind, imageUri: string,
   options: { start?: { startCommand: string | undefined }; cutover?: boolean; reviewed?: Record<string, any> }): Promise<EngineReleaseResult> {
+  const serviceSpec = env.services[name]!;
+  const googleOrigin = googleHealthOrigin(env.googleHttpsLoadBalancer, context.environment, name);
+  if (googleOrigin === null) return { service: name, status: 'failed', message: 'Verify the saved Google HTTPS route before releasing this service.' };
   // Scheduled jobs keep their command. Rollback also preserves the serving service or worker command.
   const releaseOptions = kind === 'jobs' && serviceSpec.cronPaused === true
     ? { keepSchedulePaused: true }
@@ -3684,21 +3706,22 @@ async function releaseGcpImage(context: EngineContext, name: string, serviceSpec
   const result: EngineReleaseResult = { service: name, imageUri, ...released };
   if (released.status === 'released' && kind === 'services' && serviceSpec.workloadKind !== 'worker') {
     const { path, strict, oidc } = cloudRunHealthProbe(serviceSpec);
-    if (!released.url) {
+    const origin = googleOrigin ?? released.url;
+    if (!origin) {
       if (!strict) return result;
       return { ...result, status: 'unknown', message: 'Cloud Run did not provide a service URL to verify the declared health check.' };
     }
     let headers;
     if (oidc) {
       try {
-        headers = await cloudRunHealthHeaders(context.adapter, released.url);
+        headers = await cloudRunHealthHeaders(context.adapter, origin);
       } catch {
         return { ...result, status: 'failed', health: { status: 0, path },
           message: `The new release is ready, but Google authentication failed for the private health check at ${path}.` };
       }
     }
     try {
-      const response = await fetchWithRetry(new URL(path, released.url), {
+      const response = await fetchWithRetry(new URL(path, origin), {
         redirect: 'manual',
         headers,
         signal: AbortSignal.timeout(30_000),
@@ -3739,7 +3762,7 @@ export async function prepareGcpRollback(ctx: CommandContext, params: EngineRoll
   }
   return { release: async w => {
     const { resource, kind } = bound.get(w.name)!;
-    const result = await releaseGcpImage(context, w.name, spec.environments[environmentName]!.services[w.name]!, resource, kind, w.image, { reviewed: reviewed.get(w.name)! });
+    const result = await releaseGcpImage(context, w.name, spec.environments[environmentName]!, resource, kind, w.image, { reviewed: reviewed.get(w.name)! });
     if (result.status !== 'released' || kind !== 'services') return result;
     const active = await cloudRunGet(token, context.gcpProjectId, context.region, resource, kind);
     if (active.state !== 'present' || active.value.name !== w.resource || active.value.uid !== reviewed.get(w.name)!.uid

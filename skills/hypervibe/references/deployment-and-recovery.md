@@ -452,6 +452,42 @@ gone. The generated configuration and synthetic provider stages are exercised in
 CI. Live provisioning and production traffic require verification in the target
 account.
 
+### Restrict the public entry point and preview firewall matches
+
+First verify that the existing Google HTTPS route serves every declared name.
+Keep the DNS records direct during this review. Move health checks, callbacks
+and workers off the native service URL first. Do not combine this with DNS
+changes, a forwarding Worker transfer or a release. Review each option inside
+`googleHttpsLoadBalancer` separately.
+
+- `loadBalancerOnly: true` requires manual releases, a health path and a public
+  web service without native aliases. Public requests must use Google load
+  balancing. Internal Google traffic can still reach Cloud Run. The invoker
+  permission stays in place. This does not require Cloudflare or prevent
+  requests sent straight to Google's load balancer. Check every HTTPS name
+  and confirm the direct service URL refuses external traffic. Release and
+  rollback probes use the recorded primary name.
+- `cloudArmorPreview: true` attaches two sensitivity-one preview rules for
+  SQL injection and cross-site scripting. The default rule allows requests.
+  There is no blocking or rate limit. The backend logs requests at full
+  sampling. URLs and client addresses may be recorded. Review log access,
+  retention and sensitive query parameters before approval. Policy, request
+  and logging charges are additional. Check preview matches in Google logs.
+  Do not treat a successful plan or missing matches as proof of enforcement.
+
+The deployment identity needs the existing frontend access plus
+`compute.securityPolicies.{create,get,update,use,delete}` and
+`compute.backendServices.setSecurityPolicy`. The permission check grants
+nothing. If access is missing, stop for a separate scoped access review.
+Keep foreign or enforced policies intact. Do not grant a broad administrator role.
+
+Remove the relevant option and review the inverse change to restore direct
+ingress or detach the preview and remove its request logging. Verify recovery
+before reverting callers to native URLs. Remove the preview while the route
+is still live, before retiring DNS. [Cloud Run ingress](https://docs.cloud.google.com/run/docs/securing/ingress),
+[Cloud Armor rules](https://docs.cloud.google.com/armor/docs/waf-rules) and
+[request logging](https://docs.cloud.google.com/armor/docs/request-logging).
+
 ## Monitor an environment with native cloud alarms
 
 Include native monitoring in the regular setup of Cloud Run, AWS ECS and

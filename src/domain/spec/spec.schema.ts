@@ -1964,6 +1964,8 @@ export const environmentSpecSchema = z.preprocess((environment) => withDefaultDa
   /** Optional dedicated Google HTTPS frontend. Creating it needs a separate reviewed engine apply. */
   googleHttpsLoadBalancer: z.object({
     hostname: dnsHostnameSchema, service: z.string().min(1), dns: dnsSpecSchema, redirectHttp: z.boolean().optional(),
+    loadBalancerOnly: z.literal(true).optional(),
+    cloudArmorPreview: z.literal(true).optional(),
     externalHostnames: z.array(dnsHostnameSchema).min(1).max(4).transform(names => names.sort()).optional(),
   }).strict().optional(),
   domains: z.array(z.object({ domain: dnsHostnameSchema, service: z.string().trim().min(1).optional(), dns: dnsSpecSchema.optional() }).strict()).optional(),
@@ -2815,6 +2817,13 @@ export const currentProjectSpecSchema = projectSpecFieldsSchema.superRefine((spe
           message: 'Each external hostname must be unique and have no other route in this project.' });
       }
       const web = environment.services[service];
+      const { loadBalancerOnly, cloudArmorPreview } = environment.googleHttpsLoadBalancer;
+      if ((loadBalancerOnly || cloudArmorPreview) && (web?.public === false || environment.edgeDomain
+        || environment.domain || environment.domains?.some(alias => alias.service === service)
+        || (loadBalancerOnly && (!web?.healthCheckPath || environment.deploy?.strategy === 'branch')))) {
+        ctx.addIssue({ code: 'custom', path: ['environments', environmentName, 'googleHttpsLoadBalancer'],
+          message: 'Use a public service with only its Google HTTPS route. Restricting direct access also requires a health path and manual releases.' });
+      }
       const conflict = Object.entries(spec.environments).some(([name, other]) =>
         (name !== environmentName && (other.domain === hostname || other.domains?.some(alias => alias.domain === hostname)
           || other.edgeDomain?.hostname === hostname || other.googleHttpsLoadBalancer?.hostname === hostname))

@@ -16,13 +16,14 @@ export function frontendHosts(environmentId: string, hostname: string, externalH
 /** The frontend is independent of serving DNS. DNS authorization permits certificate issuance while the previous route serves. */
 export function addGoogleHttpsLoadBalancer(configuration: EngineConfiguration, environmentId: string, project: string,
   region: string, hostname: string, serviceKey?: string, phase: 'authorize' | 'certificate' | 'serve' = 'authorize', redirectHttp = false,
-  externalHostnames: string[] = []) {
+  externalHostnames: string[] = [], cloudArmorPreview = false) {
   const hosts = frontendHosts(environmentId, hostname, externalHostnames);
   const name = googleFrontendName(environmentId, hostname);
   const reference = (type: string, field = 'id') => '${' + type + '.https.' + field + '}';
   const resource: Record<string, Record<string, object>> = {};
   const add = (type: string, fields: object, slot = 'https', enabled = true) => {
-    const actionId = (slot === 'http_redirect' ? 'google-http-redirect:' : 'google-https:') + hostname;
+    const actionId = (type === 'google_compute_security_policy' ? 'google-armor-preview:'
+      : slot === 'http_redirect' ? 'google-http-redirect:' : 'google-https:') + hostname;
     configuration.resources[type + '.' + slot] = { actionId, kind: 'domain', name: hosts.map(h => h.domain).join(', '), billable: true, requiresConfirm: true };
     if (serviceKey && enabled) (resource[type] ??= {})[slot] = { project, name: slot === 'http_redirect' ? name + '-http' : name, ...fields };
   };
@@ -43,7 +44,17 @@ export function addGoogleHttpsLoadBalancer(configuration: EngineConfiguration, e
     hostname: host.domain, certificates: [reference('google_certificate_manager_certificate')] }, host.slot);
   add('google_compute_region_network_endpoint_group', { region, network_endpoint_type: 'SERVERLESS',
     cloud_run: [{ service: '${google_cloud_run_v2_service.' + serviceKey + '.name}' }] });
+  // Keep the address mapped on opt-out so detach and deletion receive separate approval.
+  add('google_compute_security_policy', { type: 'CLOUD_ARMOR', rule: [
+    ...['sqli', 'xss'].map((id, index) => ({
+      priority: 1000 + index, action: 'deny(403)', preview: true,
+      match: [{ expr: [{ expression: `evaluatePreconfiguredWaf('${id}-v422-stable', {'sensitivity': 1})` }] }],
+    })),
+    { priority: 2147483647, action: 'allow', match: [{ versioned_expr: 'SRC_IPS_V1', config: [{ src_ip_ranges: ['*'] }] }] },
+  ] }, 'https', cloudArmorPreview);
   add('google_compute_backend_service', { protocol: 'HTTP', load_balancing_scheme: 'EXTERNAL_MANAGED',
+    ...(cloudArmorPreview && { security_policy: reference('google_compute_security_policy', 'self_link'),
+      log_config: [{ enable: true, sample_rate: 1 }] }),
     backend: [{ group: reference('google_compute_region_network_endpoint_group') }] });
   add('google_compute_url_map', { default_service: reference('google_compute_backend_service') });
   add('google_compute_target_https_proxy', { url_map: reference('google_compute_url_map'),

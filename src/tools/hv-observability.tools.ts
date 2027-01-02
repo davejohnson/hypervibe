@@ -42,7 +42,7 @@ import type { EnvironmentSpec, ProjectSpec } from '../domain/spec/spec.schema.js
 import { ignoredOptionWarnings } from '../application/command-options.js';
 import { readEnvironmentBuildLogs } from '../application/environment-build-logs.js';
 import { boundHostingServices } from '../domain/services/hosting-env.service.js';
-import { CLOUD_RUN_REDIRECT, supportsPrivateCloudRunOidcProbe } from '../domain/services/release-health.js';
+import { CLOUD_RUN_REDIRECT, googleHealthOrigin, supportsPrivateCloudRunOidcProbe } from '../domain/services/release-health.js';
 
 function resolveEnvOrThrow(ctx: CommandContext, projectRef: string | undefined, envName: string | undefined, source: string) {
   const project = ctx.resolveProjectOrThrow({ project: projectRef, readOnly: 'existing', bindings: { env: envName, cloudPlacement: source === 'build' } });
@@ -431,7 +431,8 @@ export function registerHvObservabilityTools(commands: CommandRegistrar, ctx: Co
         const declaredDomain = !publicEndpointOnly && desiredService?.workloadKind === 'web'
           ? environmentSpec?.domain
           : undefined;
-        const resolved = resolveServiceBaseUrl(environment, resolvedName, declaredDomain);
+        const googleOrigin = googleHealthOrigin(environmentSpec?.googleHttpsLoadBalancer, environment, resolvedName);
+        const resolved = googleOrigin === undefined ? resolveServiceBaseUrl(environment, resolvedName, declaredDomain) : googleOrigin;
         if (!resolved && (desiredService?.workloadKind ?? storedService?.buildConfig.workloadKind ?? 'web') === 'web') {
           throw new HvError('NOT_FOUND', `Service "${resolvedName}" has no URL binding in ${environment.name}.`, {
             hint: 'Deploy it first with hv_apply or hv_deploy.',
