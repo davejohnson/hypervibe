@@ -281,8 +281,10 @@ it('preserves the existing route until opting into a scoped ingress change and p
   const preview = build({ cloudArmorPreview: true });
   expect(preview.web).toEqual(previous.web);
   expect(preview.route.google_compute_global_forwarding_rule).toEqual(previous.route.google_compute_global_forwarding_rule);
-  expect(preview.route.google_compute_backend_service?.https).toMatchObject({
-    security_policy: '${google_compute_security_policy.https.self_link}', log_config: [{ enable: true, sample_rate: 1 }],
+  // The policy attachment must be the entire change to this backend. Logging belongs to its existing owner.
+  expect(preview.route.google_compute_backend_service?.https).toEqual({
+    ...z.record(z.string(), z.unknown()).parse(previous.route.google_compute_backend_service?.https),
+    security_policy: '${google_compute_security_policy.https.self_link}',
   });
   expect(preview.resources['google_compute_security_policy.https']).toMatchObject({ requiresConfirm: true, actionId: 'google-armor-preview:' + hostname });
   expect(preview.route.google_compute_security_policy?.https).toMatchObject({ type: 'CLOUD_ARMOR', rule: [
@@ -325,12 +327,16 @@ it('refuses to detach an unowned backend policy, including a matching name witho
 it('checks permissions and saved ownership and invalidates a reviewed policy after a provider change', async () => {
   const { desired, fixture, observe, state, link, project, short } = graph();
   try {
+    Object.assign(fixture, { authorize: true, certificate: true, forward: true });
+    // A pre-upgrade preview used the ordinary route fingerprint even when it would enable full request logging.
+    const previous = await observe();
     desired.cloudArmorPreview = true;
-    Object.assign(fixture, { authorize: true, certificate: true, forward: true, missingPermission: true });
+    fixture.missingPermission = true;
     await expect(observe()).rejects.toThrow(/compute.securityPolicies.create/);
     fixture.missingPermission = false;
     const before = await observe();
     expect(before.publicReady).toBe(true);
+    expect(before.fingerprint).not.toBe(previous.fingerprint);
     fixture.policy = link('global/securityPolicies');
     state.values.root_module.resources.push({
       mode: 'managed', address: 'google_compute_security_policy.https',

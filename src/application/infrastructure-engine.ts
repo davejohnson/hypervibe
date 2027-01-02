@@ -2070,8 +2070,8 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
     const id = action.resource.name;
     if (action.id.startsWith('google-armor-preview:') && action.type !== 'noop') {
       return { ...action, requiresConfirm: true, reason: action.type === 'destroy'
-        ? 'Remove the preview firewall and its request logging. No blocking rules are being removed.'
-        : 'Preview SQL injection and cross-site scripting checks. Requests still pass. Google logs requests, which can include URLs and client addresses.' };
+        ? 'Remove the preview rules. Request logging stays unchanged.'
+        : 'Count potential SQL injection and cross-site scripting matches in Cloud Monitoring. Requests still pass. Request logging stays unchanged.' };
     }
     if (action.diff?.some(change => change.field === 'google_cloud_run_v2_service.ingress')) {
       return { ...action, requiresConfirm: true, reason: selectedFrontend?.loadBalancerOnly && action.id === 'service:' + selectedFrontend.service
@@ -2897,7 +2897,7 @@ export async function applyGcpInfrastructureEngine(ctx: CommandContext, params: 
             return !addresses?.length || !addresses.every(a => hosts.some(h => h.address === a));
           }))) return stop('Only certificate verification can be prepared for a private service.');
           const observation = await observeGoogleHttps(currentContext, desired, web?.healthCheckPath ?? '/', engine, undefined, staged, prepareOnly);
-          if (reviewed.frontend?.phase !== observation.phase || reviewed.frontend.fingerprint !== observation.fingerprint) return stop('The Google certificate or listener changed after review. Prepare a fresh plan.');
+          if (reviewed.frontend?.phase !== observation.phase || reviewed.frontend.fingerprint !== observation.fingerprint) return stop('The Google HTTPS route or its security settings changed after review. Prepare a fresh plan.');
           if (!prepareOnly) await verifyFrontendPrerequisites(desired, observation, staged);
           const proofName = observation.records.find(r => r.purpose === 'verification')?.name ?? saved.httpsFrontend?.proofName;
           ctx.repos.environments.updatePlatformBindings(current.id, { engine: { ...saved, httpsFrontend: {

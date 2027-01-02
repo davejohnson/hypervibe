@@ -441,11 +441,18 @@ changes, a forwarding Worker transfer or a release. Review each option inside
   rollback probes use the recorded primary name.
 - `cloudArmorPreview: true` attaches two sensitivity-one preview rules for
   SQL injection and cross-site scripting. The default rule allows requests.
-  There is no blocking or rate limit. The backend logs requests at full
-  sampling. URLs and client addresses may be recorded. Review log access,
-  retention and sensitive query parameters before approval. Policy, request
-  and logging charges are additional. Check preview matches in Google logs.
-  Do not treat a successful plan or missing matches as proof of enforcement.
+  There is no blocking or rate limit. Request logging stays unchanged.
+  Review [Cloud Armor metrics](https://docs.cloud.google.com/armor/docs/monitoring)
+  in Cloud Monitoring. Select the policy, backend and review window. Compare
+  Previewed Requests with total Requests. Preview matches are already included
+  in the total. Report missing data separately from zero matches. These counts
+  do not show which individual requests matched. Policy, rule and request
+  charges are additional.
+
+  Discard earlier preview plans that would enable full logging. If an older
+  preview already enabled logging, it stays on even after removing the policy.
+  Review that setting separately. Request URLs may include sign-in codes or
+  private links. Never copy them into a report.
 
 The deployment identity needs the existing frontend access plus
 `compute.securityPolicies.{create,get,update,use,delete}` and
@@ -454,7 +461,7 @@ nothing. If access is missing, stop for a separate scoped access review.
 Keep foreign or enforced policies intact. Do not grant a broad administrator role.
 
 Remove the relevant option and review the inverse change to restore direct
-ingress or detach the preview and remove its request logging. Verify recovery
+ingress or detach the preview. Verify recovery
 before reverting callers to native URLs. Remove the preview while the route
 is still live, before retiring DNS. [Cloud Run ingress](https://docs.cloud.google.com/run/docs/securing/ingress),
 [Cloud Armor rules](https://docs.cloud.google.com/armor/docs/waf-rules) and
