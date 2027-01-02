@@ -1,3 +1,14 @@
+import type { EnvironmentSpec } from '../spec/spec.schema.js';
+import type { Environment } from '../entities/environment.entity.js';
+
+/** Undefined keeps native probes. Null means the restricted route lacks a matching ownership receipt. */
+export function googleHealthOrigin(frontend: EnvironmentSpec['googleHttpsLoadBalancer'], environment: Environment, service: string) {
+  if (!frontend?.loadBalancerOnly || frontend.service !== service) return undefined;
+  const saved = (environment.platformBindings.engine as { httpsFrontend?: { service?: string; hostname?: string; proofName?: string } } | undefined)?.httpsFrontend;
+  return saved?.service === service && saved.hostname === frontend.hostname && saved.proofName
+    ? 'https://' + frontend.hostname : null;
+}
+
 /**
  * Default for clouds where private endpoints are checked without credentials.
  *

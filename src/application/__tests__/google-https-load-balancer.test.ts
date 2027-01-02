@@ -171,17 +171,24 @@ function graph(external: string[] = []) {
   const cname = { name: '_acme-challenge_a123.' + hostname + '.', type: 'CNAME', data: 'proof.authorize.certificatemanager.goog.' };
   const ctx = { gcpProjectId: project, region: 'us-central1', environment: { id: 'env-id', name: 'staging', platformBindings: { services: { web: { serviceId: 'web-staging' } } } },
     adapter: { engineAccessToken: async () => 'fake-token' }, auth: {}, state: {} } as unknown as EngineContext;
-  const state = { values: { root_module: { resources: [
+  const resources: Array<{ mode: string; address: string; values: Record<string, unknown> }> = [
     { mode: 'managed', address: 'google_certificate_manager_dns_authorization.https', values: { id: authId, dns_resource_record: [cname] } },
     ...extras.map(h => ({ mode: 'managed', address: 'google_certificate_manager_dns_authorization.https_' + h.id.slice(-24),
       values: { id: prefix + 'dnsAuthorizations/' + h.id, dns_resource_record: [h.record] } })),
     { mode: 'managed', address: 'google_compute_global_forwarding_rule.https', values: { id: 'projects/' + project + '/global/forwardingRules/' + short, forwarding_rule_id: '123' } },
-  ] } }, format_version: '1.0' };
+  ];
+  const state = { values: { root_module: { resources } }, format_version: '1.0' };
   const engine = { inspectState: async (input: { project: (value: unknown) => unknown }) => ({ ok: true, present: true, value: input.project(state) }) } as Pick<OpenTofuEngine, 'inspectState'>;
-  const fixture = { forwardId: '123', redirectId: '456', wrongMap: false, wrongRedirect: false, moved: false, unknown: false, cname: false, broken: false,
+  const fixture = { policy: undefined as string | undefined, missingPermission: false, enforcing: false, policyVersion: 'v1', forwardId: '123', redirectId: '456', wrongMap: false, wrongRedirect: false, moved: false, unknown: false, cname: false, broken: false,
     projectStatus: 200, authorize: false, certificate: false, forward: false, backend: 'web-staging', ipv6: false, redirect: false, redirectHost: hostname, referenceProject: project };
   const read = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
     const url = new URL(String(input));
+    if (url.href === 'https://cloudresourcemanager.googleapis.com/v3/projects/demo-project:testIamPermissions') {
+      expect(init?.method).toBe('POST');
+      const { permissions } = JSON.parse(String(init?.body)) as { permissions: string[] };
+      expect(permissions).toContain('compute.backendServices.setSecurityPolicy');
+      return Response.json({ permissions: fixture.missingPermission ? permissions.slice(1) : permissions });
+    }
     expect(init?.method ?? 'GET').toBe('GET');
     const json = (body: unknown) => Response.json(body);
     const extra = extras.find(h => url.pathname.endsWith('/' + h.id));
@@ -209,7 +216,11 @@ function graph(external: string[] = []) {
     if (url.pathname.includes('/forwardingRules/')) return !fixture.forward ? new Response(null, { status: 404 }) : json({ id: fixture.forwardId, IPAddress: '192.0.2.1', IPProtocol: 'TCP', portRange: '443-443', target: link('global/targetHttpsProxies') });
     if (url.pathname.includes('/targetHttpsProxies/')) return json({ urlMap: link('global/urlMaps'), certificateMap: '//certificatemanager.googleapis.com/' + prefix + 'certificateMaps/' + short });
     if (url.pathname.includes('/urlMaps/')) return json({ defaultService: link('global/backendServices') });
-    if (url.pathname.includes('/backendServices/')) return json({ loadBalancingScheme: 'EXTERNAL_MANAGED', backends: [{ group: link('regions/us-central1/networkEndpointGroups') }] });
+    if (url.pathname.includes('/securityPolicies/')) return fixture.policy ? json({
+      selfLink: fixture.policy, fingerprint: fixture.policyVersion, type: 'CLOUD_ARMOR',
+      rules: [{ priority: 1000, action: 'deny(403)', preview: !fixture.enforcing }, { priority: 2147483647, action: 'allow' }],
+    }) : new Response(null, { status: 404 });
+    if (url.pathname.includes('/backendServices/')) return json({ securityPolicy: fixture.policy, loadBalancingScheme: 'EXTERNAL_MANAGED', backends: [{ group: link('regions/us-central1/networkEndpointGroups') }] });
     if (url.pathname.includes('/networkEndpointGroups/')) return json({ networkEndpointType: 'SERVERLESS', cloudRun: { service: fixture.backend } });
     if (url.pathname.includes('/certificateMapEntries/')) {
       expect(url.pathname).toContain('/certificateMaps/' + short + '/');
@@ -234,6 +245,109 @@ function graph(external: string[] = []) {
   const observe = () => observeGoogleHttps(ctx, desired, '/health', engine, probe);
   return { observe, fixture, ctx, state, engine, desired, probe, projectNumber, link, project, short };
 }
+
+it('preserves the existing route until opting into a scoped ingress change and preview rules', () => {
+  const base = spec(30);
+  if (!base.success) throw base.error;
+  const env = base.data.environments.staging!;
+  env.services.second = { ...env.services.web! };
+  env.services.web!.healthCheckPath = '/health';
+  const build = (settings: object, phase: 'serve' | 'authorize' = 'serve') => {
+    const selected = projectSpecSchema.parse({ ...base.data, environments: { staging: { ...env,
+      googleHttpsLoadBalancer: { ...env.googleHttpsLoadBalancer, ...settings } } } });
+    const input = buildEngineInput(selected, 'staging', { resourceNameFor: name => name, gcpProjectId: 'demo-project',
+      region: 'us-central1', runtimeServiceAccountEmail: 'web@demo-project.iam.gserviceaccount.com' });
+    const config = buildCloudRunConfiguration({ ...input, environmentId: 'ENV1',
+      httpsLoadBalancer: { ...selected.environments.staging!.googleHttpsLoadBalancer!, phase } });
+    const read = (key: string) => z.object({ resource: z.record(z.string(), z.record(z.string(), z.unknown())) })
+      .parse(config.files[key + '.tf.json']).resource;
+    return { web: read('cloudrun').google_cloud_run_v2_service, route: read('https-load-balancer'), resources: config.resources };
+  };
+  const previous = build({});
+  expect(previous.web?.web).toMatchObject({ ingress: 'INGRESS_TRAFFIC_ALL' });
+  expect(previous.route.google_compute_security_policy).toBeUndefined();
+  // Backend emitted by 340ecc12 for this route. An unchanged upgrade must not touch the attachment or logging.
+  expect(previous.route.google_compute_backend_service).toEqual({ https: {
+    project: 'demo-project', name: 'hv-https-6b03bc17ee4698235c465e45', protocol: 'HTTP',
+    load_balancing_scheme: 'EXTERNAL_MANAGED', backend: [{ group: '${google_compute_region_network_endpoint_group.https.id}' }],
+  } });
+  expect(previous.resources['google_compute_security_policy.https']?.requiresConfirm).toBe(true);
+  expect(() => build({ cloudArmorPreview: 'enforce' })).toThrow();
+  expect(() => build({ loadBalancerOnly: true }, 'authorize')).toThrow();
+  const ingress = build({ loadBalancerOnly: true });
+  expect(ingress.web?.web).toMatchObject({ ingress: 'INGRESS_TRAFFIC_INTERNAL_LOAD_BALANCER' });
+  expect(ingress.web?.second).toEqual(previous.web?.second);
+  expect(ingress.route).toEqual(previous.route);
+  const preview = build({ cloudArmorPreview: true });
+  expect(preview.web).toEqual(previous.web);
+  expect(preview.route.google_compute_global_forwarding_rule).toEqual(previous.route.google_compute_global_forwarding_rule);
+  expect(preview.route.google_compute_backend_service?.https).toMatchObject({
+    security_policy: '${google_compute_security_policy.https.self_link}', log_config: [{ enable: true, sample_rate: 1 }],
+  });
+  expect(preview.resources['google_compute_security_policy.https']).toMatchObject({ requiresConfirm: true, actionId: 'google-armor-preview:' + hostname });
+  expect(preview.route.google_compute_security_policy?.https).toMatchObject({ type: 'CLOUD_ARMOR', rule: [
+    ...['sqli', 'xss'].map(id => ({ preview: true, action: 'deny(403)', match: [{ expr: [{ expression: expect.stringContaining(id + '-v422-stable') }] }] })),
+    { priority: 2147483647, action: 'allow', match: [{ config: [{ src_ip_ranges: ['*'] }] }] },
+  ] });
+  const restricted = build({ loadBalancerOnly: true, cloudArmorPreview: true });
+  expect(restricted.route).toEqual(preview.route);
+  expect(restricted.web).toEqual(ingress.web);
+  env.deploy = { strategy: 'branch' };
+  expect(() => build({ loadBalancerOnly: true })).toThrow();
+  env.deploy = { strategy: 'manual' };
+  env.services.web!.public = false;
+  expect(() => build({ loadBalancerOnly: true })).toThrow();
+  expect(() => build({ cloudArmorPreview: true })).toThrow();
+});
+
+it('requires every DNS name to be healthy before restricting the direct URL or enabling preview', async () => {
+  const { desired, fixture, observe } = graph(others);
+  try {
+    Object.assign(fixture, { authorize: true, certificate: true, forward: true });
+    const pending = await observe();
+    await expect(verifyFrontendPrerequisites({ ...desired, loadBalancerOnly: true }, pending)).rejects.toThrow();
+    fixture.moved = true;
+    const ready = await observe();
+    await expect(verifyFrontendPrerequisites({ ...desired, loadBalancerOnly: true }, ready)).resolves.toBeUndefined();
+    await expect(verifyFrontendPrerequisites({ ...desired, cloudArmorPreview: true }, { ...ready, publicReady: false })).rejects.toThrow();
+    await expect(verifyFrontendPrerequisites({ ...desired, loadBalancerOnly: true }, ready, 'staged.example.com')).rejects.toThrow();
+  } finally { vi.unstubAllGlobals(); }
+});
+
+it('refuses to detach an unowned backend policy, including a matching name without saved ownership', async () => {
+  const { fixture, observe, link } = graph();
+  try {
+    Object.assign(fixture, { authorize: true, certificate: true, forward: true, policy: link('global/securityPolicies') });
+    await expect(observe()).rejects.toThrow();
+  } finally { vi.unstubAllGlobals(); }
+});
+
+it('checks permissions and saved ownership and invalidates a reviewed policy after a provider change', async () => {
+  const { desired, fixture, observe, state, link, project, short } = graph();
+  try {
+    desired.cloudArmorPreview = true;
+    Object.assign(fixture, { authorize: true, certificate: true, forward: true, missingPermission: true });
+    await expect(observe()).rejects.toThrow(/compute.securityPolicies.create/);
+    fixture.missingPermission = false;
+    const before = await observe();
+    expect(before.publicReady).toBe(true);
+    fixture.policy = link('global/securityPolicies');
+    state.values.root_module.resources.push({
+      mode: 'managed', address: 'google_compute_security_policy.https',
+      values: { id: 'projects/' + project + '/global/securityPolicies/' + short },
+    });
+    const applied = await observe();
+    expect(applied.fingerprint).not.toBe(before.fingerprint);
+    fixture.policyVersion = 'v2';
+    expect((await observe()).fingerprint).not.toBe(applied.fingerprint);
+    delete desired.cloudArmorPreview;
+    fixture.enforcing = true;
+    await expect(observe()).rejects.toThrow();
+    fixture.enforcing = false;
+    fixture.policy = fixture.policy.replace(project, 'unrelated-project');
+    await expect(observe()).rejects.toThrow();
+  } finally { vi.unstubAllGlobals(); }
+});
 
 it('requires consistent public proof for all names before issuing a shared certificate', async () => {
   const { fixture, desired, observe } = graph(['client.studio.example.com', 'planner.studio.example.com']);

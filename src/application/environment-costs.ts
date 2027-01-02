@@ -203,6 +203,8 @@ export function gcpCostReview(environment: EnvironmentSpec, _name?: string) {
   if (frontend) lines.push({ item: `Dedicated Google HTTPS frontend for ${frontend.hostname}`,
     estimate: `Budget $${googleForwardingMonthlyUsd} for 730 hours of forwarding, plus requests, processing and transfer. Keeping a reserved IP after a partial setup can incur charges.`,
     fixedMonthlyUsd: googleForwardingMonthlyUsd });
+  if (frontend?.cloudArmorPreview) lines.push({ item: 'Cloud Armor preview and request logs',
+    estimate: 'Policy, rule, request and log volume charges are additional to the forwarding estimate.' });
   const customComputeServices = new Set<string>();
   const extensionCostLines: CostLine[] = [];
   for (const [name, service] of Object.entries(environment.services)) {

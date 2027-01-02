@@ -186,6 +186,7 @@ export async function observeGoogleHttps(context: EngineContext, selected: Desir
     google.read('targetHttpsProxies').then(v => z.object({ urlMap: z.string(), certificateMap: z.string() }).parse(v)),
     google.read('urlMaps').then(v => z.object({ defaultService: z.string(), hostRules: z.array(z.unknown()).default([]) }).parse(v)),
     google.read('backendServices').then(v => z.object({ loadBalancingScheme: z.literal('EXTERNAL_MANAGED'),
+      securityPolicy: z.string().optional(), edgeSecurityPolicy: z.string().optional(),
       backends: z.array(z.object({ group: z.string() })).length(1) }).parse(v)),
     google.read('networkEndpointGroups')
       .then(v => z.object({ networkEndpointType: z.literal('SERVERLESS'), cloudRun: z.object({ service: z.string(), tag: z.string().optional(), urlMask: z.string().optional() }) }).parse(v)),
@@ -201,6 +202,25 @@ export async function observeGoogleHttps(context: EngineContext, selected: Desir
     || urlMap.hostRules.length || !linked(urlMap.defaultService, 'global/backendServices') || !linked(backend.backends[0]!.group, 'regions/' + context.region + '/networkEndpointGroups')
     || neg.cloudRun.service !== serviceResourceName(context, context.environment.name, selected.service) || neg.cloudRun.tag || neg.cloudRun.urlMask) {
     throw new Error('The Google HTTPS frontend no longer points exclusively to the reviewed Cloud Run service and managed certificate. Preserve its DNS.');
+  }
+  const policy = state.value.find(r => r.address === 'google_compute_security_policy.https');
+  const policyId = 'projects/' + project + '/global/securityPolicies/' + short;
+  if (backend.edgeSecurityPolicy || (policy && (policy.tainted || policy.id !== policyId))
+    || (backend.securityPolicy && (!policy || !linked(backend.securityPolicy, 'global/securityPolicies')))) {
+    throw new Error('The existing Google firewall policy is outside this review. Preserve it and verify ownership.');
+  }
+  if (selected.cloudArmorPreview || policy) {
+    await google.requireArmorAccess();
+    const current = await google.read('securityPolicies');
+    if (current !== undefined) {
+      const live = z.object({ selfLink: z.string(), fingerprint: z.string().min(1), type: z.literal('CLOUD_ARMOR'),
+        rules: z.array(z.object({ priority: z.number(), preview: z.boolean().optional(), action: z.string() })) }).parse(current);
+      if (!policy || !linked(live.selfLink, 'global/securityPolicies')
+        || live.rules.some(r => r.priority === 2147483647 ? r.action !== 'allow' : !r.preview)) {
+        throw new Error('The Google firewall has an existing or enforced policy. Preserve its rules and review ownership.');
+      }
+      stamp.push(live.fingerprint, backend.securityPolicy ?? 'unattached');
+    } else if (backend.securityPolicy) throw new Error('The attached Google firewall policy could not be verified.');
   }
   if (selected.redirectHttp) {
     const redirect = await google.readRedirect('forwardingRules');
@@ -285,10 +305,15 @@ export async function verifyFrontendRelease(ctx: CommandContext, params: EngineP
   };
   const staged = stagedOrigin(prior.hostname, zone.zoneName);
   if ((await values(prior.hostname, 'CNAME')).includes(staged)) throw new Error('The public hostname still points to the staged load balancer address. Restore or release its traffic record before removing the frontend.');
-  if (removingDns) return;
-  if (getDnsOwnedDomain(context.environment, owner)) throw new Error('Finish the reviewed Google frontend DNS retirement before releasing its address.');
   const short = googleFrontendName(context.environment.id, prior.hostname);
   const google = new GoogleHttpsFrontendReader(context.gcpProjectId, context.region, short, await context.adapter.engineAccessToken());
+  const backend = await google.read('backendServices');
+  if (backend !== undefined) {
+    const { securityPolicy, edgeSecurityPolicy } = z.object({ securityPolicy: z.string().optional(), edgeSecurityPolicy: z.string().optional() }).parse(backend);
+    if (securityPolicy || edgeSecurityPolicy) throw new Error('Review removal of the attached firewall separately before retiring Google HTTPS or its DNS.');
+  }
+  if (removingDns) return;
+  if (getDnsOwnedDomain(context.environment, owner)) throw new Error('Finish the reviewed Google frontend DNS retirement before releasing its address.');
   const [auth, address] = await Promise.all([google.read('dnsAuthorizations'), google.read('addresses')]);
   for (const host of frontendHosts(context.environment.id, prior.hostname, prior.externalHostnames).slice(1)) {
     const raw = await google.read('dnsAuthorizations', host.name);
@@ -336,6 +361,7 @@ export async function planGoogleHttpsRoute(ctx: CommandContext, params: EnginePl
   if ('blocked' in engine) throw new Error(engine.blocked);
   const observed = selected ? await observeGoogleHttps(context, selected, env.services[selected.service]!.healthCheckPath ?? '/', engine,
     undefined, staged, env.services[selected.service]?.public === false) : undefined;
+  if (selected && observed) requirePublicRoute(selected, observed, staged);
   if (observed?.phase === 'authorize') {
     if (domain) throw new Error('The previous certificate authorization disappeared while DNS was still held. Preserve existing traffic.');
     return { observed };
@@ -352,7 +378,15 @@ export async function planGoogleHttpsRoute(ctx: CommandContext, params: EnginePl
     source: { kind: sourceKind, domain: selected?.hostname ?? domain, fingerprint: observed?.fingerprint, remove: !selected } }) }) };
 }
 
+function requirePublicRoute(selected: Desired, observed: FrontendObservation, staged?: string) {
+  if ((selected.loadBalancerOnly || selected.cloudArmorPreview) && (staged || observed.phase !== 'serve'
+    || !observed.publicReady || (selected.externalHostnames ?? []).some(h => !observed.external?.some(e => e.name === h && e.serving)))) {
+    throw new Error('Verify Google HTTPS and public health on every hostname before restricting access or previewing Cloud Armor.');
+  }
+}
+
 export async function verifyFrontendPrerequisites(selected: Desired, observed: FrontendObservation, staged?: string) {
+  requirePublicRoute(selected, observed, staged);
   if (observed.records.length === 1) {
     const proofs = [{ name: selected.hostname, proof: observed.records[0] }, ...(observed.external ?? [])];
     if (!isDeepStrictEqual(proofs.map(h => h.name), [selected.hostname, ...selected.externalHostnames ?? []])) throw new Error(proofError);
@@ -396,6 +430,7 @@ export async function checkGoogleHttpsDns(ctx: CommandContext, params: EnginePla
   const engine = await openTofuEngine();
   if ('blocked' in engine) throw new Error(engine.blocked);
   const observation = await observeGoogleHttps(context, selected, env.services[selected.service]!.healthCheckPath ?? '/', engine, undefined, loadBalancerOrigin(env, context.environment));
+  requirePublicRoute(selected, observation, loadBalancerOrigin(env, context.environment));
   if (observation.fingerprint !== source.fingerprint) throw new Error('Google’s certificate authorization or public route changed after review.');
   const proofName = observation.records.find(record => record.purpose === 'verification')?.name;
   const current = ctx.repos.environments.findById(context.environment.id);

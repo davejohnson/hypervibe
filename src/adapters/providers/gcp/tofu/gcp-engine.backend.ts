@@ -129,7 +129,7 @@ export interface GcpCloudRunServiceInput {
 }
 
 export interface GcpCloudRunEngineInput {
-  httpsLoadBalancer?: { hostname: string; service: string; phase: 'authorize' | 'certificate' | 'serve'; redirectHttp?: boolean; externalHostnames?: string[] };
+  httpsLoadBalancer?: { hostname: string; service: string; phase: 'authorize' | 'certificate' | 'serve'; redirectHttp?: boolean; externalHostnames?: string[]; loadBalancerOnly?: true; cloudArmorPreview?: true };
   retiredExternalHostnames?: string[];
   retiredHttpsLoadBalancer?: string;
   recoveryCopy?: GoogleRecoverySource;
@@ -696,7 +696,9 @@ function serviceResource(
     name: service.resourceName,
     project: input.projectId,
     location: input.region,
-    ingress: isWorker || isQueueWorker ? 'INGRESS_TRAFFIC_INTERNAL_ONLY' : 'INGRESS_TRAFFIC_ALL',
+    ingress: isWorker || isQueueWorker ? 'INGRESS_TRAFFIC_INTERNAL_ONLY'
+      : input.httpsLoadBalancer?.loadBalancerOnly && input.httpsLoadBalancer.service === service.logicalName
+        ? 'INGRESS_TRAFFIC_INTERNAL_LOAD_BALANCER' : 'INGRESS_TRAFFIC_ALL',
     ...(service.iap && { iap_enabled: true }),
     // Hypervibe's approval gate governs deletion; provider-side protection would block approved teardown.
     deletion_protection: false,
@@ -1370,11 +1372,14 @@ export function buildCloudRunConfiguration(given: GcpCloudRunEngineInput): Engin
     const frontend = input.httpsLoadBalancer;
     const service = input.services.find(candidate => candidate.logicalName === frontend?.service && candidate.workload === 'web'
       && (candidate.public || (candidate.public === false && frontend?.phase === 'authorize')));
+    if ((frontend?.loadBalancerOnly || frontend?.cloudArmorPreview) && frontend.phase !== 'serve') {
+      throw new Error('Verify the live Google HTTPS route before changing web access.');
+    }
     if (frontend && !service) throw new Error('A Google HTTPS frontend requires a public Cloud Run web service.');
     if (!input.environmentId) throw new Error('A Google HTTPS frontend requires a bound environment identity.');
     addGoogleHttpsLoadBalancer(configuration, input.environmentId, input.projectId, input.region,
       frontend?.hostname ?? input.retiredHttpsLoadBalancer!, service && engineKey(service.logicalName), frontend?.phase, frontend?.redirectHttp,
-      frontend?.externalHostnames ?? input.retiredExternalHostnames);
+      frontend?.externalHostnames ?? input.retiredExternalHostnames, frontend?.cloudArmorPreview);
   }
   addGoogleRecoveryCopy(configuration, input.recoveryCopy);
   return configuration;
