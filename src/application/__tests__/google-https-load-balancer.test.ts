@@ -3,7 +3,7 @@ import { googleFrontendName } from '../../adapters/providers/gcp/tofu/gcp-https-
 import { observeGoogleHttps, verifyFrontendPrerequisites } from '../google-https-route.js';
 import { PublicDnsClient } from '../../adapters/dns/public-dns.client.js';
 import type { EngineContext } from '../infrastructure-engine.js';
-import type { OpenTofuEngine } from '../../adapters/engine/opentofu/engine.js';
+import { exactIntegerField, type OpenTofuEngine } from '../../adapters/engine/opentofu/engine.js';
 import { expect, it, vi } from 'vitest';
 import { projectSpecSchema } from '../../domain/spec/spec.schema.js';
 import { buildEngineInput } from '../infrastructure-engine.js';
@@ -178,7 +178,7 @@ function graph(external: string[] = []) {
     { mode: 'managed', address: 'google_compute_global_forwarding_rule.https', values: { id: 'projects/' + project + '/global/forwardingRules/' + short, forwarding_rule_id: '123' } },
   ] } }, format_version: '1.0' };
   const engine = { inspectState: async (input: { project: (value: unknown) => unknown }) => ({ ok: true, present: true, value: input.project(state) }) } as Pick<OpenTofuEngine, 'inspectState'>;
-  const fixture = { wrongMap: false, wrongRedirect: false, moved: false, unknown: false, cname: false, broken: false,
+  const fixture = { forwardId: '123', redirectId: '456', wrongMap: false, wrongRedirect: false, moved: false, unknown: false, cname: false, broken: false,
     projectStatus: 200, authorize: false, certificate: false, forward: false, backend: 'web-staging', ipv6: false, redirect: false, redirectHost: hostname, referenceProject: project };
   const read = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
     const url = new URL(String(input));
@@ -197,7 +197,7 @@ function graph(external: string[] = []) {
     if (url.pathname.endsWith('-http')) {
       const redirectLink = (path: string) => link(path) + '-http';
       if (!fixture.redirect) return new Response(null, { status: 404 });
-      if (url.pathname.includes('/forwardingRules/')) return json({ id: '456', IPAddress: '192.0.2.1', IPProtocol: 'TCP', portRange: '80', target: redirectLink('global/targetHttpProxies') });
+      if (url.pathname.includes('/forwardingRules/')) return json({ id: fixture.redirectId, IPAddress: '192.0.2.1', IPProtocol: 'TCP', portRange: '80', target: redirectLink('global/targetHttpProxies') });
       if (url.pathname.includes('/targetHttpProxies/')) return json({ urlMap: redirectLink('global/urlMaps') });
       if (url.pathname.includes('/urlMaps/')) return json({
         defaultUrlRedirect: { hostRedirect: fixture.redirectHost, httpsRedirect: true, redirectResponseCode: 'PERMANENT_REDIRECT' },
@@ -206,7 +206,7 @@ function graph(external: string[] = []) {
           httpsRedirect: true, redirectResponseCode: 'PERMANENT_REDIRECT' } })),
       });
     }
-    if (url.pathname.includes('/forwardingRules/')) return !fixture.forward ? new Response(null, { status: 404 }) : json({ id: '123', IPAddress: '192.0.2.1', IPProtocol: 'TCP', portRange: '443-443', target: link('global/targetHttpsProxies') });
+    if (url.pathname.includes('/forwardingRules/')) return !fixture.forward ? new Response(null, { status: 404 }) : json({ id: fixture.forwardId, IPAddress: '192.0.2.1', IPProtocol: 'TCP', portRange: '443-443', target: link('global/targetHttpsProxies') });
     if (url.pathname.includes('/targetHttpsProxies/')) return json({ urlMap: link('global/urlMaps'), certificateMap: '//certificatemanager.googleapis.com/' + prefix + 'certificateMaps/' + short });
     if (url.pathname.includes('/urlMaps/')) return json({ defaultService: link('global/backendServices') });
     if (url.pathname.includes('/backendServices/')) return json({ loadBalancingScheme: 'EXTERNAL_MANAGED', backends: [{ group: link('regions/us-central1/networkEndpointGroups') }] });
@@ -254,6 +254,28 @@ it('requires consistent public proof for all names before issuing a shared certi
     await expect(verifyFrontendPrerequisites(desired, observation)).resolves.toBeUndefined();
     await expect(verifyFrontendPrerequisites(desired, { ...observation, external: [] })).rejects.toThrow();
   } finally { query.mockRestore(); vi.unstubAllGlobals(); }
+});
+
+it('matches unquoted Google rule IDs exactly and refuses replacements that round to the same number', async () => {
+  const { fixture, ctx, desired, probe, state, engine, project, short } = graph(others);
+  fixture.authorize = fixture.certificate = fixture.forward = fixture.redirect = true;
+  fixture.forwardId = '9007199254740993';
+  fixture.redirectId = '9007199254740997';
+  state.values.root_module.resources.push({ mode: 'managed', address: 'google_compute_global_forwarding_rule.http_redirect',
+    values: { id: 'projects/' + project + '/global/forwardingRules/' + short + '-http', forwarding_rule_id: '456' } });
+  const raw = JSON.stringify(state).replace('"forwarding_rule_id":"123"', '"forwarding_rule_id":9007199254740993')
+    .replace('"forwarding_rule_id":"456"', '"forwarding_rule_id":9007199254740997');
+  engine.inspectState = async input => ({ ok: true, present: true,
+    value: input.project(JSON.parse(raw, input.exactIntegerField ? exactIntegerField(input.exactIntegerField) : undefined)) });
+  const observe = () => observeGoogleHttps(ctx, { ...desired, redirectHttp: true }, '/health', engine, probe);
+  try {
+    expect((await observe()).httpReady).toBe(true);
+    fixture.forwardId = '9007199254740992';
+    await expect(observe()).rejects.toThrow();
+    fixture.forwardId = '9007199254740993';
+    fixture.redirectId = '9007199254740996';
+    await expect(observe()).rejects.toThrow();
+  } finally { vi.unstubAllGlobals(); }
 });
 
 it('checks each hostname and the shared address before telling an external owner where to send traffic', async () => {
