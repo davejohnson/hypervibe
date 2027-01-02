@@ -159,7 +159,7 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
       gcpSetupPlanId: z.string().min(1).optional().describe('Saved GCP setup/access plan ID to continue using its browser approval (omit confirm).'),
       deployServiceAccountEmail: z.string().optional().describe('action="prepare": deploy service account email (defaults to Cloud Run connection SA).'),
       gcsAccess: z.enum(['inspect', 'lifecycle', 's3']).optional().describe('GCP prepare: grant GCS storage.viewer ("inspect"), storage.admin + runtime objectUser ("lifecycle"), or storage.hmacKeyAdmin ("s3").'),
-      frontendAccess: z.enum(['lifecycle', 'armorPreview']).optional().describe('GCP prepare: lifecycle for HTTPS or armorPreview separately for temporary Cloud Armor policy access.'),
+      frontendAccess: z.enum(['lifecycle', 'armorPreview']).optional().describe('GCP prepare: lifecycle for HTTPS or armorPreview separately to review project-wide Compute Security Admin for one hour.'),
       cloudArmorExpiresAt: z.string().datetime().optional().describe('Only the saved Cloud Armor review supplies this fixed deadline.'),
       recaptchaAccess: z.literal('assessments').optional().describe('GCP prepare: review runtime identity access for reCAPTCHA assessments.'),
       memorystoreAccess: z.enum(['inspect', 'lifecycle']).optional().describe('GCP prepare: grant roles/redis.viewer ("inspect") or roles/redis.admin ("lifecycle").'),
