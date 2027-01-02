@@ -159,7 +159,8 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
       gcpSetupPlanId: z.string().min(1).optional().describe('Saved GCP setup/access plan ID to continue using its browser approval (omit confirm).'),
       deployServiceAccountEmail: z.string().optional().describe('action="prepare": deploy service account email (defaults to Cloud Run connection SA).'),
       gcsAccess: z.enum(['inspect', 'lifecycle', 's3']).optional().describe('GCP prepare: grant GCS storage.viewer ("inspect"), storage.admin + runtime objectUser ("lifecycle"), or storage.hmacKeyAdmin ("s3").'),
-      frontendAccess: z.literal('lifecycle').optional().describe('GCP prepare: grant Google-managed HTTPS frontend lifecycle access.'),
+      frontendAccess: z.enum(['lifecycle', 'armorPreview']).optional().describe('GCP prepare: lifecycle for HTTPS or armorPreview separately for temporary Cloud Armor policy access.'),
+      cloudArmorExpiresAt: z.string().datetime().optional().describe('Only the saved Cloud Armor review supplies this fixed deadline.'),
       recaptchaAccess: z.literal('assessments').optional().describe('GCP prepare: review runtime identity access for reCAPTCHA assessments.'),
       memorystoreAccess: z.enum(['inspect', 'lifecycle']).optional().describe('GCP prepare: grant roles/redis.viewer ("inspect") or roles/redis.admin ("lifecycle").'),
       queueAccess: z.enum(['lifecycle', 'remove']).optional().describe('GCP prepare: grant Pub/Sub queue lifecycle access or remove that exact role.'),
@@ -244,7 +245,7 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
         gcpSetupPlanId,
         deployServiceAccountEmail,
         gcsAccess,
-        memorystoreAccess, frontendAccess, recaptchaAccess,
+        memorystoreAccess, frontendAccess, cloudArmorExpiresAt, recaptchaAccess,
         queueAccess,
         vertexAiAccess,
         workerAccess, budgetAccess,
@@ -434,7 +435,7 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
           || billingAccountName !== undefined
           || deployServiceAccountEmail !== undefined
           || gcsAccess !== undefined
-          || frontendAccess !== undefined || memorystoreAccess !== undefined
+          || frontendAccess !== undefined || cloudArmorExpiresAt !== undefined || memorystoreAccess !== undefined
           || queueAccess !== undefined
           || vertexAiAccess !== undefined
           || workerAccess !== undefined || budgetAccess !== undefined
@@ -629,7 +630,7 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
       if (requestedAction === 'describe') {
         const incompatible = suppliedOptionNames({ credentials, credentialsRef, credentialsKey, credentialsMap,
           gcpProjectId, region, billingAccountName, deployServiceAccountEmail,
-          gcsAccess, memorystoreAccess, frontendAccess, queueAccess, vertexAiAccess, workerAccess, budgetAccess, secretScopeAccess, adminAuth, adminCredentialsJson,
+          gcsAccess, memorystoreAccess, frontendAccess, cloudArmorExpiresAt, queueAccess, vertexAiAccess, workerAccess, budgetAccess, secretScopeAccess, adminAuth, adminCredentialsJson,
           adminCredentialsJsonRef, adminAccessToken, adminAccessTokenRef, confirm });
         if (incompatible.length) return invalidCall(`describe does not accept: ${incompatible.join(', ')}.`);
         const requestedImageKey = provider === 'github' && selectedRoles?.includes('packageReadToken');
@@ -664,7 +665,7 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
       const prepareOnlyFields = {
         deployServiceAccountEmail,
         gcsAccess,
-        memorystoreAccess, frontendAccess,
+        memorystoreAccess, frontendAccess, cloudArmorExpiresAt,
         queueAccess,
         vertexAiAccess,
         workerAccess, budgetAccess,
@@ -718,6 +719,7 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
           gcsAccess,
           memorystoreAccess,
           frontendAccess,
+          cloudArmorExpiresAt,
           recaptchaAccess,
           queueAccess,
           vertexAiAccess,

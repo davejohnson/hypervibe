@@ -22,6 +22,7 @@ import type { EngineAuthentication, EngineConfiguration, EngineStateIdentity, In
 import { engineSegmentOf } from '../../../../domain/ports/infrastructure-engine.port.js';
 import type { PlanAction } from '../../../../domain/plan/plan.types.js';
 import { verifyProjectRenamePlan, withGcpProjectDisplayName, type ProjectRenameReview } from './project-display-name.js';
+import { armorAccess, armorContributionId, armorGrantAddress, previousArmorExpiry } from './armor-access.js';
 import { onlyPublicZoneCreate, publicZone, publicZoneState, zoneRecordAccess, type PublicZoneReview } from './public-zone.js';
 import { verifyCiTransferPlan, type CiReleaseTransfer } from '../gcp-ci-identity-adoption.js';
 import {
@@ -79,6 +80,7 @@ export interface GcpProjectSetupParams {
   dnsRecordAccess?: PublicZoneReview & { nativeId: string };
   /** Verify the exact browser grant while still holding the project setup lock. */
   verifyBrowserAccess?: () => Promise<boolean>;
+  armorReview?: { expiresAt: string; verify(previous: string | undefined, applied: boolean): Promise<void> };
   reviewAfterVerification?: boolean;
   bootstrapConnection?: PlanReport['bootstrapConnection'];
   bootstrapCapabilityAccess?: PlanReport['bootstrapCapabilityAccess'];
@@ -410,6 +412,14 @@ export async function executeGcpProjectSetup(backend: InfrastructureEngineBacken
     observeApi || params.verifyBrowserAccess || params.reviewAfterVerification)) {
     return fail('Review a public DNS zone by itself with the original Google project and browser approval.');
   }
+  const armor = params.armorReview;
+  if (!!armor !== (params.contribution.id === armorContributionId) || armor && (
+    policy !== 'browser_only' || !params.authenticationScope || params.extraContributions?.length || params.allowDestroyAddresses?.length ||
+    params.allowImportAddresses?.length || observeApi || params.verifyBrowserAccess || params.reviewAfterVerification ||
+    digest(params.allowReplaceAddresses ?? []) !== digest([armorGrantAddress]) ||
+    digest(params.contribution) !== digest(armorAccess(params.gcpProjectId, armor.expiresAt)))) {
+    return fail('Review temporary Cloud Armor access separately for the original Google project.');
+  }
   const reportScope = { ...params, provider } as const;
   const state: EngineStateIdentity = { provider, projectId: params.projectId, environmentId: params.gcpProjectId, partition: 'project-shared' };
   const paths = engineStatePaths(state, params.dataDir);
@@ -625,6 +635,8 @@ export async function executeGcpProjectSetup(backend: InfrastructureEngineBacken
       engine = new OpenTofuEngine({ binary: binary.binary, cipher: getSecretStore(), pluginCacheDir: enginePluginCacheDir(), dataDir: params.dataDir });
     }
     if (rename) saved.setupPurpose = 'google-project-rename';
+    const previousExpiry = armor ? previousArmorExpiry(params.gcpProjectId, previous) : undefined;
+    if (armor) await armor.verify(previousExpiry, false);
     const checkZone = async (after: boolean) => {
       if (!ownedZone || !zoneReview) return;
       const live = await zoneReview.observe();
@@ -752,6 +764,14 @@ export async function executeGcpProjectSetup(backend: InfrastructureEngineBacken
           const change = describeSetupChange(action, address, configuration);
           return fail(redactEngineOutput(`The plan would ${change}. This falls outside this approval because ${reason}. Review the affected project setup separately.`, params.auth.redact));
         };
+        if (armor) {
+          if (addresses.length !== 1 || !allowed.has(addresses[0]!) || action.metadata?.engineAdopt ||
+              !(action.type === 'create' || action.type === 'replace' && previousExpiry && addresses[0] === armorGrantAddress)) {
+            return outside(addresses[0], 'only a new role and a time-limited deployment grant are eligible');
+          }
+          action.reason = 'Allows the deployment account to create, change and delete any Cloud Armor policy in this project until '
+            + armor.expiresAt + '. Google is testing these permissions in custom roles. The role remains after access expires.';
+        }
         const protectedGrant = addresses.find(address => protectedAddresses.has(address));
         if (protectedGrant !== undefined) {
           const reviewed = backupAccess && protectedGrant === backupAccessAddress(backupAccess.scope.runtimeEmail);
@@ -843,6 +863,7 @@ export async function executeGcpProjectSetup(backend: InfrastructureEngineBacken
       }
     }
     if (ownedZone) await checkZone(true);
+    if (armor) await armor.verify(previousExpiry, true);
     if (params.verifyBrowserAccess) {
       if (!await params.verifyBrowserAccess()) return fail('Google did not confirm the browser access change. Check it again before continuing.');
       if (removingBrowserGrant) writeJson(manifestFile, saved.manifest);

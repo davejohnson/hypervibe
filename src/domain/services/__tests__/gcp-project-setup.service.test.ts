@@ -10,6 +10,7 @@ import { buildGcpBootstrapConfiguration, buildGcpPreparationConfiguration } from
 import { buildCiReleaseConfiguration } from '../../../adapters/providers/gcp/tofu/gcp-ci.backend.js';
 import type { EngineConfiguration } from '../../ports/infrastructure-engine.port.js';
 import { exactIntegerField, type EnginePlanResult } from '../../../adapters/engine/opentofu/engine.js';
+import { armorAccess, armorGrantAddress } from '../../../adapters/providers/gcp/tofu/armor-access.js';
 import { publicZone, zoneRecordAccess } from '../../../adapters/providers/gcp/tofu/public-zone.js';
 import { parseEnginePlan, translateEnginePlan } from '../../../adapters/engine/opentofu/plan-mapping.js';
 import { engineStatePaths, ensureEngineStateDirectories } from '../../../adapters/engine/opentofu/workspace.js';
@@ -177,6 +178,65 @@ describe('one saved project setup plan', () => {
     expect(await runGcpProjectSetup(confirm, { engine: managed })).toMatchObject({ success: true, planId });
     expect(readReviewHistory(directory).setups).toMatchObject([{ planId, status: 'applied', digest }]);
     expect(managed.apply).toHaveBeenCalledTimes(1);
+  });
+
+  it('binds temporary policy access to one verified deployment account, expiry and browser decision', async () => {
+    const base = parameters('access');
+    const project = base.gcpProjectId;
+    const expiresAt = new Date(Date.now() + 3600000).toISOString();
+    const previous = { 'prepare-https-frontend': { files: { 'project-setup.tf.json': { resource: {
+      google_project_iam_member: { frontend: { project, role: 'roles/compute.loadBalancerAdmin',
+        member: 'serviceAccount:hypervibe-deploy@example-project.iam.gserviceaccount.com', depends_on: [] } },
+    } } }, resources: { 'google_project_iam_member.frontend': { actionId: 'project-setup:google_project_iam_member:frontend',
+      kind: 'project', name: 'serviceAccount:hypervibe-deploy@example-project.iam.gserviceaccount.com roles/compute.loadBalancerAdmin' } } } };
+    const location = engineStatePaths({ provider: 'gcp', projectId: base.projectId, environmentId: project, partition: 'project-shared' }, directory);
+    ensureEngineStateDirectories(location);
+    fs.writeFileSync(path.join(location.root, 'setup-manifest.json'), JSON.stringify({ contributions: previous }));
+    const access = armorAccess(project, expiresAt);
+    const verify = vi.fn(async () => {});
+    const fake = engine();
+    const params: GcpProjectSetupParams = { ...base, contribution: access, authenticationScope: 'operator-and-deployment',
+      authorizationPolicy: 'browser_only', armorReview: { expiresAt, verify }, allowReplaceAddresses: [armorGrantAddress] };
+    const run = (overrides: Partial<GcpProjectSetupParams> = {}) => runGcpProjectSetup({ ...params, ...overrides }, {
+      engine: { ...fake, plan: input => fake.plan({ ...input, configuration: access.configuration }) },
+    });
+    expect((await run({ armorReview: undefined })).success).toBe(false);
+    expect((await run({ authorizationPolicy: 'any_confirmed' })).success).toBe(false);
+    expect((await run({ extraContributions: [base.contribution] })).success).toBe(false);
+    const changed = structuredClone(access);
+    const doc = changed.configuration.files['project-setup.tf.json'] as {
+      resource: { google_project_iam_member: { armor_preview: { condition?: unknown } } };
+    };
+    delete doc.resource.google_project_iam_member.armor_preview.condition;
+    expect((await run({ contribution: changed })).success).toBe(false);
+    expect(fake.plan).not.toHaveBeenCalled();
+    expect((await runGcpProjectSetup(params, { engine: fake })).success).toBe(false);
+    const preview = await run();
+    if (!preview.planId || !preview.htmlPath) throw new Error(preview.error);
+    const { planId } = preview;
+    const html = fs.readFileSync(preview.htmlPath, 'utf8');
+    expect(html).toContain(expiresAt);
+    expect(html).toContain('hypervibe-deploy@example-project.iam.gserviceaccount.com');
+    const plans = path.dirname(preview.htmlPath);
+    const intent = fs.readdirSync(plans).find(file => /^setup-[a-f0-9]{64}\.json$/.test(file))!;
+    const saved = JSON.parse(fs.readFileSync(path.join(plans, intent), 'utf8'));
+    expect(saved.manifest.contributions['prepare-https-frontend']).toEqual(previous['prepare-https-frontend']);
+    const digest = reviewDigest('setup', base.projectId, project, planId, saved);
+    const authorization = { mode: 'browser_approval' as const, planId };
+    expect((await run({ authorization })).success).toBe(false);
+    recordReviewApproval(directory, planId, digest, digest, () => true);
+    expect((await run({ authorization: { mode: 'explicit_confirm', planId } })).success).toBe(false);
+    expect((await run({ authorization, authenticationScope: 'different-account' })).success).toBe(false);
+    const later = new Date(Date.parse(expiresAt) + 1).toISOString();
+    expect((await run({ authorization, contribution: armorAccess(project, later), armorReview: { expiresAt: later, verify } })).success).toBe(false);
+    expect(fake.apply).not.toHaveBeenCalled();
+    verify.mockClear();
+    const result = await run({ authorization });
+    expect(result.success, result.error).toBe(true);
+    expect(verify.mock.calls).toEqual([[undefined, false], [undefined, true]]);
+    expect(fake.apply.mock.calls[0][0].approvedAddresses.sort()).toEqual(Object.keys(access.configuration.resources).sort());
+    expect((await run({ authorization })).success).toBe(false);
+    expect(fake.apply).toHaveBeenCalledTimes(1);
   });
 
   it('binds the record grant to the original zone even when the name of a replacement matches', async () => {

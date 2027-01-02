@@ -5,6 +5,8 @@ import { inspectGoogleDnsZone } from '../adapters/dns-observation/discover-zone.
 import { dnsHostnameSchema } from '../domain/spec/dns.schema.js';
 import { savedSignInName } from './saved-sign-ins.js';
 import { gcpEnvironmentBindingConflict, recordedGcpProjectId } from '../domain/services/gcp-environment-target.js';
+import { getCloudPreparation } from '../domain/services/cloud-prepare.js';
+import { getGcpProjectSetupContribution } from '../domain/services/gcp-project-setup.service.js';
 import { SpecStore } from '../domain/spec/spec.store.js';
 import type { CommandContext } from './context.js';
 import type { LocalCloudLogin } from '../adapters/providers/local-cloud-login.js';
@@ -34,6 +36,38 @@ export function googleAccessTarget(ctx: CommandContext, project: string, environ
   const conflict = gcpEnvironmentBindingConflict(selected?.platformBindings, projectId, hosting.region ?? 'us-central1');
   if (conflict) throw new HvError('VALIDATION', conflict);
   return { owner, projectId, declared, selected };
+}
+
+export async function googleSetupOperator(ctx: CommandContext, project: string, environment: string, service: string) {
+  const { owner, projectId, declared, selected } = googleAccessTarget(ctx, project, environment);
+  const deploy = getCloudPreparation(owner, 'cloudrun', projectId)?.deployServiceAccountEmail;
+  if (!selected || declared?.hosting.gcpProjectId !== projectId || !deploy ||
+      !getGcpProjectSetupContribution(owner.id, projectId, 'bootstrap')?.resources['google_project.hypervibe']) {
+    throw new HvError('VALIDATION', 'Select an environment with its original Hypervibe Google project setup.');
+  }
+  const login = operatorLogin('cloudrun', owner.name);
+  if (!login?.googleToken || !login.identity) throw new HvError('VALIDATION', 'Sign in to Google for this project first.');
+  const token = await login.googleToken(false);
+  const client = new GcpBootstrapClient({ accessToken: token, sleep,
+    fetch: (url, init) => fetch(url, { ...init, redirect: 'error', signal: AbortSignal.timeout(15_000) }) });
+  const account = await client.getAuthenticatedUserEmail(login.identity);
+  const target = await client.getProject(projectId);
+  if (!account || target?.state !== 'ACTIVE' || target.projectId !== projectId) {
+    throw new HvError('VALIDATION', 'Google could not verify the selected account and active project.');
+  }
+  const verifyTarget = () => {
+    const current = googleAccessTarget(ctx, project, environment);
+    if (!login.isCurrent?.() || currentGoogleLogin(login)?.token !== token || current.owner.id !== owner.id ||
+        current.selected?.id !== selected.id || current.projectId !== projectId || current.declared?.hosting.gcpProjectId !== projectId) {
+      throw new HvError('VALIDATION', 'The Google sign-in or project changed. Review access again.');
+    }
+    return current;
+  };
+  const setup = { projectId: owner.id, projectName: owner.name, gcpProjectId: projectId,
+    auth: { env: { GOOGLE_OAUTH_ACCESS_TOKEN: token, GOOGLE_PROJECT: projectId }, redact: [token] },
+    authorizationPolicy: 'browser_only' as const };
+  const identity = { operator: login.identity, project: target.name, environment: selected.id, service };
+  return { identity, setup, token, projectId, deploy, declared, client, verifyTarget };
 }
 
 /** Project checks use the selected person, never machine or deployment credentials. */
