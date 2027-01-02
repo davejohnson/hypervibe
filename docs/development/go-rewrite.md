@@ -21,7 +21,7 @@ Check mistakes that span different boundaries.
 | Mistake | Protection | Evidence |
 | --- | --- | --- |
 | A misspelled selector becomes an unscoped read | Decode strictly before choosing the operation | CLI and MCP reject the typo and tell the agent to stop |
-| A correction changes account or adds approval | Construct a retry from the permitted read fields only | Both interfaces return the exact scoped call. Following it once stops at missing access |
+| A correction changes account or adds approval | Construct a retry from the permitted read fields only | CLI and MCP return the exact scoped call without approval. Following it once stops at missing access |
 | An unknown observation becomes permission to create | Require positive evidence of absence before admitting a create action | Replay a timeout beside a confirmed absence and count planned actions and writes |
 | A proposed disk unlocks its attachment | Only a verified prerequisite can satisfy a dependency | Compare the exact lookups and actions before and after the disk is bound |
 | An unchanged action ID carries approval to a different change | Compare the complete plan and the exact confirmations | Change the billing flag or a prerequisite while keeping the attachment ID |
@@ -38,11 +38,13 @@ Check mistakes that span different boundaries.
 | An old approval repeats a teammate's write | Compare the reviewed commit with the published head after saving intent | Skip the publication check and a stale clone dispatches a second create |
 | Two agents claim the same disk | Match the provider receipt to the account, native target and apply run | Disable that comparison and a replay gives both checkouts a success receipt |
 | An unknown scaling block hides a potential charge | Treat an unknown parent as a change to its cost settings | Ignore the parent in a disposable build and the Cloud Run comparison catches a missing charge flag and approval |
+| An agent overlooks the minimum or maximum service size on another cloud | Check cost and confirmation against the shipping planner | Skipping the cost check for three-step paths in a disposable build fails both resize cases on AWS and Azure |
+| A CPU or memory change loses its cost approval | Compare each limit separately and resize several limits at once | Ignoring CPU and memory in a disposable Go build fails both individual changes on all three clouds |
 | A saved plan keeps a reviewed address but changes the operation | Compare each operation with the inspected plan, including changes without a separate confirmation | Remove the operation comparison in a disposable build and a browser-approved delete passes for a recorded port update |
 | An agent pairs an approval with a binary plan from another Google project | Check native project, location and service names in the plan against the resolved target | Trust the project from the plan in a disposable build and the real plan passes for a different project with identical resource addresses |
 
 The first two cases run against both the packaged runtime and the Go candidate.
-The remaining cases compare Cloud Run planning, volume planning, approvals,
+The remaining cases compare service planning, volume planning, approvals,
 reservations and recovery.
 Reassess the design if the same mistakes still pass, or preventing one
 requires editing both interfaces.
@@ -93,8 +95,9 @@ On every request the candidate checks `HYPERVIBE_DATA_DIR` or the default
 `~/.hypervibe`. In a missing or empty directory, supply `provider` and optionally
 `scope` and `resource: "connection"` to exercise the missing-access handoff.
 Scope accepts a Google project ID, AWS account ID or Azure subscription ID.
-With an existing database, a provider check stops without requesting new
-credentials. Keep installations and agent registrations on TypeScript for
+With existing files, a provider check stops without opening them or requesting
+new credentials. Only discovery reads saved connection statuses.
+Keep installations and agent registrations on TypeScript for
 live checks, plugins, sign-in, planning and writes.
 
 ### Reading saved connections
@@ -105,9 +108,11 @@ SQLite. A damaged commit can otherwise yield a valid older status. The reader
 never opens the original files through SQLite, runs migrations or decrypts
 credentials. Its connection query selects only scope and status.
 
-The reader recognizes scoped connection history from migration 3 through 19,
-including the [known variants of 11 and 12](../local-state-migrations.md).
-It checks migration names and the relevant schema definitions. It stops on
+The reader checks migration names from 3 through 19, including the
+[known variants of 11 and 12](../local-state-migrations.md), and checks
+the relevant table definitions. A database created by v0.1.13 can have the
+same migration numbers as v0.1.14 but an older default platform column.
+Go refuses that older definition even after a TypeScript upgrade. It stops on
 unsupported history, a changing snapshot, incomplete files, configured
 plugins, unsafe scopes or conflicting statuses. The candidate limits a
 database and log together to 128 MiB and each provider to 1,000 rows. Exceeding
@@ -153,6 +158,12 @@ one local apply or deploy attempt even after a retry.
 ```json
 {"action":"get","project":"demo","env":"prod","runId":"aaaaaaaa-bbbb-4ccc-8ddd-000000000001"}
 ```
+
+Keep `runs` and `hv_runs` on TypeScript. Its `get` action also accepts a run ID
+alone and can return saved plans. Go requires both project and environment,
+summarizes receipts without provider details and tells the agent to stop
+after a failed attempt. Matching status alone does not establish equivalent
+behavior.
 
 A successful read sets `ok` to true even when the operation failed. With
 `get`, read `data.run.status` for the saved outcome and `data.run.receipts`
@@ -245,7 +256,51 @@ unsafe keys stop the read. Go never generates a replacement key or changes
 permissions. This checks file and message compatibility only. It does not
 test live credentials, select an account, renew sessions or migrate a store.
 
-### Comparing Cloud Run plans
+### Comparing service plans
+
+The same offline examples cover AWS ECS Express Mode, Azure Container Apps
+and GCP Cloud Run. An unchanged service has no operations. Changing CPU,
+memory or either replica limit requires one cost confirmation per service,
+even when several limits change together. Go checks the service name against
+the engine address and requires all four cost fields for active services.
+A Cloud Run service and its public access rule must share the same approval ID.
+
+Deleting a managed service requires explicit confirmation for that service
+ID. Go checks the service key against the mapped address and keeps the
+engine's deletion order, including removal of a public Cloud Run grant.
+An unmanaged delete adds a blocker and no operation, even alongside a managed
+delete. The AWS and Azure examples also pass synthetic prior declarations
+through the TypeScript project-state reader. A matching stored ID in a
+different account or subscription stays blocked.
+
+Creating a service requires confirmation for its cost. Both replacement
+orders produce one billable replacement that requires explicit confirmation,
+even when the only difference is capacity or no fields changed. A replacement
+that changes AWS networking or Azure public access also needs the matching
+access review. Creating a public Azure service needs that review too.
+An internal Azure service still needs cost confirmation.
+
+Adopting an existing service always requires confirmation, even when the
+live settings stay the same. The action is an update with an explicit
+import operation. A simultaneous resize also records the live update and
+its cost. An unmapped import blocks the plan. The shared TypeScript parser
+rejects imports without a usable ID and imports combined with creation,
+deletion or replacement at the same address, including on saved-plan replay.
+The native import ID stays in the engine. If the entire proposed service
+is unknown, Go refuses to preview the adoption because it cannot check
+access settings. The TypeScript planner can still report a billable update
+for that input.
+
+The synthetic resize examples use the shipping TypeScript parser and all
+three configuration builders. Each example supplies only the observed
+addresses. Go rejects missing mapped addresses and mappings for another
+provider. Changing an existing environment variable's value alone needs no
+cost confirmation. A simultaneous resize still needs one, and adoption still
+requires approval. AWS and Azure in-place updates must identify the exact
+value, CPU, memory or replica fields. Unknown parent blocks, other changes
+and unknown Azure ingress stop the preview. Go receives mappings
+after the TypeScript ownership checks. It cannot independently establish
+native ownership or approve saved AWS or Azure plans.
 
 The [pinned engine test](../../src/adapters/engine/opentofu/__tests__/cloud-run-scaling-plan.test.ts)
 runs OpenTofu 1.13.9 and the Google provider 8.9.0 against synthetic Cloud Run
@@ -255,8 +310,8 @@ checked whether a revision minimum needs resetting. The
 contains parsed changes, attribute paths, public access labels and resource
 mappings. Raw plan values, credentials and configuration files stay out.
 
-The [Go preview](../../go/internal/planner/cloudrun/plan.go) and
-[TypeScript comparison](../../test/runtime/cloud-run-plan.mjs) independently
+The [Go preview](../../go/internal/planner/serviceplan/plan.go) and
+[TypeScript comparison](../../test/runtime/service-plan.mjs) independently
 group those changes into service actions. They compare independent actions
 by exact ID and preserve the order of operations within an action. They also
 compare changed fields, access labels, cost flags, required confirmations,
@@ -271,11 +326,11 @@ point.
 | Public invoker added to an unchanged service | Confirm the public grant. Only the IAM address may change |
 
 Separate synthetic cases exercise unknown costs, sensitive fields, adoption,
-replacement and unmanaged changes. The [Go tests](../../go/internal/planner/cloudrun/plan_test.go)
+replacement and unmanaged changes. The [Go tests](../../go/internal/planner/serviceplan/plan_test.go)
 also check the decisions independently and reject incomplete evidence or
 unrecognized access labels.
 This checks translation after the TypeScript engine parser has removed
-values. It does not verify live GCP access, apply behavior or pricing.
+values. It does not verify live cloud access, apply behavior or pricing.
 
 ### Checking a saved Cloud Run approval
 
@@ -286,7 +341,7 @@ from one profile. The run ID identifies the review. A separate engine plan ID
 identifies the private files. The project, environment, current spec revision,
 native service IDs and observed generations must still agree.
 
-The [comparison](../../go/internal/planner/cloudrun/review.go) needs an
+The [comparison](../../go/internal/planner/serviceplan/cloud_run_review.go) needs an
 independently rebuilt configuration. The native digest covers generated files
 but omits the resource mappings that assign costs to services. Go compares
 both, checks the saved plan bytes and version pins, then asks a trusted
@@ -692,18 +747,30 @@ node test/runtime/inspect.mjs dist/index.js
 node test/runtime/inspect.mjs .build/hypervibe
 ```
 
-The runner uses temporary state and the repository's MCP client. It exercises
-discovery, invalid inputs, a scoped correction and the resulting request for
-access. It compares the CLI JSON and MCP results within each runtime and checks
-the expected decisions independently. Provider order can differ. No saved
-credentials, live provider, installed agent or language model is needed.
-These checks establish only the behaviors they exercise.
+The runner compares CLI JSON and MCP results within each runtime using empty
+temporary profiles. For explicit AWS, Azure and Cloud Run connection checks,
+the retry must drop a limit, a region or both and keep the exact account.
+The runner follows it once and checks which account needs access.
+Each run prints a JSON summary of input names, advertised resources
+by provider and connection setup field names. Compare the summaries for the
+installation you want to replace. These checks make no live provider calls.
+
+Keep `inspect` and `hv_inspect` on TypeScript. Go advertises only connection
+inspection and lacks the `project`, `env`, `id` and `name` inputs.
+TypeScript uses the project and environment to inspect AWS and Azure databases.
+Go recognizes `region` only to correct an explicit `resource: "connection"`
+request. Without that resource, dropping the region could broaden the read.
+With saved state, Go stops before suggesting any provider retry.
 
 The [SQLite check](../../test/runtime/sqlite.mjs) creates temporary databases
 with the TypeScript adapter and historical schema fixtures. It checks both Go
 interfaces across commits, rollbacks, checkpoints, damage and schema changes.
-It compares file contents, permissions and modification times before and after
-each inspection. Its [receipt cases](../../test/runtime/runs.mjs) use the
+It compares file contents, permissions and modification times around each Go
+read. It replays [synthetic rows written by v0.1.14](../../test/runtime/runs-v0.1.14.sql)
+on the [archived schema](../../src/adapters/db/__tests__/fixtures/schema-6.sql),
+compares the shared fields with the TypeScript CLI and checks that Go returns
+the same result after TypeScript upgrades the database.
+Its [receipt cases](../../test/runtime/runs.mjs) use the
 shipping run repository to replay failed attempts, interruptions and retries.
 The [checkout check](../../test/runtime/project.mjs) compares
 both interfaces with the TypeScript readers on a current multi-cloud project.

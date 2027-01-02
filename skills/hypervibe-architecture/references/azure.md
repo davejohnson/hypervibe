@@ -66,7 +66,7 @@ $25 a month and stays on. Show these shared costs once before provisioning.
 ## Unsupported capabilities and verification status
 
 - **Currently blocked/unavailable on Azure:** Redis (`cache`), managed queues,
-  `releaseCommand` migrations, `workerPaused`, per-container `autoTiering`,
+  `releaseCommand` migrations, `workerPaused`, `cronPaused`, per-container `autoTiering`,
   Cloudflare domain purchase, and manual releases without a local checkout. Cron
   schedules are UTC only.
 - **Live verification status:** OpenTofu generation, private VNet wake

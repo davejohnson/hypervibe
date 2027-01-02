@@ -273,7 +273,7 @@ function formatServiceStatus(
     }
     return { icon: '◌', tone: 'muted', summary: label(live.status ?? 'Status unknown') + instances };
   }
-  if (service.workerPaused) return { icon: '○', tone: 'muted', summary: 'pause requested', paused: true };
+  if (service.workerPaused || service.cronPaused) return { icon: '○', tone: 'muted', summary: 'pause requested', paused: true };
   if (kind === 'cron') return { icon: '◷', tone: 'info', summary: service.cronSchedule ? label(service.cronSchedule) : 'scheduled' };
   if (kind === 'worker') return { icon: '●', tone: 'default', summary: configuredWorkerMode(service) };
   return { icon: '●', tone: 'info', summary: service.alwaysOn ? 'always-on' : 'web service' };
@@ -343,7 +343,7 @@ export function buildEnvironmentDiagramModel(
     const domain = label(route.domain);
     const isPrimary = Boolean(primaryDomain && route.domain === primaryDomain);
     const isEdge = Boolean(edge && route.domain === edge.hostname);
-    const isLb = Boolean(lb && route.domain === lb.hostname);
+    const isLb = Boolean(lb && (route.domain === lb.hostname || lb.externalHostnames?.includes(route.domain)));
     const routeDns = route.dns ?? (isPrimary ? env.dns : undefined);
     const crossEnvTarget = isPrimary ? forwardingTarget : undefined;
     const targetService = crossEnvTarget ? undefined : route.service ? label(route.service) : undefined;
@@ -545,6 +545,7 @@ export function buildEnvironmentDiagramModel(
       ...(resourcesMeta ? [`Sizing: ${resourcesMeta}`] : []),
       ...(service.alwaysOn ? ['Mode: always-on'] : []),
       ...(kind === 'worker' ? [service.workerPaused ? 'Mode: pause requested' : `Mode: ${configuredWorkerMode(service)} worker`] : []),
+      ...(kind === 'cron' && service.cronPaused ? ['Mode: pause requested'] : []),
       ...(service.cronSchedule ? [`Schedule: ${label(service.cronSchedule)}${service.timeZone ? ` (${label(service.timeZone)})` : ''}`] : []),
       ...(service.healthCheckPath ? [`Health check: ${label(service.healthCheckPath)}`] : []),
       ...(service.volume ? [`Volume: ${label(service.volume.mountPath)}`] : []),
@@ -560,7 +561,7 @@ export function buildEnvironmentDiagramModel(
       badge,
       icon: status.icon,
       tone: status.tone,
-      dashed: Boolean(status.paused || service.workerPaused || svcLive?.activity === 'idle'),
+      dashed: Boolean(status.paused || service.workerPaused || service.cronPaused || svcLive?.activity === 'idle'),
       body,
       footer: volumeFooter,
       details: [

@@ -30,8 +30,9 @@ it.each(['ready', 'switched off', 'retargeted', 'retargeted after registration',
     return { taskDefinition: { taskDefinitionArn: family + ':2' } };
   });
   const target = { region, accountId, prefix, credentials: { accessKeyId: 'test', secretAccessKey: 'test', sessionToken: 'test' } };
-  const result = await releaseTask(target, 'nightly', resource, image, false, { clusterArn: cluster, taskDefinitionArn: family + ':1', expectedCreatedAt });
+  const result = await releaseTask(target, 'nightly', resource, image, false, { clusterArn: cluster, taskDefinitionArn: family + ':1', expectedCreatedAt }, undefined, mode === 'switched off' ? { cronPaused: true } : undefined);
   expect(registered).toBe(mode !== 'retargeted');
   // A schedule that is switched off is still the same schedule: its job can be rolled back like any other.
   expect(result.status).toBe(mode === 'ready' || mode === 'switched off' ? 'released' : 'unknown');
+  if (mode === 'switched off') expect(result.message).toContain('Its schedule remains paused (cronPaused: true).');
 });

@@ -7,7 +7,7 @@ import path from 'node:path';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { getDefaultEnvironment, StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { readRepoSpecFile } from '../../.build/runtime-source/domain/spec/repo-spec-file.js';
-import { readRepoBindingsFile } from '../../.build/runtime-source/domain/spec/repo-bindings-file.js';
+import { localOnlyBindingKeys, readRepoBindingsFile } from '../../.build/runtime-source/domain/spec/repo-bindings-file.js';
 
 const command = path.resolve(process.argv[2]);
 const root = mkdtempSync(path.join(tmpdir(), 'hv-checkout-'));
@@ -115,7 +115,7 @@ try {
   write(bindingsPath, updated);
   await compare();
   const filtered = structuredClone(spec);
-  for (const name of ['token-worker', 'api_key-helper', 'hostMoveWake', 'runtimeRollouts']) {
+  for (const name of ['token-worker', 'api_key-helper', ...localOnlyBindingKeys()]) {
     filtered.environments.prod.services[name] = {};
     updated.environments.prod.platformBindings.services[name] = { serviceId: 'private-marker' };
   }

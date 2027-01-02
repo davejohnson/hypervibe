@@ -18,7 +18,11 @@ function fakeBinary(bytes: number): string {
   return file;
 }
 
-it.each([['no-op', 'succeeded'], ['update', 'unknown']])('settles an interrupted import with a planned %s from the available evidence', async (operation, expected) => {
+it.each([
+  ['no-op', 'succeeded'], ['update', 'unknown'],
+  ['create', 'not_started'], ['delete', 'not_started'],
+  ['create,delete', 'not_started'], ['delete,create', 'not_started'],
+])('checks a saved import with planned actions %s before applying it', async (operation, expected) => {
   const address = 'google_storage_bucket.build_source';
   const state = { provider: 'gcp' as const, projectId: 'demo', environmentId: 'staging', partition: 'project-shared' as const };
   const paths = engineStatePaths(state, directory);
@@ -33,7 +37,7 @@ it.each([['no-op', 'succeeded'], ['update', 'unknown']])('settles an interrupted
   let applied = false;
   vi.spyOn(boundary, 'run').mockImplementation(async command => {
     if (command.kind === 'show-plan') return { exitCode: 0, stdout: JSON.stringify({ resource_changes: [{ address, type: 'google_storage_bucket',
-      change: { actions: [operation], importing: { id: 'test-bucket' }, before: {}, after: {} } }] }) };
+      change: { actions: operation.split(','), importing: { id: 'test-bucket' }, before: {}, after: {} } }] }) };
     if (command.kind === 'show-state') return { exitCode: 0, stdout: JSON.stringify({ values: { root_module: { resources: applied ? [{ address, mode: 'managed' }] : [] } } }) };
     if (command.kind === 'apply') { applied = true; return { exitCode: 1, interrupted: true, stdout: '', stderr: 'interrupted' }; }
     throw new Error('Unexpected engine operation');
@@ -41,7 +45,7 @@ it.each([['no-op', 'succeeded'], ['update', 'unknown']])('settles an interrupted
   const result = await engine.apply({ state, planId, auth: { env: {}, redact: [] }, approvedAddresses: [address],
     backend: { providerRequirements: {} } as never, segment: { id: planId, engine: 'opentofu', addresses: [address], providerVersions: {},
       engineVersion: OPENTOFU_VERSION, planDigest: fileDigest(planFile), configurationDigest: configurationDigest(config) } });
-  expect(applied).toBe(true);
+  expect(applied).toBe(expected !== 'not_started');
   expect(result.outcomes[address]).toBe(expected);
 });
 

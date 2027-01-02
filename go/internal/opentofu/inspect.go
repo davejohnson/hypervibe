@@ -15,7 +15,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/davejohnson/hypervibe/go/internal/planner/cloudrun"
+	"github.com/davejohnson/hypervibe/go/internal/planner/serviceplan"
 )
 
 // Workspace must come from the trusted installer and provider initialization.
@@ -28,8 +28,8 @@ var localPassphrase = regexp.MustCompile(`^[A-Za-z0-9_-]{32,}$`)
 
 // CloudRunInspector borrows the selected local state's passphrase. The
 // profile owner resolves it. Never inherit encryption settings from the shell.
-func (w Workspace) CloudRunInspector(passphrase string) cloudrun.Inspect {
-	return func(ctx context.Context, scope cloudrun.InspectionScope, plan []byte) (*cloudrun.Inspection, error) {
+func (w Workspace) CloudRunInspector(passphrase string) serviceplan.InspectCloudRun {
+	return func(ctx context.Context, scope serviceplan.CloudRunScope, plan []byte) (*serviceplan.Inspection, error) {
 		if !localPassphrase.MatchString(passphrase) {
 			return nil, errors.New("invalid OpenTofu state passphrase")
 		}
@@ -37,7 +37,7 @@ func (w Workspace) CloudRunInspector(passphrase string) cloudrun.Inspect {
 	}
 }
 
-func (w Workspace) inspect(ctx context.Context, scope cloudrun.InspectionScope, plan []byte, passphrase string) (parsed *cloudrun.Inspection, err error) {
+func (w Workspace) inspect(ctx context.Context, scope serviceplan.CloudRunScope, plan []byte, passphrase string) (parsed *serviceplan.Inspection, err error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -65,8 +65,8 @@ func (w Workspace) inspect(ctx context.Context, scope cloudrun.InspectionScope, 
 		Version   string            `json:"terraform_version"`
 		Providers map[string]string `json:"provider_selections"`
 	}
-	if json.Unmarshal(version, &pins) != nil || pins.Version != cloudrun.EngineVersion ||
-		len(pins.Providers) != 1 || pins.Providers[google] != cloudrun.GoogleVersion {
+	if json.Unmarshal(version, &pins) != nil || pins.Version != serviceplan.EngineVersion ||
+		len(pins.Providers) != 1 || pins.Providers[google] != serviceplan.GoogleVersion {
 		return nil, errors.New("unexpected OpenTofu or Google provider version")
 	}
 

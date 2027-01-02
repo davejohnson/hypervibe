@@ -94,6 +94,24 @@ function fixture(secrets: Record<string, unknown> = {}) {
 }
 
 describe('launch exact saved-plan approval', () => {
+  it('keeps external names in HTTPS readiness without asking for their DNS credentials', async () => {
+    const f = fixture();
+    const hostname = 'example.org';
+    const external = 'client.studio.example';
+    f.spec.environments.staging.googleHttpsLoadBalancer = { hostname, externalHostnames: [external], service: 'web',
+      dns: { provider: 'cloudflare', zone: { id: 'zone', name: hostname, accountId: 'owner' } } };
+    new ProjectSpecRepository().insert(f.project.id, 2, f.spec);
+    const discover = vi.spyOn(dnsDiscovery, 'discoverDnsZone').mockResolvedValue({ message: 'missing zone' });
+    f.plan.mockResolvedValue({ planRunId: 'plan', environmentName: 'staging', specRevision: 2, actions: [], warnings: [], confirmActions: [],
+      customDomains: [{ name: hostname, status: 'serving' }, { name: external, status: 'pending' }] });
+    vi.spyOn(infrastructure, 'releaseEngineServices').mockResolvedValue({ applyRunId: 'apply',
+      results: [{ service: 'web', status: 'released', url: 'https://web.example.run.app', message: 'released' }] });
+    const launched = await f.commands.execute('hv_launch', { project: f.project.name, env: 'staging' });
+    expect(discover).not.toHaveBeenCalled();
+    expect(launched.data).toMatchObject({ status: 'live', primaryUrl: 'https://example.org',
+      domains: [{ name: hostname, status: 'serving' }, { name: external, status: 'certificate_pending' }] });
+  });
+
   it.each(['serving', 'pending'] as const)('picks the live link and next step when the Google HTTPS frontend is %s', async status => {
     const f = fixture();
     const hostname = 'example.org';

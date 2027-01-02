@@ -13,15 +13,15 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/davejohnson/hypervibe/go/internal/planner/cloudrun"
+	"github.com/davejohnson/hypervibe/go/internal/planner/serviceplan"
 )
 
-func cloudRunFixture(t *testing.T, variant string) (*applyFixture, cloudrun.Target) {
+func cloudRunFixture(t *testing.T, variant string) (*applyFixture, serviceplan.CloudRunTarget) {
 	t.Helper()
 	return seedCloudRun(t, map[string]string{"variant": variant})
 }
 
-func seedCloudRun(t *testing.T, input map[string]string) (*applyFixture, cloudrun.Target) {
+func seedCloudRun(t *testing.T, input map[string]string) (*applyFixture, serviceplan.CloudRunTarget) {
 	t.Helper()
 	dir, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
@@ -33,13 +33,13 @@ func seedCloudRun(t *testing.T, input map[string]string) (*applyFixture, cloudru
 		t.Fatal(err)
 	}
 	f := &applyFixture{dir: dir, script: script}
-	var target cloudrun.Target
+	var target serviceplan.CloudRunTarget
 	f.typescript(t, input, &target)
 	return f, target
 }
 
-func recordedChanges(_ context.Context, _ cloudrun.InspectionScope, data []byte) (*cloudrun.Inspection, error) {
-	var result cloudrun.Inspection
+func recordedChanges(_ context.Context, _ serviceplan.CloudRunScope, data []byte) (*serviceplan.Inspection, error) {
+	var result serviceplan.Inspection
 	err := json.Unmarshal(data, &result, json.RejectUnknownMembers(true))
 	return &result, err
 }
@@ -52,19 +52,19 @@ func TestCloudRunApproval(t *testing.T) {
 	}
 	for _, tc := range []struct {
 		name   string
-		change func(*cloudrun.Target)
+		change func(*serviceplan.CloudRunTarget)
 	}{
-		{"local project", func(v *cloudrun.Target) { v.ProjectID = v.EnvironmentID }},
-		{"local environment", func(v *cloudrun.Target) { v.EnvironmentID = v.ProjectID }},
-		{"review id", func(v *cloudrun.Target) { v.PlanID = v.EnginePlanID }},
-		{"engine id", func(v *cloudrun.Target) { v.EnginePlanID = v.PlanID }},
-		{"path traversal", func(v *cloudrun.Target) { v.EnginePlanID = "../other" }},
-		{"native project", func(v *cloudrun.Target) { v.GCPProjectID = "another-project" }},
-		{"native region", func(v *cloudrun.Target) { v.Region = "europe-west1" }},
-		{"spec", func(v *cloudrun.Target) { v.SpecRevision++ }},
-		{"generation", func(v *cloudrun.Target) { v.Generations["port"] = "2" }},
-		{"missing generation", func(v *cloudrun.Target) { delete(v.Generations, "port") }},
-		{"configuration", func(v *cloudrun.Target) {
+		{"local project", func(v *serviceplan.CloudRunTarget) { v.ProjectID = v.EnvironmentID }},
+		{"local environment", func(v *serviceplan.CloudRunTarget) { v.EnvironmentID = v.ProjectID }},
+		{"review id", func(v *serviceplan.CloudRunTarget) { v.PlanID = v.EnginePlanID }},
+		{"engine id", func(v *serviceplan.CloudRunTarget) { v.EnginePlanID = v.PlanID }},
+		{"path traversal", func(v *serviceplan.CloudRunTarget) { v.EnginePlanID = "../other" }},
+		{"native project", func(v *serviceplan.CloudRunTarget) { v.GCPProjectID = "another-project" }},
+		{"native region", func(v *serviceplan.CloudRunTarget) { v.Region = "europe-west1" }},
+		{"spec", func(v *serviceplan.CloudRunTarget) { v.SpecRevision++ }},
+		{"generation", func(v *serviceplan.CloudRunTarget) { v.Generations["port"] = "2" }},
+		{"missing generation", func(v *serviceplan.CloudRunTarget) { delete(v.Generations, "port") }},
+		{"configuration", func(v *serviceplan.CloudRunTarget) {
 			v.Configuration = bytes.ReplaceAll(v.Configuration, []byte("9090"), []byte("8080"))
 		}},
 	} {
@@ -72,7 +72,7 @@ func TestCloudRunApproval(t *testing.T) {
 			v := target
 			v.Generations = maps.Clone(target.Generations)
 			tc.change(&v)
-			err := reader.CheckCloudRunApproval(t.Context(), v, func(context.Context, cloudrun.InspectionScope, []byte) (*cloudrun.Inspection, error) {
+			err := reader.CheckCloudRunApproval(t.Context(), v, func(context.Context, serviceplan.CloudRunScope, []byte) (*serviceplan.Inspection, error) {
 				t.Fatal("inspected a plan for the wrong target")
 				return nil, nil
 			})
@@ -88,7 +88,7 @@ func TestCloudRunApproval(t *testing.T) {
 		{"access", `"anyone on the internet"`, `"unknown"`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			err := reader.CheckCloudRunApproval(t.Context(), target, func(ctx context.Context, scope cloudrun.InspectionScope, raw []byte) (*cloudrun.Inspection, error) {
+			err := reader.CheckCloudRunApproval(t.Context(), target, func(ctx context.Context, scope serviceplan.CloudRunScope, raw []byte) (*serviceplan.Inspection, error) {
 				if !bytes.Contains(raw, []byte(tc.before)) {
 					t.Fatal("fixture no longer exercises case")
 				}
@@ -100,7 +100,7 @@ func TestCloudRunApproval(t *testing.T) {
 		})
 	}
 	t.Run("inspector failure", func(t *testing.T) {
-		err := reader.CheckCloudRunApproval(t.Context(), target, func(context.Context, cloudrun.InspectionScope, []byte) (*cloudrun.Inspection, error) {
+		err := reader.CheckCloudRunApproval(t.Context(), target, func(context.Context, serviceplan.CloudRunScope, []byte) (*serviceplan.Inspection, error) {
 			return nil, errors.New("private-provider-output")
 		})
 		if err == nil || strings.Contains(err.Error(), "private-provider-output") {
@@ -157,7 +157,7 @@ func TestCloudRunRejectsConflictingBindings(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			f.edit(t, database, "UPDATE environments SET platform_bindings=json_set(platform_bindings,?,json(?))", tc.path, tc.value)
 			defer f.edit(t, database, "UPDATE environments SET platform_bindings=json_remove(platform_bindings,?)", tc.path)
-			if err := reader.CheckCloudRunApproval(t.Context(), target, func(context.Context, cloudrun.InspectionScope, []byte) (*cloudrun.Inspection, error) {
+			if err := reader.CheckCloudRunApproval(t.Context(), target, func(context.Context, serviceplan.CloudRunScope, []byte) (*serviceplan.Inspection, error) {
 				t.Fatal("inspected a plan for conflicting bindings")
 				return nil, nil
 			}); err == nil {
@@ -167,7 +167,7 @@ func TestCloudRunRejectsConflictingBindings(t *testing.T) {
 	}
 }
 
-func savedFile(f *applyFixture, target cloudrun.Target, suffix string) string {
+func savedFile(f *applyFixture, target serviceplan.CloudRunTarget, suffix string) string {
 	return filepath.Join(f.dir, "engine", "gcp", target.ProjectID, target.EnvironmentID, "environment", "plans", target.EnginePlanID+suffix)
 }
 
@@ -188,7 +188,7 @@ func TestCloudRunPrivateFiles(t *testing.T) {
 		}
 		reject := func() {
 			t.Helper()
-			if err := reader.CheckCloudRunApproval(t.Context(), target, func(context.Context, cloudrun.InspectionScope, []byte) (*cloudrun.Inspection, error) {
+			if err := reader.CheckCloudRunApproval(t.Context(), target, func(context.Context, serviceplan.CloudRunScope, []byte) (*serviceplan.Inspection, error) {
 				t.Fatal("inspected an unverified file")
 				return nil, nil
 			}); err == nil || strings.Contains(err.Error(), f.dir) {
@@ -230,24 +230,26 @@ func TestCloudRunPrivateFiles(t *testing.T) {
 func TestCloudRunApprovalChangesDuringInspection(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
-		change func(*testing.T, *applyFixture, cloudrun.Target)
+		change func(*testing.T, *applyFixture, serviceplan.CloudRunTarget)
 	}{
-		{"approval withdrawn", func(t *testing.T, f *applyFixture, v cloudrun.Target) { f.edit(t, reviews, "DELETE FROM approvals") }},
-		{"different owner", func(t *testing.T, f *applyFixture, v cloudrun.Target) {
+		{"approval withdrawn", func(t *testing.T, f *applyFixture, v serviceplan.CloudRunTarget) {
+			f.edit(t, reviews, "DELETE FROM approvals")
+		}},
+		{"different owner", func(t *testing.T, f *applyFixture, v serviceplan.CloudRunTarget) {
 			f.edit(t, reviews, "UPDATE approvals SET ownerId=?", v.EnvironmentID)
 		}},
-		{"approval consumed", func(t *testing.T, f *applyFixture, v cloudrun.Target) {
+		{"approval consumed", func(t *testing.T, f *applyFixture, v serviceplan.CloudRunTarget) {
 			f.edit(t, database, `INSERT INTO runs (id,project_id,environment_id,type,status,plan,receipts,started_at,created_at)
 				SELECT ?,project_id,environment_id,'apply','running',json_object('planRunId',id),'[]',created_at,created_at
 				FROM runs WHERE id=?`, v.EnginePlanID, v.PlanID)
 		}},
-		{"new revision", func(t *testing.T, f *applyFixture, v cloudrun.Target) {
+		{"new revision", func(t *testing.T, f *applyFixture, v serviceplan.CloudRunTarget) {
 			f.edit(t, database, "UPDATE project_specs SET revision=2")
 		}},
-		{"rebound environment", func(t *testing.T, f *applyFixture, v cloudrun.Target) {
+		{"rebound environment", func(t *testing.T, f *applyFixture, v serviceplan.CloudRunTarget) {
 			f.edit(t, database, "UPDATE environments SET platform_bindings=json_set(platform_bindings,'$.projectId','different')")
 		}},
-		{"replaced plan", func(t *testing.T, f *applyFixture, v cloudrun.Target) {
+		{"replaced plan", func(t *testing.T, f *applyFixture, v serviceplan.CloudRunTarget) {
 			if err := os.WriteFile(savedFile(f, v, ".tfplan"), []byte("changed"), 0600); err != nil {
 				t.Fatal(err)
 			}
@@ -256,7 +258,7 @@ func TestCloudRunApprovalChangesDuringInspection(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			f, target := cloudRunFixture(t, "")
 			inspected := false
-			err := NewReader().CheckCloudRunApproval(t.Context(), target, func(ctx context.Context, scope cloudrun.InspectionScope, raw []byte) (*cloudrun.Inspection, error) {
+			err := NewReader().CheckCloudRunApproval(t.Context(), target, func(ctx context.Context, scope serviceplan.CloudRunScope, raw []byte) (*serviceplan.Inspection, error) {
 				inspected = true
 				tc.change(t, f, target)
 				return recordedChanges(ctx, scope, raw)

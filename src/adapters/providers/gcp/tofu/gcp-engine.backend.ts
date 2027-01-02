@@ -6,6 +6,7 @@ import { createHash } from 'node:crypto';
 import { engineKey, secretEngineKey, storageEngineKey } from '../../../../domain/plan/engine-resource-keys.js';
 import { CLOUD_RUN_RESERVED_ENV, type GcpStorageEnv, type GcpS3StorageEnv } from '../../../../domain/services/gcp-runtime-env.js';
 import { WORKER_WAKE_URL_KEY, workerWakeUrlEnvName } from '../../../../domain/spec/worker-mode.js';
+import { gcpCronScheduleNeedsResume, gcpCronScheduleTofuPolicy } from '../../../../domain/spec/cron-schedule-state.js';
 import type {
   EngineAuthentication,
   EngineConfiguration,
@@ -84,6 +85,10 @@ export interface GcpCloudRunServiceInput {
   timeZone?: string;
   /** job: the shell command each run executes. */
   jobCommand?: string;
+  /** job: hold the Cloud Scheduler trigger paused, including across image releases. */
+  cronPaused?: boolean;
+  /** job: a released job whose live schedule is paused needs an explicit paused: false to resume it. */
+  observedPausedSchedule?: boolean;
   /**
    * Immutable image for first creation. After creation the image is owned by
    * the release path (CI or hv_deploy) and ignored by infrastructure plans.
@@ -124,7 +129,8 @@ export interface GcpCloudRunServiceInput {
 }
 
 export interface GcpCloudRunEngineInput {
-  httpsLoadBalancer?: { hostname: string; service: string; phase: 'authorize' | 'certificate' | 'serve'; redirectHttp?: boolean };
+  httpsLoadBalancer?: { hostname: string; service: string; phase: 'authorize' | 'certificate' | 'serve'; redirectHttp?: boolean; externalHostnames?: string[] };
+  retiredExternalHostnames?: string[];
   retiredHttpsLoadBalancer?: string;
   recoveryCopy?: GoogleRecoverySource;
   spendWarning?: SpendWarning;
@@ -340,14 +346,19 @@ export function gcpWorkloadLabel(logicalName: string): string {
 type CloudRunPlanRow = {
   address: string;
   deposed?: string;
-  change: { actions: string[]; before: { template: Array<{ scaling: Array<{ min_instance_count: number | null }> }> } | null };
+  change: { actions: string[]; before: Record<string, unknown> | null };
 };
 
-/** Only a refreshed plan knows whether omitting revision scaling would retain a paid minimum. */
+/**
+ * Only a refreshed plan knows whether omitting revision scaling would retain a
+ * paid minimum, or whether an already-released scheduled job is currently paused
+ * and needs an explicit `paused: false` to resume.
+ */
 export async function planWithCloudRunRevisionMinimums<T>(services: GcpCloudRunServiceInput[],
   plan: (verify: (shownPlan: unknown) => boolean) => Promise<T>): Promise<T> {
   const defaults = services.filter(service => service.workload === 'web'
     && (service.minInstances ?? (service.alwaysOn ? 1 : 0)) === 0 && service.maxInstances === undefined);
+  const activeJobs = services.filter(service => service.workload === 'job' && service.cronPaused !== true);
   let replan = false;
   const verify = (shown: unknown) => {
     const { resource_changes } = shown as { resource_changes?: CloudRunPlanRow[] };
@@ -355,7 +366,7 @@ export async function planWithCloudRunRevisionMinimums<T>(services: GcpCloudRunS
     for (const service of defaults) {
       const address = `google_cloud_run_v2_service.${engineKey(service.logicalName)}`;
       const row = resource_changes?.find(change => change.address === address && !change.deposed);
-      const before = row?.change.before;
+      const before = row?.change.before as { template?: Array<{ scaling?: Array<{ min_instance_count: number | null }> }> } | null | undefined;
       const creating = before === null && row?.change.actions.includes('create');
       const scaling = creating ? [] : before?.template?.[0]?.scaling;
       if (!Array.isArray(scaling) || scaling.length > 1) throw new Error('Missing prior Cloud Run revision scaling.');
@@ -365,6 +376,33 @@ export async function planWithCloudRunRevisionMinimums<T>(services: GcpCloudRunS
       }
       if (((minimum ?? 0) > 0) !== ((service.observedMinInstances ?? 0) > 0)) {
         service.observedMinInstances = minimum ?? 0;
+        changed = true;
+      }
+    }
+    for (const service of activeJobs) {
+      const key = engineKey(service.logicalName);
+      const jobRow = resource_changes?.find(change => change.address === `google_cloud_run_v2_job.${key}` && !change.deposed);
+      const scheduleRow = resource_changes?.find(change => change.address === `google_cloud_scheduler_job.${key}_schedule` && !change.deposed);
+      // A job create or replacement starts on the holding image (ignore_changes does not carry across create),
+      // so only treat the job as running a released image when the existing job resource is preserved in place.
+      const jobPreserved = Boolean(jobRow)
+        && !jobRow!.change.actions.includes('create')
+        && !jobRow!.change.actions.includes('delete');
+      const jobBefore = jobPreserved
+        ? jobRow!.change.before as { template?: Array<{ template?: Array<{ containers?: Array<{ image?: unknown }> }> }> } | null | undefined
+        : null;
+      const beforeJobImage = typeof jobBefore?.template?.[0]?.template?.[0]?.containers?.[0]?.image === 'string'
+        ? jobBefore.template[0].template[0].containers[0].image
+        : null;
+      const scheduleBefore = scheduleRow?.change.before as { paused?: unknown } | null | undefined;
+      const beforeSchedulePaused = typeof scheduleBefore?.paused === 'boolean' ? scheduleBefore.paused : null;
+      const needsResume = gcpCronScheduleNeedsResume({
+        cronPaused: service.cronPaused,
+        beforeJobImage,
+        beforeSchedulePaused,
+      });
+      if (needsResume !== Boolean(service.observedPausedSchedule)) {
+        service.observedPausedSchedule = needsResume ? true : undefined;
         changed = true;
       }
     }
@@ -777,6 +815,10 @@ function addScheduledJob(
     lifecycle: [{ ignore_changes: ['template[0].template[0].containers[0].image', 'client', 'client_version'] }],
   };
   if (!scheduled) return;
+  const schedulePolicy = gcpCronScheduleTofuPolicy({
+    cronPaused: service.cronPaused,
+    observedResumeNeeded: service.observedPausedSchedule,
+  });
   schedules[`${key}_schedule`] = {
     name: `${service.resourceName}-schedule`.slice(0, 500),
     project: input.projectId,
@@ -793,9 +835,10 @@ function addScheduledJob(
     }],
     // A job is created before its first release, on an image that cannot run its command, and every scheduled run
     // until that release failed (observed live on 2026-12-01). The schedule is created paused and the first
-    // release switches it on. After creation the release owns that switch, so it is never reported as drift.
-    paused: true,
-    lifecycle: [{ ignore_changes: ['paused'] }],
+    // release switches it on. When cronPaused is true, or when resuming an already-released paused job,
+    // OpenTofu owns the paused switch directly without ignore_changes.
+    paused: schedulePolicy.paused,
+    ...(schedulePolicy.ignorePausedChanges ? { lifecycle: [{ ignore_changes: ['paused'] }] } : {}),
   };
   jobIam[`${key}_invoker`] = {
     project: input.projectId,
@@ -1330,7 +1373,8 @@ export function buildCloudRunConfiguration(given: GcpCloudRunEngineInput): Engin
     if (frontend && !service) throw new Error('A Google HTTPS frontend requires a public Cloud Run web service.');
     if (!input.environmentId) throw new Error('A Google HTTPS frontend requires a bound environment identity.');
     addGoogleHttpsLoadBalancer(configuration, input.environmentId, input.projectId, input.region,
-      frontend?.hostname ?? input.retiredHttpsLoadBalancer!, service && engineKey(service.logicalName), frontend?.phase, frontend?.redirectHttp);
+      frontend?.hostname ?? input.retiredHttpsLoadBalancer!, service && engineKey(service.logicalName), frontend?.phase, frontend?.redirectHttp,
+      frontend?.externalHostnames ?? input.retiredExternalHostnames);
   }
   addGoogleRecoveryCopy(configuration, input.recoveryCopy);
   return configuration;

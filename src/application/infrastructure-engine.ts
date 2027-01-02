@@ -7,7 +7,8 @@ import { actionCreates } from '../adapters/engine/opentofu/plan-mapping.js';
 import { withProductionCheckout } from './production-checkout.js';
 import { isCloudPreparedForHttps } from '../domain/services/cloud-prepare.js';
 import { googleRoutingBudgetProblem } from '../domain/spec/google-routing.js';
-import { authorizationAddress, planGoogleHttpsRoute, googleHttpsAbsent, loadBalancerOrigin, observeGoogleHttps, verifyFrontendPrerequisites, verifyFrontendRelease, type FrontendObservation, type FrontendReceipt } from './google-https-route.js';
+import { frontendHosts } from '../adapters/providers/gcp/tofu/gcp-https-load-balancer.js';
+import { planGoogleHttpsRoute, googleHttpsAbsent, loadBalancerOrigin, observeGoogleHttps, verifyFrontendPrerequisites, verifyFrontendRelease, type FrontendObservation, type FrontendReceipt } from './google-https-route.js';
 import { retainedGoogleCallbackOwner } from './engine-workload-bindings.js';
 import { browserAccessBlocker } from './google-private-browser.js';
 import { hashEnvValue } from '../domain/ports/observe.port.js';
@@ -58,11 +59,11 @@ import { runtimeSecretGrantReviewer, runtimeSecretGrantChanges, type RuntimeSecr
 import { accessLatestSecretVersion, addSecretVersion, listSecretIds, readSecretContainer, readSecretVersionValue } from '../adapters/providers/gcp/gcp-secret-manager.client.js';
 import {
   allTrafficOnReadyRevision, commandMatches, matchesJobExecution,
-  cloudRunGet, verifiedReleaseExecution, latestWakerExecution, readFallbackScheduleState, releaseImage, releaseJobImage, runCloudRunJobOnce, workloadContainers, type JobRunResult, type PendingJobRun, type WorkloadKind,
+  cloudRunGet, verifiedReleaseExecution, latestWakerExecution, readFallbackScheduleState, readJobScheduleState, releaseImage, releaseJobImage, runCloudRunJobOnce, workloadContainers, type JobRunResult, type PendingJobRun, type WorkloadKind,
 } from '../adapters/providers/gcp/gcp-cloud-run.client.js';
 import { createStorageHmacKey, deleteBucketObject, listBucketObjects, readBucket, readGcpProjectNumber, readPubsubTopic, readRedisAuthString, readRedisInstance, sqlAdmin, readTeardownResource, teardownResourceIds } from '../adapters/providers/gcp/gcp-data.client.js';
 export type { WorkloadKind } from '../adapters/providers/gcp/gcp-cloud-run.client.js';
-import { ENGINE_PLAN_SCOPE, checkFederatedSecretConflicts, describeFixedWorkerCountChanges, describeStorageAutoTieringChanges, lastEnvironmentRemovalHint, missingOutsideKeysMessage, openTofuEngine, recordEnginePlan, removeProjectCall, forgetTornDownEnvironment, teardownSpecBlocker } from './engine-shared.js';
+import { ENGINE_PLAN_SCOPE, checkFederatedSecretConflicts, describeCronSchedulePauseChanges, describeFixedWorkerCountChanges, describeStorageAutoTieringChanges, lastEnvironmentRemovalHint, missingOutsideKeysMessage, openTofuEngine, recordEnginePlan, removeProjectCall, forgetTornDownEnvironment, teardownSpecBlocker } from './engine-shared.js';
 import { federatedRuntimeEnvVarsForService, hasGcpNativeFederatedGemini } from '../domain/services/workload-identity-federation.js';
 import { runtimeMonitoringCoverageNotice } from '../domain/plan/runtime-monitoring-coverage.js';
 import { incidentEmailSuggestions, monitorsEnvironment } from '../domain/spec/runtime-observation.js';
@@ -79,6 +80,7 @@ import crypto from 'crypto';
 import { fetchWithRetry } from '../utils/fetch-retry.js';
 import { S3_COMPATIBLE_SECRET_KEYS, domainEngineKey, gcpWorkloadLabel, workerWakeQueueName } from '../adapters/providers/gcp/tofu/gcp-engine.backend.js';
 import { configuredWorkerMode, isQueueOnDemandWorker } from '../domain/spec/worker-mode.js';
+import { assessCronScheduleStatus, classifyGcpJobImage, configuredCronMode, type CronJobImageObservation, type ObservedCronScheduleState } from '../domain/spec/cron-schedule-state.js';
 import { GCP_DATABASE_SETUP_ADDRESS, iamDatabaseUser, reviewDedicatedBackupPlan, reviewDedicatedSetupInstance, reviewDedicatedSetupLogin } from '../adapters/providers/gcp/tofu/gcp-dedicated-database.js';
 import { databaseSetupLoginInState, retainedDatabaseSetupLogin } from './gcp-database-setup-state.js';
 import { retainedCloudSqlBackup } from '../adapters/providers/gcp/cloud-sql-backup-run.js';
@@ -575,7 +577,10 @@ export function buildEngineInput(spec: ProjectSpec, environmentName: string, con
         ...(workload === 'web' && service.concurrency !== undefined ? { concurrency: service.concurrency } : {}),
         ...(workload === 'worker' && service.onDemand ? { pendingWorkQuery: service.onDemand.pendingWorkQuery } : {}),
         ...(workload === 'worker' && isQueueOnDemandWorker(service) ? { queueOnDemand: true } : {}),
-        ...(workload === 'job' ? { schedule: service.cronSchedule, timeZone: service.timeZone ?? 'UTC', jobCommand: service.startCommand } : {}),
+        ...(workload === 'job' ? {
+          schedule: service.cronSchedule, timeZone: service.timeZone ?? 'UTC', jobCommand: service.startCommand,
+          ...(service.cronPaused !== undefined ? { cronPaused: service.cronPaused } : {}),
+        } : {}),
         ...(service.extensions && Object.keys(service.extensions).length ? { extensions: service.extensions } : {}),
       };
     });
@@ -1145,12 +1150,19 @@ export interface DomainReadiness {
   name: string;
   status: 'pending' | 'serving';
   verificationRecord?: { name: string; type: 'CNAME'; value: string };
+  trafficRecord?: { name: string; type: 'A'; value: string; replaceCname?: string };
 }
 
-function frontendReadiness(hostname: string, privateService: boolean, observed?: FrontendObservation): DomainReadiness {
-  const proof = privateService ? observed?.records.find(r => r.purpose === 'verification' && r.type === 'CNAME') : undefined;
-  return { name: hostname, status: observed?.publicReady ? 'serving' : 'pending',
-    ...(proof?.values[0] && { verificationRecord: { name: proof.name, type: 'CNAME', value: proof.values[0] } }) };
+function frontendReadiness(frontend: NonNullable<EnvironmentSpec['googleHttpsLoadBalancer']>, privateService: boolean, observed?: FrontendObservation): DomainReadiness[] {
+  const row = (name: string, serving: boolean, proof?: { name: string; values: string[] }, address?: string, replaceCname?: string): DomainReadiness =>
+    ({ name, status: serving ? 'serving' : 'pending',
+      ...(privateService && proof?.values[0] && { verificationRecord: { name: proof.name, type: 'CNAME', value: proof.values[0] } }),
+      ...(!privateService && address && !serving && { trafficRecord: { name, type: 'A', value: address, ...(replaceCname && { replaceCname }) } }) });
+  return [row(frontend.hostname, !!observed?.publicReady, observed?.records.find(r => r.purpose === 'verification' && r.type === 'CNAME')),
+    ...(frontend.externalHostnames ?? []).map(name => {
+      const host = observed?.external?.find(h => h.name === name);
+      return row(name, !!host?.serving, host?.proof, host?.address, host?.replaceCname);
+    })];
 }
 
 export interface InfrastructurePlanResult {
@@ -1474,8 +1486,9 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
   const databaseSpec = environmentSpec!.database;
   const selectedFrontend = environmentSpec!.googleHttpsLoadBalancer;
   let googleHttps: Awaited<ReturnType<typeof planGoogleHttpsRoute>> = {};
-  if (selectedFrontend && environmentSpec?.services[selectedFrontend.service]?.public === false
-    && retainsNativeDomain(context.environment, engineBinding, selectedFrontend.hostname)) {
+  if (selectedFrontend && (environmentSpec?.services[selectedFrontend.service]?.public === false
+    && retainsNativeDomain(context.environment, engineBinding, selectedFrontend.hostname)
+    || selectedFrontend.externalHostnames?.some(h => retainsNativeDomain(context.environment, engineBinding, h)))) {
     return { blocked: ['Keep the existing Cloud Run hostname in place. Review its handoff before preparing private verification.'] };
   }
   if (selectedFrontend || engineBinding.httpsFrontend) {
@@ -1693,8 +1706,8 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
 
   // DNS and hosting use separate saved engine stages: proof, claim, traffic, readiness.
   const desiredDomains = environmentDomains(environmentSpec!);
-  const customDomains = selectedFrontend ? [frontendReadiness(selectedFrontend.hostname,
-    environmentSpec?.services[selectedFrontend.service]?.public === false, googleHttps.observed)] : [];
+  const customDomains = selectedFrontend ? frontendReadiness(selectedFrontend,
+    environmentSpec?.services[selectedFrontend.service]?.public === false, googleHttps.observed) : [];
   const primary = environmentSpec!.domain && desiredDomains[0]?.domain;
   const domainContext = { adapter: context.adapter, gcpProjectId: context.gcpProjectId, region: context.region };
   const nativeDomains: NonNullable<GcpCloudRunEngineInput['domains']> = [];
@@ -1854,8 +1867,8 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
       owner: recoverySource.owner } } : {}),
     secrets: containers, retiredSecrets,
     environmentId: context.environment.id,
-    ...(selectedFrontend ? { httpsLoadBalancer: { hostname: selectedFrontend.hostname, service: selectedFrontend.service, redirectHttp: selectedFrontend.redirectHttp, phase: googleHttps.observed?.phase ?? 'authorize' } }
-      : engineBinding.httpsFrontend ? { retiredHttpsLoadBalancer: engineBinding.httpsFrontend.hostname } : {}),
+    ...(selectedFrontend ? { httpsLoadBalancer: { hostname: selectedFrontend.hostname, service: selectedFrontend.service, externalHostnames: selectedFrontend.externalHostnames, redirectHttp: selectedFrontend.redirectHttp, phase: googleHttps.observed?.phase ?? 'authorize' } }
+      : engineBinding.httpsFrontend ? { retiredHttpsLoadBalancer: engineBinding.httpsFrontend.hostname, retiredExternalHostnames: engineBinding.httpsFrontend.externalHostnames } : {}),
     ...input,
     retiredServices: boundServices.filter((name) => !environmentSpec!.services[name]),
     retainedWebServices: boundServices.filter(name => boundServiceEntries[name]?.serviceId),
@@ -2206,6 +2219,7 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
   let actions = options.teardown ? gcpTeardownActions(ordinary, context, environmentName, placed ? { ...engineBinding, database: undefined } : engineBinding) : ordinary;
   if (host && engineBinding.database && options.teardown) actions = actions.filter(action => action.id !== 'cleanup:leftovers');
   describeFixedWorkerCountChanges(serviceActions, environmentSpec!, 'google_cloud_run_v2_worker_pool.scaling.0.manual_instance_count');
+  describeCronSchedulePauseChanges(serviceActions, environmentSpec!, 'google_cloud_scheduler_job.paused');
   describeStorageAutoTieringChanges(serviceActions, environmentSpec!, 'gcp');
   const boundServiceRecords = (context.environment.platformBindings as { services?: Record<string, { workerPoolName?: string }> }).services ?? {};
   const workerCutoverWarnings = Object.entries(environmentSpec!.services)
@@ -2860,16 +2874,21 @@ export async function applyGcpInfrastructureEngine(ctx: CommandContext, params: 
           const staged = loadBalancerOrigin(envSpec, current);
           const web = envSpec.services[desired.service];
           const prepareOnly = web?.public === false;
-          if (prepareOnly && (retainsNativeDomain(current, saved, hostname) || reviewed.frontend?.phase !== 'authorize' || frontendMembers.some(member =>
-            !isDeepStrictEqual(engineSegmentOf(member)?.addresses, [authorizationAddress])))) {
-            return stop('Only certificate verification can be prepared for a private service.');
+          const hosts = frontendHosts(current.id, hostname, desired.externalHostnames);
+          if (hosts.some((h, i) => (prepareOnly || i > 0) && retainsNativeDomain(current, saved, h.domain))) {
+            return stop('An existing Cloud Run hostname conflicts with the reviewed Google route.');
           }
+          if (prepareOnly && (reviewed.frontend?.phase !== 'authorize' || frontendMembers.some(member => {
+            const addresses = engineSegmentOf(member)?.addresses;
+            return !addresses?.length || !addresses.every(a => hosts.some(h => h.address === a));
+          }))) return stop('Only certificate verification can be prepared for a private service.');
           const observation = await observeGoogleHttps(currentContext, desired, web?.healthCheckPath ?? '/', engine, undefined, staged, prepareOnly);
           if (reviewed.frontend?.phase !== observation.phase || reviewed.frontend.fingerprint !== observation.fingerprint) return stop('The Google certificate or listener changed after review. Prepare a fresh plan.');
           if (!prepareOnly) await verifyFrontendPrerequisites(desired, observation, staged);
           const proofName = observation.records.find(r => r.purpose === 'verification')?.name ?? saved.httpsFrontend?.proofName;
           ctx.repos.environments.updatePlatformBindings(current.id, { engine: { ...saved, httpsFrontend: {
-            hostname, service: desired.service, zone: dnsZoneIdentity(desired.dns), connectionScope: desired.dns.connectionScope, proofName,
+            hostname, service: desired.service, ...(desired.externalHostnames && { externalHostnames: desired.externalHostnames }),
+            zone: dnsZoneIdentity(desired.dns), connectionScope: desired.dns.connectionScope, proofName,
             dnsPublication: saved.httpsFrontend?.dnsPublication ?? (prepareOnly || (observation.phase === 'authorize' && !proofName) ? 'unstarted' : 'attempted'),
             redirectHttpAttempted: saved.httpsFrontend?.redirectHttpAttempted || frontendMembers.some(member => member.id.startsWith('google-http-redirect:') && member.type !== 'destroy'),
           } } });
@@ -2956,24 +2975,24 @@ export async function applyGcpInfrastructureEngine(ctx: CommandContext, params: 
   const env = params.spec.environments[environmentName];
   const selected = env?.googleHttpsLoadBalancer;
   const web = selected && env.services[selected.service];
-  let readback: DomainReadiness | undefined;
+  let readback: DomainReadiness[] | undefined;
   // Publishing the new ownership receipt can take a full review cycle. Read back the proof now.
   if (result.success && selected && web?.public === false && reviewed.frontend?.phase === 'authorize'
     && result.receipts.some(r => r.actionId === 'google-https:' + selected.hostname && r.status === 'succeeded')) {
     try {
       const observed = await observeGoogleHttps({ ...context, environment: current }, selected, web.healthCheckPath ?? '/', engine,
         undefined, loadBalancerOrigin(env, current), true);
-      readback = frontendReadiness(selected.hostname, true, observed);
-      if (!readback.verificationRecord) warnings.push('Google has not returned a verification record yet.');
+      readback = frontendReadiness(selected, true, observed);
+      if (readback.some(r => !r.verificationRecord)) warnings.push('Google has not returned a verification record yet.');
     } catch {
       // The mutation succeeded. Do not invite a second apply or disclose an unverified provider response.
-      readback = { name: selected.hostname, status: 'pending' };
+      readback = frontendReadiness(selected, true);
       warnings.push('Google authorization was created but its DNS record could not be verified.');
     }
   }
   if (document.warnings?.includes(gcpInfrastructureNotes.monitoring)) warnings.push(gcpInfrastructureNotes.monitoring);
   return { kind: 'executed', envName: environmentName, result, ...(warnings.length ? { warnings } : {}),
-    ...(readback && { customDomains: [readback] }) };
+    ...(readback && { customDomains: readback }) };
 }
 
 function sameGrantOrigin(binding: EngineBinding, grant: ReviewedRuntimeSecretGrant): boolean {
@@ -3655,9 +3674,13 @@ async function releaseGcpImage(context: EngineContext, name: string, serviceSpec
   resource: string, kind: WorkloadKind, imageUri: string,
   options: { start?: { startCommand: string | undefined }; cutover?: boolean; reviewed?: Record<string, any> }): Promise<EngineReleaseResult> {
   // Scheduled jobs keep their command. Rollback also preserves the serving service or worker command.
+  const releaseOptions = kind === 'jobs' && serviceSpec.cronPaused === true
+    ? { keepSchedulePaused: true }
+    : kind === 'services' && isQueueOnDemandWorker(serviceSpec)
+      ? { resumeFallbackSchedule: true }
+      : undefined;
   const released = await releaseImage(await context.adapter.engineAccessToken(), context, resource, imageUri, kind,
-    kind === 'jobs' ? undefined : options.start, options.cutover, options.reviewed,
-    kind === 'services' && isQueueOnDemandWorker(serviceSpec) ? { resumeFallbackSchedule: true } : undefined);
+    kind === 'jobs' ? undefined : options.start, options.cutover, options.reviewed, releaseOptions);
   const result: EngineReleaseResult = { service: name, imageUri, ...released };
   if (released.status === 'released' && kind === 'services' && serviceSpec.workloadKind !== 'worker') {
     const { path, strict, oidc } = cloudRunHealthProbe(serviceSpec);
@@ -3737,12 +3760,18 @@ export interface EngineWorkerStatus {
   queue?: { wakeQueue: string; fallbackSchedule: 'ENABLED' | 'PAUSED' | 'ABSENT' | 'UNKNOWN' };
 }
 
+export interface EngineCronScheduleStatus {
+  service: string;
+  mode: ReturnType<typeof configuredCronMode>;
+  schedule?: ObservedCronScheduleState;
+}
+
 /**
- * Read-only status of an engine environment's background workers. An
- * on-demand worker whose waker cannot read pending work keeps running (the
- * waker fails open), so that is reported as a warning with its cost.
+ * Read-only status of an engine environment's background workers and scheduled
+ * jobs. An on-demand worker whose waker cannot read pending work keeps running
+ * (the waker fails open), so that is reported as a warning with its cost.
  */
-export async function engineWorkerStatus(ctx: CommandContext, project: Project, spec: ProjectSpec, environmentName: string): Promise<{ workers: EngineWorkerStatus[]; warnings: string[] } | { blocked: string }> {
+export async function engineWorkerStatus(ctx: CommandContext, project: Project, spec: ProjectSpec, environmentName: string): Promise<{ workers: EngineWorkerStatus[]; schedules?: EngineCronScheduleStatus[]; warnings: string[] } | { blocked: string }> {
   const environmentSpec = spec.environments[environmentName];
   if (!environmentSpec) return { blocked: `The spec has no environment "${environmentName}".` };
   const context = await resolveEngineContext(ctx, project, spec, environmentName);
@@ -3750,11 +3779,36 @@ export async function engineWorkerStatus(ctx: CommandContext, project: Project, 
   const token = await context.adapter.engineAccessToken();
   const bound = parseHostingBindings(context.environment).services ?? {};
   const workers: EngineWorkerStatus[] = [];
+  const schedules: EngineCronScheduleStatus[] = [];
   const warnings: string[] = await gcpSecretScopeNotes(ctx, project, spec, environmentName, { gcpProjectId: context.gcpProjectId,
     runtimeServiceAccountEmail: context.runtimeServiceAccountEmail,
     accessToken: async () => token,
     runtimeSecretGrantOrigins: (context.environment.platformBindings as { engine?: EngineBinding }).engine?.runtimeSecretGrantOrigins });
   for (const [name, service] of Object.entries(environmentSpec.services)) {
+    if (service.workloadKind === 'cron') {
+      const target = hostingWorkloadTarget(bound[name]);
+      const resource = target?.kind === 'jobs' ? target.resource : undefined;
+      if (!resource) {
+        schedules.push({ service: name, mode: configuredCronMode(service) });
+        continue;
+      }
+      const observed = await readJobScheduleState(token, context, resource);
+      let imageState: CronJobImageObservation | undefined;
+      if (observed === 'PAUSED' && service.cronPaused !== true) {
+        try {
+          const liveJob = await cloudRunGet(token, context.gcpProjectId, context.region, resource, 'jobs');
+          imageState = liveJob.state === 'present'
+            ? classifyGcpJobImage(workloadContainers('jobs', liveJob.value)[0]?.image as string | undefined)
+            : liveJob.state;
+        } catch {
+          imageState = 'unknown';
+        }
+      }
+      const assessment = assessCronScheduleStatus({ serviceName: name, cronPaused: service.cronPaused, observed, imageState });
+      schedules.push({ service: name, mode: assessment.mode, schedule: assessment.schedule });
+      if (assessment.warning) warnings.push(assessment.warning);
+      continue;
+    }
     if (service.workloadKind !== 'worker') continue;
     const status: EngineWorkerStatus = { service: name, mode: configuredWorkerMode(service) };
     const target = hostingWorkloadTarget(bound[name]);
@@ -3807,5 +3861,5 @@ export async function engineWorkerStatus(ctx: CommandContext, project: Project, 
     }
     workers.push(status);
   }
-  return { workers, warnings };
+  return { workers, ...(schedules.length ? { schedules } : {}), warnings };
 }

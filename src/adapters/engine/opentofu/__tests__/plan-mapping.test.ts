@@ -248,6 +248,26 @@ describe('adopting interrupted creates', () => {
       expect(actions[0]?.diff).toContainEqual({ field: type + '.member' });
     }
   });
+  it.each(['create', 'delete', 'create,delete', 'delete,create'])('blocks an import combined with %s at the same address', (order) => {
+    const address = 'google_cloud_run_v2_service.web';
+    const parsed = parseEnginePlan(JSON.stringify({ resource_changes: [{
+      address, type: 'google_cloud_run_v2_service', mode: 'managed',
+      change: { actions: order.split(','), importing: { id: 'private-import-id' } },
+    }] }));
+    expect(parsed).toEqual({ changes: [], unsupported: [address] });
+    const result = translateEnginePlan({ provider: 'gcp', parsed, configuration, segment });
+    expect(result.actions).toEqual([]);
+    expect(result.blockers).toHaveLength(1);
+  });
+
+  it.each([false, {}, { id: ' ' }, { id: 42 }])('rejects an import without an explicit ID (%j)', (importing) => {
+    const address = 'google_cloud_run_v2_service.web';
+    const parsed = parseEnginePlan(JSON.stringify({ resource_changes: [{
+      address, type: 'google_cloud_run_v2_service', mode: 'managed', change: { actions: ['no-op'], importing },
+    }] }));
+    expect(parsed).toEqual({ changes: [], unsupported: [address] });
+  });
+
   it('turns an engine import into a confirm-gated adoption action', () => {
     const parsed = parseEnginePlan(JSON.stringify({ resource_changes: [{
       address: 'google_sql_database_instance.db', type: 'google_sql_database_instance', mode: 'managed',

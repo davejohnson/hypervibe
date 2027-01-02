@@ -29,6 +29,7 @@ func TestCLILeavesFreshStateUntouched(t *testing.T) {
 		{"inspect --input -", `{"provider":"cloudrun","scope":"fixture-project"}`, 1, "bootstrap"},
 		{"inspect --input -", `{"provider":"cloudrun","scope":"fixture-project","limit":1}`, 1, `{"command":"hv_inspect","input":{"provider":"cloudrun","scope":"fixture-project"}}`},
 		{"inspect --json --input -", `{"provider":"aws","scope":"123456789012"}`, 1, "MISSING_CONNECTION"},
+		{"inspect --json --input -", `{"provider":"aws","resource":"database","region":"us-west-2"}`, 1, "stop_and_report"},
 		{"inspect --json --input -", `{}` + "\n" + `{}`, 1, "VALIDATION"},
 		{"inspect --json --input -", "", 1, "VALIDATION"},
 	} {

@@ -30,6 +30,10 @@ func TestRejectedInputNeverFallsBackToDiscovery(t *testing.T) {
 		`{"provider":"aws","limit":1.2}`, `{"provider":"aws","scope":"secret=fixture","limit":1}`,
 		`{"provider":"cloudrun","scope":"glpat-aaaaaaaaaaaaaaaaaaaa"}`,
 		`{"provider":"aws","scope":"other-project","limit":1}`,
+		`{"region":"us-west-2"}`, `{"provider":"aws","region":"us-west-2"}`,
+		`{"provider":"aws","region":"us-west-2","limit":1}`,
+		`{"provider":"aws","resource":"connection","region":null}`,
+		`{"provider":"aws","resource":"connection","region":"us-west-2","scope":"other-project"}`,
 	} {
 		r := cmd.Execute(t.Context(), []byte(raw))
 		if r.OK || r.Data != nil || r.Error == nil || r.Error.Code != "VALIDATION" ||
@@ -74,8 +78,17 @@ func TestTokenInsideProjectIDCannotReachSetupOrRetry(t *testing.T) {
 	}
 }
 
+func checkInspectionStopped(t *testing.T, cmd ReadCommand, raw string) {
+	t.Helper()
+	r := cmd.Execute(t.Context(), []byte(raw))
+	if r.OK || r.Error == nil || r.Error.Code != "UNSUPPORTED" || r.Error.Details.ConnectionSetup != nil ||
+		r.AgentInstruction == nil || r.AgentInstruction.Action != "stop_and_report" || !strings.Contains(r.Error.Message, "Preserve the files") {
+		t.Errorf("existing state must block %s without a new credential request", raw)
+	}
+}
+
 func TestRecheckStateOnEachRequest(t *testing.T) {
-	for _, name := range []string{"plugins.json", "hypervibe.db", "hypervibe.db-wal"} {
+	for _, name := range []string{"plugins.json", "hypervibe.db", "hypervibe.db-wal", "hypervibe.db-shm", "other"} {
 		t.Run(name, func(t *testing.T) {
 			cmd := candidate(t)
 			dir := os.Getenv("HYPERVIBE_DATA_DIR")
@@ -90,12 +103,8 @@ func TestRecheckStateOnEachRequest(t *testing.T) {
 			if err := os.WriteFile(path, []byte("untouched"), 0600); err != nil {
 				t.Fatal(err)
 			}
-			for _, raw := range []string{"{}", `{"provider":"cloudrun"}`} {
-				r := cmd.Execute(t.Context(), []byte(raw))
-				if r.OK || r.Error.Code != "UNSUPPORTED" || r.Error.Details.ConnectionSetup != nil {
-					t.Errorf("existing state must block %s without a new credential request", raw)
-				}
-			}
+			checkInspectionStopped(t, cmd, "{}")
+			checkInspectionStopped(t, cmd, `{"provider":"cloudrun"}`)
 			if got, err := os.ReadFile(path); err != nil || string(got) != "untouched" {
 				t.Errorf("state was changed: %v", err)
 			}

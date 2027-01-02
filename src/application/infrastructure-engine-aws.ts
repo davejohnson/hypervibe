@@ -23,7 +23,7 @@ import { residencyWarnings } from './data-residency.js';
 import { isQueueOnDemandWorker, workerWakeEnvNames } from '../domain/spec/worker-mode.js';
 import { secretServiceScopeProblems } from '../domain/services/secret-service-scope.js';
 import { federatedAwsOutboundAudiences, federatedRuntimeEnvVarsForService } from '../domain/services/workload-identity-federation.js';
-import { afterWorkloads, managedRuntimeKeys, preflightKeyRetirements, retireRuntimeKey, describeFixedWorkerCountChanges, describeStorageAutoTieringChanges, forgetTornDownEnvironment, teardownSpecBlocker, lastEnvironmentRemovalHint, openTofuEngine, planEngineSecrets, recordEnginePlan, removeProjectCall, retainedFileBackupWarning } from './engine-shared.js';
+import { afterWorkloads, managedRuntimeKeys, preflightKeyRetirements, retireRuntimeKey, describeCronSchedulePauseChanges, describeFixedWorkerCountChanges, describeStorageAutoTieringChanges, forgetTornDownEnvironment, teardownSpecBlocker, lastEnvironmentRemovalHint, openTofuEngine, planEngineSecrets, recordEnginePlan, removeProjectCall, retainedFileBackupWarning } from './engine-shared.js';
 import crypto from 'crypto';
 import { awsProjectOperatorAuthentication, awsProjectStateBucket } from './aws-project-operator.js';
 import { projectStateBindingSchema } from '../domain/spec/project-engine-state.js';
@@ -486,6 +486,7 @@ export function buildAwsEngineInput(spec: ProjectSpec, environmentName: string, 
       };
     })(),
     jobs: withImage.filter(([, service]) => service.workloadKind === 'cron').map(([logicalName, service]) => ({
+      ...(service.cronPaused !== undefined ? { paused: service.cronPaused } : {}),
       logicalName, resourceName: name(logicalName), initialImageUri: running[logicalName] ?? imageUri!, ...workloadEnv(logicalName),
       schedule: service.cronSchedule!, timeZone: service.timeZone ?? 'UTC', ...(service.startCommand ? { command: ['sh', '-c', service.startCommand] } : {}),
     })),
@@ -944,6 +945,7 @@ export async function planAwsInfrastructureEngine(ctx: CommandContext, params: {
     ? { ...action, dependsOn: [...new Set([...(action.dependsOn ?? []), ...prerequisites])] } : action);
   for (const review of built.domainReviews) describeAwsAliasChange(engineActions, review);
   describeFixedWorkerCountChanges(engineActions, environmentSpec, 'aws_ecs_service.desired_count');
+  describeCronSchedulePauseChanges(engineActions, environmentSpec, 'aws_scheduler_schedule.state');
   describeStorageAutoTieringChanges(engineActions, environmentSpec, 'aws');
   // What the environment's own plan creates is filled in after it: the query credential and each waker's secret.
   const queryCredential = Boolean(environmentSpec.database) && (appLogin || !binding.database?.querySecretArn || engineActions.some(action => action.id === 'database-query:credential' && action.type !== 'noop'));

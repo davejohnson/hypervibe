@@ -8,7 +8,8 @@ import { getGcpProjectSetupContribution, runGcpProjectSetup } from '../domain/se
 import { canonicalJsonSha256 } from '../lib/canonical-json.js';
 import { productionSource } from '../lib/production-source.js';
 import { inspectGoogleDnsZone, outsideGoogleDns } from '../adapters/dns-observation/discover-zone.js';
-import { publicZone } from '../adapters/providers/gcp/tofu/public-zone.js';
+import { publicZone, zoneRecordAccess } from '../adapters/providers/gcp/tofu/public-zone.js';
+import { gcpBootstrapServiceAccountEmail } from '../adapters/providers/gcp/gcp-identities.js';
 import { operatorLogin } from '../lib/operator-login.js';
 import { googleAccessTarget } from './cloud-login.js';
 import type { CommandContext } from './context.js';
@@ -79,8 +80,8 @@ export async function prepareGoogleDnsApi(ctx: CommandContext, project: string, 
   return { projectId, enabled: true as const };
 }
 
-export async function reviewDnsZone(ctx: CommandContext, project: string, environment: string, authorization: SetupAuthorization) {
-  const { identity, setup, projectId, token, declared, observeApiEnabled, verifyTarget } = await dnsOperator(ctx, project, environment);
+async function dnsZoneTarget(ctx: CommandContext, project: string, environment: string) {
+  const { identity, setup, projectId, token, declared, deploy, observeApiEnabled, verifyTarget } = await dnsOperator(ctx, project, environment);
   const domain = declared.googleDnsZone;
   if (!domain) throw new HvError('VALIDATION', 'Set googleDnsZone in this Google environment before requesting a DNS zone.');
   if (!await observeApiEnabled()) throw new HvError('VALIDATION', 'Enable Cloud DNS in this project first.');
@@ -93,6 +94,39 @@ export async function reviewDnsZone(ctx: CommandContext, project: string, enviro
     if (verifyTarget().declared?.googleDnsZone !== domain) throw new HvError('VALIDATION', 'The selected domain changed.');
     return result;
   };
+  return { identity, setup, projectId, deploy, domain, source, observe };
+}
+
+export async function prepareDnsRecordAccess(ctx: CommandContext, project: string, environment: string,
+  authorization: SetupAuthorization, scope: string) {
+  const { identity, setup, projectId, deploy, domain, source, observe } = await dnsZoneTarget(ctx, project, environment);
+  const zone = publicZone(projectId, domain);
+  if (scope !== domain || deploy !== gcpBootstrapServiceAccountEmail(projectId) ||
+      !getGcpProjectSetupContribution(setup.projectId, projectId, zone.id)) {
+    throw new HvError('VALIDATION', 'Select the original Google DNS zone and its project deployment account.');
+  }
+  const live = await observe();
+  if (live.status !== 'found' || live.zoneId !== zone.resource.name) {
+    throw new HvError('VALIDATION', 'Google could not confirm the original public zone.');
+  }
+  const nativeId = live.providerNativeId;
+  const result = await runGcpProjectSetup({
+    ...setup, authorization, contribution: zoneRecordAccess(projectId, domain),
+    authenticationScope: canonicalJsonSha256({ ...identity, domain, nativeId, deploy, source: source ?? null }),
+    dnsRecordAccess: { domain, nativeId, projectNumber: identity.project.slice('projects/'.length), observe },
+  });
+  if (!result.success) throw new HvError('PROVIDER_ERROR', result.error ?? 'DNS access setup failed.');
+  const actions = result.actions?.filter(action => action.type !== 'noop');
+  if (authorization.mode === 'preview' && actions?.length) {
+    if (!result.planId) throw new HvError('PROVIDER_ERROR', 'Google DNS access needs a saved review.');
+    const message = 'Allow ' + deploy + ' to read and change DNS records in ' + domain + '? This leaves traffic and nameservers unchanged.';
+    return { projectId, domain, message, planId: result.planId, htmlPath: result.htmlPath, actions };
+  }
+  return { projectId, domain, enabled: true as const };
+}
+
+export async function reviewDnsZone(ctx: CommandContext, project: string, environment: string, authorization: SetupAuthorization) {
+  const { identity, setup, projectId, domain, source, observe } = await dnsZoneTarget(ctx, project, environment);
   const { id, configuration, resource } = publicZone(projectId, domain);
   const previous = getGcpProjectSetupContribution(setup.projectId, projectId, id);
   const live = await observe();

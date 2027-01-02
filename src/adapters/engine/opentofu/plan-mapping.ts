@@ -109,13 +109,18 @@ export function parseEnginePlan(json: string): ParsedEnginePlan {
       throw new Error('OpenTofu plan contains a resource change without an address.');
     }
     const classified = classify(raw.change?.actions);
-    // An import with no other change is adoption, not a no-op: state gains a resource.
-    const action = raw.change?.importing && (classified === 'noop' || classified === 'update') ? 'import' : classified;
-    if (action === 'unsupported') {
+    const importing = raw.change?.importing;
+    // A single reviewed import can include an in-place update. Never drop
+    // adoption from the review to make room for a destructive operation.
+    if (classified === 'unsupported' || (importing != null && (
+      (classified !== 'noop' && classified !== 'update') || typeof importing !== 'object' ||
+      !('id' in importing) || typeof importing.id !== 'string' || !importing.id.trim()
+    ))) {
       unsupported.push(raw.address);
       continue;
     }
-    if (raw.mode === 'data' || action === 'read') continue;
+    if (raw.mode === 'data' || classified === 'read') continue;
+    const action = importing == null ? classified : 'import';
     const paths = classified === 'noop' ? [] : changedPaths(raw.change?.before, raw.change?.after, raw.change?.after_unknown);
     const { facts: access, approve } = reviewedAccess(raw.type, raw.change ?? {}, classified, paths);
     const oldCopy = (action === 'delete' || action === 'replace') && previousRecoveryCopy(raw);

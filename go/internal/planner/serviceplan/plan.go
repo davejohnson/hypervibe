@@ -1,6 +1,6 @@
-// Package cloudrun previews service actions and checks saved OpenTofu reviews.
+// Package serviceplan previews service actions and checks saved Cloud Run reviews.
 // It has no credentials or apply capability.
-package cloudrun
+package serviceplan
 
 import (
 	"encoding/json/jsontext"
@@ -13,7 +13,7 @@ import (
 	"strings"
 )
 
-const service = "google_cloud_run_v2_service"
+const cloudRun = "google_cloud_run_v2_service"
 const invoker = "google_cloud_run_v2_service_iam_member"
 
 // Inspection carries paths and closed access labels. Provider values stay
@@ -24,11 +24,12 @@ type Inspection struct {
 }
 
 type Resource struct {
-	ID             string   `json:"actionId"`
-	Kind           string   `json:"kind"`
-	Name           string   `json:"name"`
-	Billable       bool     `json:"billable"`
-	CostAttributes []string `json:"costAttributes"`
+	ID              string   `json:"actionId"`
+	Kind            string   `json:"kind"`
+	Name            string   `json:"name"`
+	Billable        bool     `json:"billable"`
+	RequiresConfirm bool     `json:"requiresConfirm"`
+	CostAttributes  []string `json:"costAttributes"`
 }
 
 type Change struct {
@@ -52,7 +53,7 @@ type Access struct {
 // Only the closed labels produced by reviewedAccess for a web service
 // and its public invoker may cross the plan boundary.
 func (f Access) recognized(kind string) bool {
-	if kind == service {
+	if kind == cloudRun {
 		if f.From != "existing access rule" {
 			return false
 		}
@@ -138,11 +139,11 @@ type Operation struct {
 }
 
 type Action struct {
-	ID, Service, Type         string
-	Operations                []Operation
-	Fields                    []string
-	Access                    []Access
-	Billable, RequiresConfirm bool
+	ID, Provider, Service, Type string
+	Operations                  []Operation
+	Fields                      []string
+	Access                      []Access
+	Billable, RequiresConfirm   bool
 }
 
 type Plan struct {
@@ -161,6 +162,7 @@ func (p Plan) Confirmations() []string {
 }
 
 var addressPattern = regexp.MustCompile(`^[a-z][a-z0-9_]*\.[a-z_][a-z0-9_]*$`)
+var nonKeyChar = regexp.MustCompile(`[^a-z0-9_]`)
 
 func (c Change) valid() bool {
 	if !addressPattern.MatchString(c.Address) || !strings.HasPrefix(c.Address, c.Type+".") ||
@@ -198,15 +200,144 @@ func (c Change) valid() bool {
 	}
 }
 
-// The captured mappings cover web services and their public invokers.
-// A missing access review must not turn a grant into an ordinary update.
-func (m Resource) supports(c Change) bool {
-	if m.Kind != "service" || m.Name == "" || m.ID != "service:"+m.Name ||
-		!m.Billable || len(m.CostAttributes) == 0 {
+func (m Resource) supports(provider string, c Change, resources map[string]Resource) bool {
+	if m.Kind != "service" || m.Name == "" || m.ID != "service:"+m.Name {
 		return false
 	}
+	// The three builders use the same service key. A different service
+	// must not supply the confirmation just because its ID matches its name.
+	key := nonKeyChar.ReplaceAllString(strings.ToLower(m.Name), "_")
+	if c.Type == invoker {
+		// Engine keys lose case, but approval IDs must agree exactly.
+		if service, ok := resources[cloudRun+"."+key]; ok && service.ID != m.ID {
+			return false
+		}
+		key += "_public"
+	}
+	if c.Address != c.Type+"."+key {
+		return false
+	}
+	if (c.Action == "delete" || c.Action == "import") && (c.ConfirmAccess && !c.UpdateOnImport || slices.Contains(c.Attributes, "*")) {
+		return false
+	}
+	if m.RequiresConfirm && (c.Action != "delete" || provider == "gcp") {
+		return false
+	}
+	switch provider {
+	case "aws":
+		return c.Type == "aws_ecs_express_gateway_service" && c.reviewedAWSNetwork() &&
+			m.serviceChange(c, "primary_container.*.environment.*.value",
+				"scaling_target.*.min_task_count", "scaling_target.*.max_task_count", "cpu", "memory")
+	case "azure":
+		return c.Type == "azurerm_container_app" && c.reviewedAzureIngress() &&
+			m.serviceChange(c, "template.*.container.*.env.*.value",
+				"template.*.min_replicas", "template.*.max_replicas",
+				"template.*.container.*.cpu", "template.*.container.*.memory")
+	case "gcp":
+		if !c.reviewedCloudRun() {
+			return false
+		}
+		// Retired services and worker migrations omit the cost paths.
+		return c.Action == "delete" && m.CostAttributes == nil ||
+			m.priced("template.*.scaling.*.min_instance_count", "template.*.scaling.*.max_instance_count",
+				"template.*.containers.*.resources.*.limits.cpu", "template.*.containers.*.resources.*.limits.memory")
+	}
+	return false
+}
+
+// The parser reports network changes on existing gateways only.
+func (c Change) reviewedAWSNetwork() bool {
+	if (c.Action == "create" || c.Action == "delete") &&
+		(!slices.Contains(c.Attributes, "service_name") || !slices.Contains(c.Attributes, "network_configuration")) {
+		return false
+	}
+	if c.Action == "replace" && slices.Contains(c.Attributes, "network_configuration") {
+		return c.ConfirmAccess && len(c.Access) == 1 && c.Access[0] == (Access{
+			Field: "network_configuration", From: "existing access rule", To: "access rule changed, details not reviewed",
+		})
+	}
+	return !c.ConfirmAccess && len(c.Access) == 0
+}
+
+// Container Apps include the current ingress even for a no-op.
+func (c Change) reviewedAzureIngress() bool {
+	const public = "internet ingress enabled"
+	const internal = "internal ingress only"
+	if len(c.Access) != 1 || c.Access[0].Field != "ingress.0.external_enabled" {
+		return false
+	}
+	f := c.Access[0]
+	changed := false
+	for _, path := range c.Paths {
+		if len(path) == 0 || path[0].Name != "ingress" {
+			continue
+		}
+		// An unknown ingress block cannot prove that access stayed the same.
+		if len(path) < 3 || path[1] != (Step{Name: "0", Index: true}) {
+			return false
+		}
+		if path[2].Name == "external_enabled" {
+			if len(path) != 3 || changed {
+				return false
+			}
+			changed = true
+		}
+	}
+	if c.Action == "delete" {
+		return slices.Contains(c.Attributes, "name") && changed && (f.From == public || f.From == internal) && f.To == "resource absent"
+	}
+	if f.To != public && f.To != internal {
+		return false
+	}
+	if c.Action == "create" {
+		return slices.Contains(c.Attributes, "name") && changed && f.From == "resource absent" && c.ConfirmAccess == (f.To == public)
+	}
+	return (f.From == public || f.From == internal) && changed == (f.From != f.To) && c.ConfirmAccess == changed
+}
+
+func (m Resource) priced(costs ...string) bool {
+	for _, cost := range costs {
+		if !slices.Contains(m.CostAttributes, cost) {
+			return false
+		}
+	}
+	return m.Billable
+}
+
+func (m Resource) serviceChange(c Change, envValue string, costs ...string) bool {
+	// A recovered declaration can omit pricing entirely. If pricing is
+	// present, it still has to belong to this provider.
+	if c.Action == "delete" && !m.Billable && m.CostAttributes == nil {
+		return m.RequiresConfirm
+	}
+	if !m.priced(costs...) {
+		return false
+	}
+	if c.Action != "update" && !c.UpdateOnImport {
+		return !slices.Contains(c.Attributes, "*")
+	}
+	// An unknown parent could also hide unrelated changes.
+	fields := append(costs, envValue)
+	for _, path := range c.Paths {
+		if len(path) > 1 && path[1].Name != "0" {
+			return false
+		}
+		if !slices.ContainsFunc(fields, func(field string) bool {
+			return len(path) == strings.Count(field, ".")+1 && overlaps(path, field)
+		}) {
+			return false
+		}
+	}
+	return true
+}
+
+// A missing access review must not turn a grant into an ordinary update.
+func (c Change) reviewedCloudRun() bool {
 	fields := make(map[string]bool)
 	for _, fact := range c.Access {
+		if c.Action == "delete" && (fact.From == "resource absent" || fact.To != "resource absent") {
+			return false
+		}
 		if !fact.recognized(c.Type) || fields[fact.Field] ||
 			fact.From != fact.To && fact.To != "resource absent" && !c.ConfirmAccess {
 			return false
@@ -214,7 +345,10 @@ func (m Resource) supports(c Change) bool {
 		fields[fact.Field] = true
 	}
 	switch c.Type {
-	case service:
+	case cloudRun:
+		if c.Action == "delete" {
+			return slices.Contains(c.Attributes, "name")
+		}
 		if c.Action == "update" || c.Action == "replace" || c.UpdateOnImport {
 			for _, key := range []string{"ingress", "iap_enabled"} {
 				if slices.Contains(c.Attributes, key) && !fields[key] {
@@ -241,22 +375,25 @@ func decode(raw []byte, dst any) error {
 }
 
 // Preview reads a recorded observation from the TypeScript engine.
-func Preview(raw []byte) (Plan, error) {
+func Preview(provider string, raw []byte) (Plan, error) {
 	var in struct {
 		Parsed    *Inspection         `json:"parsed"`
 		Resources map[string]Resource `json:"resources"`
 	}
 	if decode(raw, &in) != nil {
-		return Plan{}, errors.New("incomplete Cloud Run observation")
+		return Plan{}, errors.New("incomplete service observation")
 	}
-	return in.Parsed.Preview(in.Resources)
+	return in.Parsed.Preview(provider, in.Resources)
 }
 
 // Blockers accompany the visible actions so one valid service cannot hide
 // an unsupported operation on another address.
-func (in *Inspection) Preview(resources map[string]Resource) (Plan, error) {
+func (in *Inspection) Preview(provider string, resources map[string]Resource) (Plan, error) {
+	if provider != "aws" && provider != "azure" && provider != "gcp" {
+		return Plan{}, errors.New("unsupported service provider")
+	}
 	if in == nil || resources == nil || in.Changes == nil || in.Unsupported == nil || len(in.Changes)+len(in.Unsupported) == 0 {
-		return Plan{}, errors.New("incomplete Cloud Run observation")
+		return Plan{}, errors.New("incomplete service observation")
 	}
 	var plan Plan
 	seen := make(map[string]bool)
@@ -283,8 +420,8 @@ func (in *Inspection) Preview(resources map[string]Resource) (Plan, error) {
 			}
 			continue
 		}
-		if !m.supports(c) {
-			return Plan{}, errors.New("unsupported Cloud Run mapping")
+		if !m.supports(provider, c, resources) {
+			return Plan{}, errors.New("unsupported service mapping")
 		}
 		groups[m.ID] = append(groups[m.ID], c)
 	}
@@ -294,14 +431,14 @@ func (in *Inspection) Preview(resources map[string]Resource) (Plan, error) {
 		}
 	}
 	for id, changes := range groups {
-		plan.Actions = append(plan.Actions, summarize(id, changes, resources))
+		plan.Actions = append(plan.Actions, summarize(provider, id, changes, resources))
 	}
 	slices.SortFunc(plan.Actions, func(a, b Action) int { return strings.Compare(a.ID, b.ID) })
 	return plan, nil
 }
 
-func summarize(id string, changes []Change, mappings map[string]Resource) Action {
-	a := Action{ID: id, Service: mappings[changes[0].Address].Name, Type: "noop"}
+func summarize(provider, id string, changes []Change, mappings map[string]Resource) Action {
+	a := Action{ID: id, Provider: provider, Service: mappings[changes[0].Address].Name, Type: "noop"}
 	var creates, deletes, replaces bool
 	for _, c := range changes {
 		for _, fact := range c.Access {

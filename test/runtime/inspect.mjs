@@ -90,17 +90,35 @@ try {
   const missing = await inspect({ provider: 'fixture-uninstalled' }, 'VALIDATION', 'stop_and_report');
   assert.deepEqual(missing.error.details.providers, names.sort(), 'Offer only registered providers');
 
-  const connection = { provider: 'cloudrun', scope: 'fixture-project', resource: 'connection' };
-  const rejected = await inspect({ ...connection, limit: 1 }, 'VALIDATION', 'continue');
-  const retry = rejected.error.details.suggestedCall;
-  assert.deepEqual(retry, { command: 'hv_inspect', input: connection }, 'Retry must remove only the invalid limit');
+  const setupFields = {};
+  for (const [provider, scope, region, method] of [
+    ['aws', '123456789012', 'us-west-2', 'sign-in'],
+    ['azure', 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa', 'westus2', 'sign-in'],
+    ['cloudrun', 'fixture-project', 'us-central1', 'bootstrap'],
+  ]) {
+    const connection = { provider, scope, resource: 'connection' };
+    const rejected = await inspect({ ...connection, limit: 1 }, 'VALIDATION', 'continue');
+    const retry = rejected.error.details.suggestedCall;
+    assert.deepEqual(retry, { command: 'hv_inspect', input: connection }, 'Retry must remove only the invalid limit');
+    for (const extra of [{ region }, { region, limit: 1 }]) {
+      const regional = await inspect({ ...connection, ...extra }, 'VALIDATION', 'continue');
+      assert.deepEqual(regional.error.details.suggestedCall, retry, 'Retry must keep the same connection');
+    }
 
-  const blocked = await inspect(retry.input, 'MISSING_CONNECTION', 'ask_user');
-  const setup = blocked.error.details.connectionSetup;
-  assert.equal(setup.provider, connection.provider);
-  assert.equal(setup.scope, connection.scope);
-  assert.equal(setup.setupMethod, 'bootstrap');
+    const blocked = await inspect(retry.input, 'MISSING_CONNECTION', 'ask_user');
+    const setup = blocked.error.details.connectionSetup;
+    assert.equal(setup.provider, provider);
+    assert.equal(setup.scope, scope);
+    assert.equal(setup.setupMethod, method);
+    setupFields[provider] = Object.keys(setup).sort();
+  }
   assert.deepEqual(protocolErrors, []);
+
+  console.log(JSON.stringify({
+    inputs: Object.keys(tool.inputSchema.properties).sort(),
+    resources: Object.fromEntries(providers.map(p => [p.provider, p.resources.toSorted()])),
+    setupFields,
+  }));
 } finally {
   try {
     await client.close();

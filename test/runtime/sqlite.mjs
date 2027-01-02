@@ -4,14 +4,16 @@ import { spawnSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { endianness, tmpdir } from 'node:os';
 import path from 'node:path';
+import Database from 'better-sqlite3';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { getDefaultEnvironment, StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 
 const command = path.resolve(process.argv[2]);
 const history = JSON.parse(readFileSync(new URL(
   '../../src/adapters/db/__tests__/fixtures/historical-migration-objects.json', import.meta.url), 'utf8'));
-const dir = mkdtempSync(path.join(tmpdir(), 'hv-sqlite-'));
-const env = { ...getDefaultEnvironment(), HOME: dir, USERPROFILE: dir, HYPERVIBE_DATA_DIR: dir };
+const home = mkdtempSync(path.join(tmpdir(), 'hv-sqlite-'));
+const dir = mkdtempSync(path.join(home, 'state-'));
+const env = { ...getDefaultEnvironment(), HOME: home, USERPROFILE: home, HYPERVIBE_DATA_DIR: dir };
 process.env.HYPERVIBE_DATA_DIR = dir;
 process.env.HYPERVIBE_SECRET_KEY = '00'.repeat(32);
 const { initializeDatabase, SqliteAdapter } = await import('../../.build/runtime-source/adapters/db/sqlite.adapter.js');
@@ -36,7 +38,7 @@ async function call(name, input) {
   const mcp = await client.callTool({ name: 'hv_' + name, arguments: input });
   assert.deepEqual(mcp.structuredContent, result);
   assert.equal(mcp.isError ?? false, !result.ok);
-  assert.doesNotMatch(cli.stdout + cli.stderr + JSON.stringify(mcp), /fixture-secret|untrusted-marker|sk-proj-|_ghp_|SG\./);
+  assert.doesNotMatch(cli.stdout + cli.stderr + JSON.stringify(mcp), /fixture-secret|untrusted-marker|private-plan-text|sk-proj-|_ghp_|SG\./);
   assert.deepEqual(snapshot(), before, 'inspection changed SQLite files or permissions');
   return { result, mcp };
 }
@@ -64,6 +66,7 @@ async function blocked(input) {
   assert.equal(result.ok, false);
   assert.equal(result.agentInstruction.action, 'stop_and_report');
   assert.equal(result.error.details?.connectionSetup, undefined);
+  assert.equal(result.error.details?.suggestedCall, undefined);
   assert.equal(result.data, undefined);
 }
 
@@ -72,6 +75,8 @@ try {
   assert.equal((await inspect()).ok, true);
   const file = path.join(dir, 'hypervibe.db');
   const db = initializeDatabase(file).getDb();
+  const version = db => db.prepare('SELECT max(version) FROM schema_migrations').pluck().get();
+  const current = version(db);
   const empty = await inspect();
   assert(empty.data.providers.every(provider => provider.connections.length === 0));
   await blocked({ provider: 'aws' });
@@ -87,6 +92,7 @@ try {
   assert.deepEqual(providers.find(p => p.provider === 'aws').connections, [{ scope: null, status: 'verified' }]);
   assert.deepEqual(providers.find(p => p.provider === 'azure').connections, [{ scope: 'team/*', status: 'failed' }]);
   await blocked({ provider: 'aws', resource: 'connection' });
+  await blocked({ provider: 'aws', scope: '123456789012', resource: 'connection', region: 'us-west-2' });
   db.pragma('wal_checkpoint(TRUNCATE)');
   assert.equal((await connections()).status, 'pending');
   db.pragma('cache_size = 2');
@@ -160,8 +166,56 @@ try {
   writeFileSync(file, base);
   const { checkRuns } = await import('./runs.mjs');
   await checkRuns(initializeDatabase(file).getDb(), client, call);
+  SqliteAdapter.resetInstance();
+
+  // Both Go reads must see the archived schema before TypeScript upgrades it.
+  assert.deepEqual(readdirSync(dir), ['hypervibe.db']);
+  writeFileSync(file, '');
+  const old = new Database(file);
+  try {
+    old.exec(readFileSync(new URL('../../src/adapters/db/__tests__/fixtures/schema-6.sql', import.meta.url), 'utf8'));
+    old.exec(readFileSync(new URL('./runs-v0.1.14.sql', import.meta.url), 'utf8'));
+    assert.equal(version(old), 6);
+  } finally {
+    old.close();
+  }
+  const attempts = [];
+  for (const [runId, status, steps] of [
+    ['3fd2ab3b-4c09-4a98-9cf0-1129f4a372b2', 'succeeded', [1, 2, 3, 3]],
+    ['de5a52ee-f608-4631-b3f0-e565a6483af3', 'failed', [1]],
+  ]) {
+    const input = { action: 'get', project: 'store', env: 'prod', runId };
+    const { result } = await call('runs', input);
+    assert.equal(result.data?.run.status, status, result.error?.message);
+    assert.equal(result.agentInstruction?.action, status === 'failed' ? 'stop_and_report' : undefined);
+    attempts.push({ input, steps, result });
+  }
+  for (const { input, steps, result } of attempts) {
+    const cli = spawnSync(process.execPath, ['--import', new URL('./offline.mjs', import.meta.url).href,
+      path.resolve(import.meta.dirname, '../../.build/runtime-source/index.js'), 'runs', '--input', '-', '--json', '--non-interactive'], {
+      cwd: home, env: { ...env, HYPERVIBE_SECRET_KEY: process.env.HYPERVIBE_SECRET_KEY },
+      input: JSON.stringify(input), encoding: 'utf8', timeout: 15_000,
+    });
+    if (cli.error) throw cli.error;
+    assert.equal(cli.status, 0, cli.stderr);
+    const { id, project, environment, type, status, startedAt, completedAt, receipts } = JSON.parse(cli.stdout).data.run;
+    assert.equal(receipts.length, steps.length);
+    assert.deepEqual(result.data.run, {
+      id, project, environment, type, status, startedAt, completedAt, interrupted: false,
+      receipts: receipts.map(({ status, timestamp }, i) => ({ stepNumber: steps[i], status, timestamp })),
+    });
+  }
+  const upgraded = new Database(file, { readonly: true });
+  try {
+    assert.equal(version(upgraded), current);
+  } finally {
+    upgraded.close();
+  }
+  for (const { input, result } of attempts) {
+    assert.deepEqual((await call('runs', input)).result, result);
+  }
 } finally {
   SqliteAdapter.resetInstance();
   await client.close();
-  rmSync(dir, { recursive: true, force: true });
+  rmSync(home, { recursive: true, force: true });
 }

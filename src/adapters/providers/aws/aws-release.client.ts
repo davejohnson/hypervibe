@@ -475,7 +475,7 @@ export async function activeServiceTask(ecs: ECSClient, cluster: string, service
  * engine-managed settings of the latest revision) and moves the worker to it.
  * Scheduled jobs reference the family, so their next run uses the new revision.
  */
-export async function releaseTask(target: AwsReleaseTarget, name: string, resource: string, imageUri: string, worker: boolean, exact?: { clusterArn: string; taskDefinitionArn: string; serviceArn?: string; expectedCreatedAt?: string; queueWorker?: boolean }, web?: { startCommand?: string }): Promise<EngineReleaseResult> {
+export async function releaseTask(target: AwsReleaseTarget, name: string, resource: string, imageUri: string, worker: boolean, exact?: { clusterArn: string; taskDefinitionArn: string; serviceArn?: string; expectedCreatedAt?: string; queueWorker?: boolean }, web?: { startCommand?: string }, options?: { cronPaused?: boolean }): Promise<EngineReleaseResult> {
   const ecs = ecsClient(target);
   const described = await ecs.send(new DescribeTaskDefinitionCommand({ taskDefinition: exact?.taskDefinitionArn ?? resource, include: ['TAGS'] }));
   const latest = described.taskDefinition;
@@ -515,7 +515,11 @@ export async function releaseTask(target: AwsReleaseTarget, name: string, resour
       return { service: name, imageUri, taskDefinitionArn: registered, status: 'unknown', message: 'AWS could not verify the schedule still targets the restored task revision.' };
     }
     return { service: name, imageUri, taskDefinitionArn: registered, ...(createdAt ? { resourceCreatedAt: createdAt } : {}), status: 'released',
-      message: queueWorker ? `Released to on-demand worker ${resource}; its next wake uses it.` : `Released to scheduled job ${resource}; its next run uses it.` };
+      message: queueWorker
+        ? `Released to on-demand worker ${resource}; its next wake uses it.`
+        : options?.cronPaused
+          ? `Released to scheduled job ${resource}. Its schedule remains paused (cronPaused: true).`
+          : `Released to scheduled job ${resource}; its next run uses it.` };
   }
   const serviceArn = exact?.serviceArn ?? awsWebServiceArn(target, resource);
   const cluster = exact?.clusterArn ?? `arn:aws:ecs:${target.region}:${target.accountId}:cluster/${target.prefix}`;

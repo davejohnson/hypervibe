@@ -10,7 +10,7 @@ import { buildGcpBootstrapConfiguration, buildGcpPreparationConfiguration } from
 import { buildCiReleaseConfiguration } from '../../../adapters/providers/gcp/tofu/gcp-ci.backend.js';
 import type { EngineConfiguration } from '../../ports/infrastructure-engine.port.js';
 import { exactIntegerField, type EnginePlanResult } from '../../../adapters/engine/opentofu/engine.js';
-import { publicZone } from '../../../adapters/providers/gcp/tofu/public-zone.js';
+import { publicZone, zoneRecordAccess } from '../../../adapters/providers/gcp/tofu/public-zone.js';
 import { parseEnginePlan, translateEnginePlan } from '../../../adapters/engine/opentofu/plan-mapping.js';
 import { engineStatePaths, ensureEngineStateDirectories } from '../../../adapters/engine/opentofu/workspace.js';
 import { findSavedSetupReport } from '../../../adapters/storage/gcp-setup-report.js';
@@ -177,6 +177,53 @@ describe('one saved project setup plan', () => {
     expect(await runGcpProjectSetup(confirm, { engine: managed })).toMatchObject({ success: true, planId });
     expect(readReviewHistory(directory).setups).toMatchObject([{ planId, status: 'applied', digest }]);
     expect(managed.apply).toHaveBeenCalledTimes(1);
+  });
+
+  it('binds the record grant to the original zone even when the name of a replacement matches', async () => {
+    const base = parameters('access');
+    const domain = 'example.org';
+    const zone = publicZone(base.gcpProjectId, domain);
+    const role = zoneRecordAccess(base.gcpProjectId, domain);
+    const paths = engineStatePaths({ provider: 'gcp', projectId: base.projectId, environmentId: base.gcpProjectId, partition: 'project-shared' }, directory);
+    ensureEngineStateDirectories(paths);
+    fs.writeFileSync(path.join(paths.root, 'setup-manifest.json'), JSON.stringify({ contributions: { [zone.id]: zone.configuration } }));
+    const provider = { mode: 'managed', provider_name: 'registry.opentofu.org/hashicorp/google' };
+    const nativeId = '9007199254740993';
+    let live = nativeId;
+    const fake = engine();
+    const managed: GcpProjectSetupDependencies['engine'] = {
+      ...fake,
+      plan: input => fake.plan({ ...input, configuration: role.configuration }),
+      async inspectState(input) {
+        const resources = [
+          { ...provider, address: 'google_project.hypervibe', type: 'google_project', values: { project_id: base.gcpProjectId, number: '123' } },
+          { ...provider, address: zone.address, type: 'google_dns_managed_zone', name: zone.resource.name, values: {
+            ...zone.resource, id: 'projects/example-project/managedZones/' + zone.resource.name, managed_zone_id: nativeId,
+          } },
+        ];
+        return { ok: true, present: true, value: input.project({ values: { root_module: { resources } } }) };
+      },
+    };
+    const run = (authorization = base.authorization) => runGcpProjectSetup({ ...base, contribution: role, authorization,
+      authenticationScope: 'bound', authorizationPolicy: 'browser_only', dnsRecordAccess: { domain, nativeId, projectNumber: '123',
+        observe: async () => ({ status: 'found', providerNativeId: live, zoneId: zone.resource.name }) } }, { engine: managed });
+    const preview = await run();
+    if (!preview.planId || !preview.htmlPath) throw new Error(preview.error);
+    const planId = preview.planId;
+    const plans = path.dirname(preview.htmlPath);
+    const intent = fs.readdirSync(plans).find(file => /^setup-[a-f0-9]{64}\.json$/.test(file))!;
+    const saved = JSON.parse(fs.readFileSync(path.join(plans, intent), 'utf8'));
+    const digest = reviewDigest('setup', base.projectId, base.gcpProjectId, planId, saved);
+    const confirm = { mode: 'browser_approval' as const, planId };
+    expect((await run(confirm)).success).toBe(false);
+    recordReviewApproval(directory, planId, digest, digest, () => true);
+    live = '9007199254740992';
+    expect((await run(confirm)).success).toBe(false);
+    expect(fake.apply).not.toHaveBeenCalled();
+    live = nativeId;
+    expect(await run(confirm)).toMatchObject({ success: true });
+    expect(fake.apply.mock.calls[0][0].approvedAddresses.sort()).toEqual(Object.keys(role.configuration.resources).sort());
+    expect(fake.apply).toHaveBeenCalledTimes(1);
   });
 
   it('requires a fresh zone review after failure and verifies the exact provider ID without repeating a create', async () => {

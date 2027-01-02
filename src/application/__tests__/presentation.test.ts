@@ -19,6 +19,13 @@ describe('command presentation', () => {
     for (const field of Object.values(verificationRecord)) expect(text).toContain(field);
   });
 
+  it('prints each external DNS destination in full for the person making the switch', () => {
+    const names = ['client.long-studio-name.example.com', 'planner.long-studio-name.example.com'];
+    const text = formatCommandResult('hv_plan', commandSuccess({ environment: 'production', actions: [],
+      customDomains: names.map(name => ({ name, status: 'pending', trafficRecord: { name, type: 'A', value: '192.0.2.1' } })) }));
+    for (const name of names) expect(text).toContain(name + '  A  192.0.2.1');
+  });
+
   it('keeps handoff links intact for people and agents reading text only', () => {
     const key = { key: 'STRIPE_SECRET_KEY', recommendedSetupUrl: 'https://dashboard.stripe.com/apikeys', setupDocsUrl: 'https://docs.stripe.com/keys' };
     const waiting = formatCommandResult('hv_secrets', commandSuccess({ status: 'needs_secrets', keySetup: [key] }));
