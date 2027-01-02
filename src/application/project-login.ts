@@ -64,7 +64,8 @@ export function withProjectLogin<T>(ctx: CommandContext, input: Record<string, u
   const choices = new Map<LoginProvider, OperatorLogin>();
   return operatorScope.run(provider => {
     if (project === undefined) {
-      const plan = typeof input.planId === 'string' ? ctx.repos.runs.findById(input.planId) : null;
+      const runId = typeof input.planId === 'string' ? input.planId : typeof input.runId === 'string' ? input.runId : undefined;
+      const plan = runId ? ctx.repos.runs.findById(runId) : null;
       const ref = typeof input.project === 'string' ? input.project.trim() : undefined;
       project = plan ? ctx.repos.projects.findById(plan.projectId) : ctx.resolveProject({ project: ref, readOnly: 'identity' });
       if (plan && (!project || (ref && ref !== project.name && ref !== project.id))) {

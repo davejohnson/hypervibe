@@ -2,6 +2,7 @@ import crypto from 'crypto';
 import { browserSignIn, type BrowserSignInResult, type BrowserSignInReview, ProjectSignIns, type RememberLogin } from './browser-sign-in.js';
 import { AWS_SIGN_OUT_URL, awsAuthorizeUrl, awsSignInSession, exchangeAwsCode, renewAwsSession, type AwsSignInSession } from '../adapters/providers/aws/aws-signin.client.js';
 export { dpopProof, type AwsSignInSession } from '../adapters/providers/aws/aws-signin.client.js';
+import type { OperatorLogin } from '../lib/operator-login.js';
 import type { ConnectContext } from './local-connect-page.js';
 import { awsName } from './saved-sign-ins.js';
 
@@ -18,7 +19,14 @@ export type AwsSignInResult = BrowserSignInResult<AwsSignInSession>;
 export type AwsSignInReview = BrowserSignInReview;
 
 const awsIdentity = (session: AwsSignInSession) => /^arn:aws[^:]*:(iam|sts)::\d{12}:.+/.test(session.identityArn) ? session.identityArn : '';
+const awsSavedSignIn = { schema: awsSignInSession, identity: awsIdentity, renew: renewAwsSession };
+const awsPrincipal = (session: AwsSignInSession) => session.identityArn.split(':').slice(5).join(':');
 export const awsSignIns = new ProjectSignIns<AwsSignInSession>('aws', awsIdentity, session => awsName(session.identityArn));
+
+/** Non-interactive lookup of the project's live or saved renewable AWS sign-in. Never opens a browser. */
+export function savedAwsLogin(login: OperatorLogin): Promise<AwsSignInSession | undefined> {
+  return awsSignIns.saved(login, awsSavedSignIn, 60_000);
+}
 
 /** Permit a fresh browser choice when the previous sign-in is for the wrong account or no longer authorized. */
 export function discardAwsSignInSession(session: AwsSignInSession) {
@@ -57,8 +65,14 @@ export async function signInToAws(params: { region: string; context?: Partial<Co
 <p class="lead">AWS does that when this browser still holds an expired AWS session. Sign out of AWS, then sign in again.</p>
 <p><a class="button" href="${AWS_SIGN_OUT_URL}" target="_blank" rel="noopener noreferrer">Sign out of AWS ↗</a></p>
 <p>Then <a href="${signInHref}">Sign in with AWS ↗</a></p>`,
-    sessionLabel: (session) => `account ${session.accountId}`,
-    sessionSummary: (session) => `Account ${session.accountId}`,
-    saved: { schema: awsSignInSession, identity: awsIdentity, renew: renewAwsSession },
+    sessionLabel: (session) => {
+      const principal = awsPrincipal(session);
+      return principal ? `${principal} · account ${session.accountId}` : `account ${session.accountId}`;
+    },
+    sessionSummary: (session) => {
+      const principal = awsPrincipal(session);
+      return principal ? `${principal} (account ${session.accountId})` : `Account ${session.accountId}`;
+    },
+    saved: awsSavedSignIn,
   }, held, { ...params, context, accept, isCurrent, identity });
 }

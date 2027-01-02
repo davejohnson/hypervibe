@@ -59,15 +59,16 @@ export function approvalGuidance(command: string, id: string, data: Fields, inpu
   const wait = 'Call hv_review_wait with the returned waitForApproval fields and follow its instruction. Stop if the user declines. ';
   if (!chat || options.browserOnly) {
     return { hint: 'After browser approval, ' + lower(browser),
-      agentInstruction: { action: 'continue', message: 'Share the review link so the user can approve this plan in their browser. '
+      agentInstruction: { action: 'continue', message: 'Share the review link so the user can approve this plan in their browser. Name the cloud target (Google project, AWS account, or Azure subscription) and signed-in cloud account from the result. '
         + wait + 'When approved, ' + lower(browser) } };
   }
   const isPaidOneTimeQuery = command === 'hv_plan' && input.scope === 'spend';
+  const targetAccountPrompt = 'Name the cloud target (Google project, AWS account, or Azure subscription) and signed-in cloud account from the result. ';
   const summaryPrompt = command === 'hv_plan' && input.scope === 'database-import'
-    ? 'Confirm the trusted backup, destination database and project. Explain that the backup can run SQL as the app owner. '
+    ? 'Confirm the trusted backup, destination database and project. ' + targetAccountPrompt + 'Explain that the backup can run SQL as the app owner. '
     : isPaidOneTimeQuery
-    ? 'Show the user this plan in chat. Explain what it reads, its maximum query cost, and what needs their OK. '
-    : 'Show the user this plan in chat. Explain what it adds, changes and deletes, any meaningful monthly spend (compute, databases, caches, load balancers — skip asking separately about pennies or sub-dollar plumbing like secret versions, KMS keys, state storage, or build cents), and what needs their OK. ';
+    ? 'Show the user this plan in chat. ' + targetAccountPrompt + 'Explain what it reads, its maximum query cost, and what needs their OK. '
+    : 'Show the user this plan in chat. ' + targetAccountPrompt + 'Explain what it adds, changes and deletes, any meaningful monthly spend (compute, databases, caches, load balancers — skip asking separately about pennies or sub-dollar plumbing like secret versions, KMS keys, state storage, or build cents), and what needs their OK. ';
   return {
     hint: 'The user can approve in chat or on the review page. After chat approval, ' + lower(chat) + ' After browser approval, ' + lower(browser),
     agentInstruction: { action: 'continue', message: summaryPrompt
@@ -112,6 +113,7 @@ export async function withCommandReview(command: string, input: Fields, result: 
     }
     const reviewUrl = localReviewUrl(origin, artifact.id);
     const shown = { ...data, reviewUrl, reviewStatus: artifact.status,
+      ...(!data.cloudTarget && artifact.report?.cloudTarget && { cloudTarget: artifact.report.cloudTarget }),
       ...(command === 'hv_runs' && artifact.kind === 'plan' && artifact.approval && artifact.report && {
         confirmActions: artifact.report.actions.filter(action => action.requiresConfirm).map(action => action.id),
       }) };

@@ -9,6 +9,8 @@ import { extractPlanReviewFacts, hydratePlanReport } from '../../domain/plan/pla
 import { savedEngineTarget } from '../../domain/plan/saved-engine-target.js';
 import { getDb } from '../db/sqlite.adapter.js';
 import { ProjectRepository } from '../db/repositories/project.repository.js';
+import { getDataDir } from './paths.js';
+import { safeProjectCloudAccount } from './project-cloud-account.js';
 import { savedWorkflowReviewActions } from './saved-workflow-review.js';
 import { planReportPath, writePlanReport } from './write-plan-report.js';
 
@@ -88,9 +90,13 @@ export function writeRunPlanReport(run: Run): { htmlPath: string } {
   const document = run.plan as Record<string, unknown>;
   const actions = savedWorkflowReviewActions(db, run.id, document.actions);
   const baseReport = savedRunReport(run, project?.name ?? run.projectId, actions, db);
+  const cloudAccount = baseReport.cloudTarget && run.projectId
+    ? safeProjectCloudAccount(db.memory ? getDataDir() : path.dirname(db.name), run.projectId, baseReport.cloudTarget, { db })
+    : undefined;
   const report = hydratePlanReport(baseReport, {
     reviewFacts: extractPlanReviewFacts(actions),
     reviewNotices: extractPlanReviewNotices(document, baseReport),
+    ...(cloudAccount ? { cloudAccount } : {}),
   });
   return writePlanReport(reportDirectory(), report);
 }

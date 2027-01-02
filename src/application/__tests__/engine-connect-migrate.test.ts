@@ -244,10 +244,23 @@ describe('guided connection through the engine registry', () => {
     const { run, change, target, apply } = accessFixture(provider);
     const catalog = new LocalReviewCatalog(directory);
     const preview = await run();
-    const first = preview.data as { setupPreviewId?: string };
-    expect(preview.data).toMatchObject({ status: 'needs_approval', changes: [{ change: 'Deploy the app' }] });
+    const first = preview.data as { setupPreviewId?: string; message?: string; cloudTarget?: unknown };
+    expect(preview.data).toMatchObject({
+      status: 'needs_approval',
+      cloudTarget: provider === 'aws'
+        ? { provider: 'aws', accountId: '123456789012', region: 'us-east-1' }
+        : { provider: 'azure', subscriptionId: expect.any(String) },
+      changes: [{ change: 'Deploy the app' }],
+    });
+    if (provider === 'aws') {
+      expect(first.message).toContain('as operator');
+    }
     const [original] = catalog.list();
-    expect(original).toMatchObject({ status: 'Preview', details: expect.arrayContaining(['Deploy the app']) });
+    expect(original).toMatchObject({
+      status: 'Preview',
+      cloudAccount: { status: 'signed_in', user: 'operator' },
+      details: expect.arrayContaining(['Deploy the app']),
+    });
     expect(original!.id).not.toContain(first.setupPreviewId);
     // The permission changes while the provider account, change ID and number of changes all stay the same.
     change.change = 'Deploy the app and read application logs';

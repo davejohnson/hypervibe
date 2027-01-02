@@ -69,7 +69,7 @@ function journal(dataDir: string, write: boolean): Database.Database | undefined
       );
       CREATE TABLE IF NOT EXISTS access_reviews (
         id TEXT PRIMARY KEY, provider TEXT NOT NULL, project TEXT NOT NULL, target TEXT NOT NULL, region TEXT NOT NULL,
-        permissions TEXT NOT NULL, createdAt TEXT NOT NULL, stage TEXT NOT NULL
+        permissions TEXT NOT NULL, createdAt TEXT NOT NULL, stage TEXT NOT NULL, signedInAs TEXT
       );
       CREATE TABLE IF NOT EXISTS setup_history (
         projectId TEXT NOT NULL, targetId TEXT NOT NULL, planId TEXT NOT NULL, digest TEXT NOT NULL,
@@ -84,6 +84,9 @@ function journal(dataDir: string, write: boolean): Database.Database | undefined
         if (!db.prepare("SELECT 1 FROM pragma_table_info('approvals') WHERE name='ownerId'").get()) {
           db.exec('ALTER TABLE approvals ADD COLUMN ownerId TEXT');
         }
+        if (!db.prepare("SELECT 1 FROM pragma_table_info('access_reviews') WHERE name='signedInAs'").get()) {
+          db.exec('ALTER TABLE access_reviews ADD COLUMN signedInAs TEXT');
+        }
       }).immediate();
     } catch (error) { db.close(); throw error; }
   }
@@ -95,6 +98,7 @@ interface AccessReviewDisplay {
   project: string;
   target: string;
   region: string;
+  signedInAs?: string;
   note?: string;
   changes: Array<{ change: string; state: 'create' | 'update' | 'ok' }>;
 }
@@ -106,8 +110,8 @@ function accessHistoryId(id: string) { return 'access-' + setupDataDigest(['acce
 function saveAccessPreview(db: Database.Database, id: string, provider: AccessProvider, display: AccessReviewDisplay) {
   const permissions = display.changes.map(({ change, state }) => state === 'ok' ? change + ' (already in place)' : change);
   if (display.note) permissions.unshift(display.note);
-  db.prepare(`INSERT OR IGNORE INTO access_reviews (id,provider,project,target,region,permissions,createdAt,stage)
-    VALUES (?,?,?,?,?,?,?,'preview')`).run(accessHistoryId(id), provider, display.project, display.target, display.region, JSON.stringify(permissions), new Date().toISOString());
+  db.prepare(`INSERT OR IGNORE INTO access_reviews (id,provider,project,target,region,permissions,createdAt,stage,signedInAs)
+    VALUES (?,?,?,?,?,?,?,'preview',?)`).run(accessHistoryId(id), provider, display.project, display.target, display.region, JSON.stringify(permissions), new Date().toISOString(), display.signedInAs ?? null);
 }
 
 export function browserAccessPreview(provider: AccessProvider, display: AccessReviewDisplay): string {
@@ -151,7 +155,7 @@ export function savedAccessReviews(dataDir: string, wanted?: string): ReviewArti
     const rows = db.prepare("SELECT * FROM access_reviews WHERE provider IN ('aws','azure') AND stage IN ('preview','approved','completed','failed') AND json_valid(permissions) AND json_type(permissions)='array'" +
       (wanted ? ' AND id=?' : '')).all(...(wanted ? [wanted] : [])) as {
       id: string; provider: AccessProvider; project: string; target: string; region: string; permissions: string; createdAt: string;
-      stage: 'preview' | 'approved' | 'completed' | 'failed';
+      stage: 'preview' | 'approved' | 'completed' | 'failed'; signedInAs?: string | null;
     }[];
     const labels = { preview: 'Preview', approved: 'Approved · No completion recorded', completed: 'Setup completed', failed: 'Setup failed' };
     return rows.flatMap(row => {
@@ -159,6 +163,7 @@ export function savedAccessReviews(dataDir: string, wanted?: string): ReviewArti
       if (!permissions.every((value): value is string => typeof value === 'string')) return [];
       return [{ id: row.id, kind: 'access', title: (row.provider === 'aws' ? 'AWS' : 'Azure') + ' access setup',
         project: row.project, accessScope: row.target + ' · ' + row.region, createdAt: row.createdAt, aliases: [], status: labels[row.stage],
+        ...(typeof row.signedInAs === 'string' && row.signedInAs ? { cloudAccount: { status: 'signed_in' as const, user: row.signedInAs } } : {}),
         ...(row.stage === 'completed' || row.stage === 'failed' ? { previouslyApproved: true as const } : {}),
         details: permissions.length ? permissions : ['The review listed no permission changes.'],
       }];

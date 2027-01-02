@@ -532,6 +532,66 @@ export function renderPlanNotices(report: PlanReport) {
   };
 }
 
+function cloudTargetFact(report: PlanReport, pending: PlanReportAction[]): string {
+  const target = report.cloudTarget;
+  const targetName = report.cloudAccount?.status === 'signed_in' ? report.cloudAccount.targetName : undefined;
+  const named = (id: string) => targetName ? `${targetName} (${id})` : id;
+  switch (target?.provider) {
+    case 'gcp':
+      return fact('Google project', escape(named(target.projectId)));
+    case 'aws': {
+      const value = [target.accountId, target.region].filter(Boolean).join(' · ');
+      return fact('AWS account', escape(value));
+    }
+    case 'azure': {
+      const value = [named(target.subscriptionId), target.resourceGroup].filter(Boolean).join(' · ');
+      return fact('Azure subscription', escape(value));
+    }
+    default: {
+      const [only] = pending;
+      const browser = pending.length === 1 && only?.setupAccess?.kind === 'browser' && googleAccessCopy(only, report) && only.setupAccess;
+      const fallback = (browser || pending.some(clientPermission)
+        || pending.some(action => setupResource(action)?.operation === 'zone')) && report.target;
+      return fallback ? fact('Google project', escape(fallback)) : '';
+    }
+  }
+}
+
+function cloudMismatchNote(report: PlanReport): string {
+  const provider = report.cloudTarget?.provider;
+  const reason = provider === 'aws' ? 'different AWS account'
+    : provider === 'gcp' ? 'no access to this project'
+    : provider === 'azure' ? 'no access to this subscription'
+    : 'no access to this target';
+  // Deployment plans apply via Hypervibe's saved deployment access; whole-plan setup reviews use the signed-in account.
+  return report.approval === 'whole-plan'
+    ? ` <span class="target-mismatch">· ${reason}</span>`
+    : ` <span class="target-mismatch">· ${reason} (Hypervibe’s deployment access applies the change)</span>`;
+}
+
+function cloudAccountFact(report: PlanReport, connectedAs?: string): string {
+  const account = report.cloudAccount;
+  if (!account) return '';
+  switch (account.status) {
+    case 'signed_in': {
+      if (connectedAs && account.reachesTarget !== false && account.user.toLowerCase() === connectedAs.toLowerCase()) return '';
+      const mismatch = account.reachesTarget === false ? cloudMismatchNote(report) : '';
+      return fact('Signed in as', escape(account.user) + mismatch);
+    }
+    case 'not_signed_in':
+      if (account.account) {
+        const note = report.approval === 'whole-plan'
+          ? '(signed out · sign in before applying)'
+          : '(signed out · Hypervibe’s deployment access still applies changes)';
+        return fact('Project account', `${escape(account.account)} <span class="muted">${note}</span>`);
+      }
+      return fact('Signed in as', '<span class="muted">Not signed in on this machine</span>');
+    case 'unknown':
+      if (account.account) return fact('Project account', `${escape(account.account)} <span class="muted">(sign-in check unavailable)</span>`);
+      return fact('Signed in as', '<span class="muted">Could not check local login</span>');
+  }
+}
+
 export function renderPlanTarget(report: PlanReport): string {
   const hostname = reportSiteHostname(report.siteHostname);
   const host = targetProvider(report);
@@ -542,15 +602,16 @@ export function renderPlanTarget(report: PlanReport): string {
   const browser = pending.length === 1 && only?.setupAccess?.kind === 'browser' && googleAccessCopy(only, report) && only.setupAccess;
   const operators = pending.flatMap(action => action.setupAccess?.kind === 'operator' && action.verified
     && action.setupAccess.target === report.bootstrapConnection?.deploymentAccount ? [action.setupAccess.account] : []);
+  const connectedAs = googleProject && operators.length === 1 ? operators[0] : undefined;
   const marks = planCloudDefinitions([host ?? '', ...report.actions.map(action => action.provider)]);
   return `${marks}<dl class="context plan-target" aria-label="Plan target">${[
     fact('Project', escape(report.project)),
     fact('Environment', report.environment ? escape(report.environment) : undefined),
     fact('Website', hostname ? `<a href="https://${hostname}" target="_blank" rel="noopener noreferrer">${hostname}</a>` : undefined),
     fact('Cloud', host ? cloudLabel(host, true) : undefined),
-    fact('Google project ID', googleProject ? escape(googleProject) : (browser || pending.some(clientPermission)
-      || pending.some(action => setupResource(action)?.operation === 'zone')) && report.target ? escape(report.target) : undefined),
-    fact('Connected as', googleProject && operators.length === 1 ? escape(operators[0]) : undefined),
+    cloudTargetFact(report, pending),
+    fact('Connected as', connectedAs ? escape(connectedAs) : undefined),
+    cloudAccountFact(report, connectedAs),
     fact('Google account', browser ? escape(browser.account) : undefined),
     fact('Service', browser ? escape(browser.target) : undefined),
     fact('Region', browser ? escape(browser.region) : undefined),

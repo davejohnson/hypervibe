@@ -31,7 +31,7 @@ import {
 } from './plan-report-fields.js';
 import type { PlanNotice } from './plan-notices.js';
 import type { PlanActionType } from './plan.types.js';
-import type { PlanReport, PlanReportAction, SetupAccess } from './plan-report.js';
+import type { PlanReport, PlanReportAction, ReportCloudAccount, SetupAccess } from './plan-report.js';
 
 export type ReviewedRepositoryFile = GitHubFileReview & { path: string };
 
@@ -682,11 +682,12 @@ export interface PlanReportDisplayHydration {
   setupAccess?: ReadonlyMap<string, SetupAccess>;
   reviewFacts?: ReadonlyMap<string, ActionReviewFacts>;
   reviewNotices?: readonly PlanNotice[];
+  cloudAccount?: ReportCloudAccount;
 }
 
 /** Attach non-persisted render facts onto a shallow copy of a PlanReport without altering the saved snapshot. */
 export function hydratePlanReport(report: PlanReport, display: PlanReportDisplayHydration): PlanReport {
-  if (!display.setupAccess?.size && !display.reviewFacts?.size && !display.reviewNotices?.length) return report;
+  if (!display.setupAccess?.size && !display.reviewFacts?.size && !display.reviewNotices?.length && !display.cloudAccount) return report;
   const actions = display.setupAccess?.size || display.reviewFacts?.size
     ? report.actions.map(action => {
       const setupAccess = display.setupAccess?.get(action.id) ?? action.setupAccess;
@@ -702,6 +703,7 @@ export function hydratePlanReport(report: PlanReport, display: PlanReportDisplay
   return {
     ...report,
     ...(display.reviewNotices?.length ? { reviewNotices: display.reviewNotices } : {}),
+    ...(display.cloudAccount ? { cloudAccount: display.cloudAccount } : {}),
     actions,
   };
 }

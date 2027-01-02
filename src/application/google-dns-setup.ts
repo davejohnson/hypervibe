@@ -44,7 +44,7 @@ export async function prepareGoogleDnsApi(ctx: CommandContext, project: string, 
     }
     if (!result.planId) throw new HvError('PROVIDER_ERROR', 'Cloud DNS setup did not return a saved review.');
     const message = 'Turn on Cloud DNS in ' + projectId + '? This creates no zones and leaves live DNS and permissions unchanged.';
-    return { projectId, message, planId: result.planId, htmlPath: result.htmlPath, actions: result.actions };
+    return { projectId, cloudTarget: { provider: 'gcp' as const, projectId }, message, planId: result.planId, htmlPath: result.htmlPath, actions: result.actions };
   }
   return { projectId, enabled: true as const };
 }
@@ -89,7 +89,7 @@ export async function prepareDnsRecordAccess(ctx: CommandContext, project: strin
   if (authorization.mode === 'preview' && actions?.length) {
     if (!result.planId) throw new HvError('PROVIDER_ERROR', 'Google DNS access needs a saved review.');
     const message = 'Allow ' + deploy + ' to read and change DNS records in ' + domain + '? This leaves traffic and nameservers unchanged.';
-    return { projectId, domain, message, planId: result.planId, htmlPath: result.htmlPath, actions };
+    return { projectId, cloudTarget: { provider: 'gcp' as const, projectId }, domain, message, planId: result.planId, htmlPath: result.htmlPath, actions };
   }
   return { projectId, domain, enabled: true as const };
 }

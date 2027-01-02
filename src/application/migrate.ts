@@ -1065,7 +1065,7 @@ async function applySourceStage(ctx: CommandContext, project: Project, environme
     const required = changes.filter((action) => action.requiresConfirm || action.billable || action.dataBearing).map((action) => action.id);
     const exactApproval = usingReviewedPlan && JSON.stringify([...(confirmActions ?? [])].sort()) === JSON.stringify([...required].sort());
     if (required.length && !exactApproval) {
-      return { status: 'needs_confirmation', planId: plan.planId, confirmActions: required, changes: changes.map((action) => ({ id: action.id, change: action.reason ?? action.type })), estimatedMonthlyCost: [] };
+      return { status: 'needs_confirmation', planId: plan.planId, ...ctx.repos.runs.planReport(plan.planId), confirmActions: required, changes: changes.map((action) => ({ id: action.id, change: action.reason ?? action.type })), estimatedMonthlyCost: [] };
     }
     const applied = await registry.get('hv_apply')!.execute({ project: project.id, planId: plan.planId, ...(required.length ? { confirmActions: required } : {}) });
     const result = applied.data as { applied?: boolean; error?: string; receipts?: ActionReceipt[] } | undefined;

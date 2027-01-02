@@ -26,7 +26,7 @@ import { redactExactValues } from '../utils/redact-exact-values.js';
 export type AwsConnectResult =
   | { status: 'waiting'; url: string; message: string }
   | { status: 'failed'; message: string }
-  | { status: 'needs_approval'; setupPreviewId: string; accountId: string; region: string; signedInAs: string; changes: Array<Pick<AwsSetupChange, 'id' | 'change' | 'state'>>; orgPolicyPreflight?: OrgPolicyPreflightReport; message: string }
+  | { status: 'needs_approval'; setupPreviewId: string; accountId: string; region: string; signedInAs: string; cloudTarget: { provider: 'aws'; accountId: string; region: string }; changes: Array<Pick<AwsSetupChange, 'id' | 'change' | 'state'>>; orgPolicyPreflight?: OrgPolicyPreflightReport; message: string }
   | { status: 'connected'; accountId: string; region: string; roleArn: string; message: string };
 
 function accessDisplay(project: Project, session: AwsSignInSession, plan: AwsSetupPlan, visible: AwsSetupChange[]) {
@@ -160,9 +160,10 @@ async function connectAccount(params: AwsConnectParams): Promise<AwsConnectResul
   if (approval.approved) return runReviewedAccess('chat', approval.setupPreviewId, () => finishSetup(params.project, signedIn.session, plan, repo));
   return {
     status: 'needs_approval', setupPreviewId: approval.setupPreviewId, accountId: display.accountId, region: display.region, signedInAs: display.signedInAs,
+    cloudTarget: { provider: 'aws', accountId: display.accountId, region: display.region },
     changes: display.changes,
     ...(plan.orgPolicyPreflight ? { orgPolicyPreflight: plan.orgPolicyPreflight } : {}),
-    message: (params.approveAccountId ? 'Please review the current setup before approving it. ' : '') + `Signed in to ${display.target}. Approve these ${plan.changes.filter((change) => change.state !== 'ok').length} changes to set up Hypervibe's access (they cost nothing). ${display.note}`,
+    message: (params.approveAccountId ? 'Please review the current setup before approving it. ' : '') + `Signed in to ${display.target} as ${display.signedInAs}. Approve these ${plan.changes.filter((change) => change.state !== 'ok').length} changes to set up Hypervibe's access (they cost nothing). ${display.note}`,
   };
 }
 

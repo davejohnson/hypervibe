@@ -35,6 +35,71 @@ function updateLengthPrefixedUtf8(
   hmac.update(value, 'utf-8');
 }
 
+const EXPECTED_KEY_HEX_CHARS = sodium.crypto_secretbox_KEYBYTES * 2;
+
+function parseKeyHex(keyHex: string, source: string): Buffer {
+  if (
+    keyHex.length !== EXPECTED_KEY_HEX_CHARS
+    || !/^[0-9a-fA-F]+$/.test(keyHex)
+  ) {
+    throw new Error(
+      `${source} is corrupt (expected ${EXPECTED_KEY_HEX_CHARS} hexadecimal characters). Supply the original key in .secret-key or HYPERVIBE_SECRET_KEY to read existing encrypted data.`
+    );
+  }
+  return Buffer.from(keyHex, 'hex');
+}
+
+function decryptWithKey(key: Buffer, encrypted: string): string | undefined {
+  const combined = Buffer.from(encrypted, 'base64');
+  if (combined.length < sodium.crypto_secretbox_NONCEBYTES + sodium.crypto_secretbox_MACBYTES) {
+    return undefined;
+  }
+  const nonce = combined.subarray(0, sodium.crypto_secretbox_NONCEBYTES);
+  const ciphertext = combined.subarray(sodium.crypto_secretbox_NONCEBYTES);
+  const decrypted = Buffer.alloc(ciphertext.length - sodium.crypto_secretbox_MACBYTES);
+  if (!sodium.crypto_secretbox_open_easy(decrypted, ciphertext, nonce, key)) {
+    return undefined;
+  }
+  return decrypted.toString('utf-8');
+}
+
+/**
+ * Decrypt an object from a data directory strictly read-only: never creates a
+ * key file and returns undefined when no key exists or authentication fails.
+ */
+export function decryptStoredObject(dataDir: string, encrypted: string): unknown | undefined {
+  let key: Buffer | undefined;
+  try {
+    const envKey = process.env.HYPERVIBE_SECRET_KEY?.trim();
+    if (envKey) {
+      key = parseKeyHex(envKey, 'HYPERVIBE_SECRET_KEY');
+    } else {
+      if (!fs.lstatSync(dataDir, { throwIfNoEntry: false })?.isDirectory()) return undefined;
+      const keyFile = path.join(dataDir, '.secret-key');
+      if (!fs.lstatSync(keyFile, { throwIfNoEntry: false })?.isFile()) return undefined;
+      const fd = fs.openSync(
+        keyFile,
+        fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0),
+      );
+      let hex: string;
+      try {
+        const stat = fs.fstatSync(fd);
+        if (!stat.isFile() || stat.size > 256) return undefined;
+        hex = fs.readFileSync(fd, 'utf-8').trim();
+      } finally {
+        fs.closeSync(fd);
+      }
+      key = parseKeyHex(hex, keyFile);
+    }
+    const plaintext = decryptWithKey(key, encrypted);
+    return plaintext === undefined ? undefined : JSON.parse(plaintext);
+  } catch {
+    return undefined;
+  } finally {
+    key?.fill(0);
+  }
+}
+
 export class SecretStore {
   private key: Buffer;
   private readonly dataDir: string;
@@ -60,16 +125,7 @@ export class SecretStore {
   }
 
   private parseKeyHex(keyHex: string, source: string): Buffer {
-    const expectedCharacters = sodium.crypto_secretbox_KEYBYTES * 2;
-    if (
-      keyHex.length !== expectedCharacters
-      || !/^[0-9a-fA-F]+$/.test(keyHex)
-    ) {
-      throw new Error(
-        `${source} is corrupt (expected ${expectedCharacters} hexadecimal characters). Supply the original key in .secret-key or HYPERVIBE_SECRET_KEY to read existing encrypted data.`
-      );
-    }
-    return Buffer.from(keyHex, 'hex');
+    return parseKeyHex(keyHex, source);
   }
 
   private readStoredKey(): Buffer {
@@ -163,15 +219,8 @@ export class SecretStore {
   }
 
   decrypt(encrypted: string): string {
-    const combined = Buffer.from(encrypted, 'base64');
-
-    const nonce = combined.subarray(0, sodium.crypto_secretbox_NONCEBYTES);
-    const ciphertext = combined.subarray(sodium.crypto_secretbox_NONCEBYTES);
-
-    const decrypted = Buffer.alloc(ciphertext.length - sodium.crypto_secretbox_MACBYTES);
-    const success = sodium.crypto_secretbox_open_easy(decrypted, ciphertext, nonce, this.key);
-
-    if (!success) {
+    const decrypted = decryptWithKey(this.key, encrypted);
+    if (decrypted === undefined) {
       throw new Error(
         'Failed to decrypt: authentication failed. The encryption key has likely changed '
         + '(.secret-key was regenerated or HYPERVIBE_SECRET_KEY differs from the key that encrypted this data). '
@@ -179,7 +228,7 @@ export class SecretStore {
       );
     }
 
-    return decrypted.toString('utf-8');
+    return decrypted;
   }
 
   encryptObject(obj: unknown): string {

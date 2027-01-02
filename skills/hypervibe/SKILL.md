@@ -59,7 +59,7 @@ or dashboard steps.
    (prefer `compact=true` for routine `hv_plan`/`hv_apply`/`hv_deploy`/`hv_status`).
    Read-only previews (`hv_plan`, `hv_status`, `hv_inspect`, connection previews)
    never create billed resources—run them directly without asking about cost.
-   Present chosen resources, practical changes, meaningful monthly spend
+   Present the cloud target and signed-in cloud account, chosen resources, practical changes, meaningful monthly spend
    (compute, databases, caches, load balancers, paid domains; noting unknown or
    shared costs), and any consequential actions in plain words—never stop to ask
    whether pennies or sub-dollar plumbing charges (such as ~$0.06/month Secret

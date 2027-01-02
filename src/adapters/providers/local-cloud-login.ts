@@ -13,15 +13,16 @@ import type { ReportCloudTarget } from '../../domain/plan/plan-report.js';
  */
 export type LocalCloudLogin =
   | { status: 'signed_in'; user: string; reachesTarget: boolean; targetName?: string }
-  | { status: 'not_signed_in' }
-  | { status: 'unknown'; reason: string };
+  | { status: 'not_signed_in'; account?: string }
+  | { status: 'unknown'; reason: string; account?: string };
 
 type GoogleLogin = { token: string; email?: string; serviceAccount?: string };
+type AzureLogin = string | { token: string; user?: string };
 
 export interface LocalCloudLoginSources {
   googleLogin(projectId?: string): Promise<GoogleLogin>;
   awsCaller(region: string): Promise<{ Arn?: string; Account?: string }>;
-  azureToken(): Promise<string>;
+  azureToken(): Promise<AzureLogin>;
   fetch: typeof fetch;
 }
 
@@ -39,7 +40,7 @@ export const machineLogins: LocalCloudLoginSources = {
     const access = await new DefaultAzureCredential().getToken('https://management.azure.com/.default');
     return access.token;
   },
-  fetch,
+  fetch: (...args) => globalThis.fetch(...args),
 };
 
 /** A target the login cannot open answers 403 or 404 on both Google and Azure. */
@@ -91,9 +92,10 @@ function azureUser(token: string) {
 }
 
 async function azure(subscriptionId: string, sources: LocalCloudLoginSources): Promise<LocalCloudLogin> {
-  let token;
-  try { token = await sources.azureToken(); } catch { return { status: 'not_signed_in' }; }
-  const user = azureUser(token);
+  let login;
+  try { login = await sources.azureToken(); } catch { return { status: 'not_signed_in' }; }
+  const token = typeof login === 'string' ? login : login.token;
+  const user = azureUser(token) ?? (typeof login === 'string' ? undefined : login.user);
   if (!user) return { status: 'unknown', reason: 'Azure did not name the signed-in account.' };
   return namedTarget(await sources.fetch(`https://management.azure.com/subscriptions/${encodeURIComponent(subscriptionId)}?api-version=2022-12-01`,
     { headers: { Authorization: `Bearer ${token}`, Accept: 'application/json' } }), user, 'Azure');
@@ -149,7 +151,11 @@ export async function readLocalCloudAccounts(sources: LocalCloudLoginSources = m
         ? identity.user.slice(5) : identity.user.replace(/^assumed-role\/([^/]+)\/([^/]+)$/, '$2 (session for $1)');
       return { user, accountId: identity.accountId };
     }, timeoutMs),
-    account(async () => ({ user: azureUser(await sources.azureToken()) }), timeoutMs),
+    account(async () => {
+      const login = await sources.azureToken();
+      const token = typeof login === 'string' ? login : login.token;
+      return { user: azureUser(token) ?? (typeof login === 'string' ? undefined : login.user) };
+    }, timeoutMs),
     account(async () => {
       const login = await sources.googleLogin();
       const user = await googleUser(login, sources);

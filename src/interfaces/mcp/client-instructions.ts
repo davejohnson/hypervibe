@@ -15,7 +15,7 @@ const CLAUDE_CORE = [
   'For missing connections, use the returned connectionSetup and supported bootstrap. Present its exact proposed scope and required approval before changes. Missing or unknown access blocks dependent work; never treat it as proof that a resource is absent.',
   'Forms: hv_connections action="describe" with provider/scope and initialized project. New key only: check setupDocsUrl for current prefill. Keep the complete query string, including name and description. Never use browser automation for credentials or secrets. No secrets in URLs or chat.',
   'Explicitly authorized manual release: hv_deploy with env and requested cloud, confirm=true if protected, then hv_health. Respect separate approvals. Managed CI: hv_ci_status and hv_ci_trigger. Report verified results and gaps.',
-  'Show the plan and reviewUrl. When waitForApproval is present, call hv_review_wait and follow its instruction. Resume on approval without a chat reply. Read hypervibe://guidance and the installed skill.',
+  'Show the plan, cloud target, signed-in cloud account and reviewUrl. When waitForApproval is present, call hv_review_wait and follow its instruction. Resume on approval without a chat reply. Read hypervibe://guidance and the installed skill.',
 ].join('\n');
 
 const CLAUDE_DETAILS = [

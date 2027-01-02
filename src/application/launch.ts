@@ -1,3 +1,4 @@
+import type { ReportCloudTarget } from '../domain/plan/plan-report.js';
 import { googleHostingRegion, reviewRegions } from '../domain/services/scaling-availability.service.js';
 import { hostingWorkloadTarget, type WorkloadAddress } from '../domain/ports/hosting.port.js';
 import { infrastructurePlanCall } from './command-environment.js';
@@ -113,8 +114,8 @@ type LaunchWorkflow = ReturnType<typeof writeReleaseWorkflow> & { branch: string
  * certificate checks) runs without further input.
  */
 export type LaunchResult =
-  | { status: 'needs_billing_choice'; gcpProjectId: string; openBillingAccounts: Array<{ name: string; displayName?: string }>; plannedSteps: string[]; includedAccess: string[]; orgPolicyPreflight?: OrgPolicyPreflightReport }
-  | { status: 'needs_access'; accessId: LaunchAccessId; access: string; grants: Record<string, unknown>; confirmationHint?: string }
+  | { status: 'needs_billing_choice'; gcpProjectId: string; cloudTarget?: ReportCloudTarget; openBillingAccounts: Array<{ name: string; displayName?: string }>; plannedSteps: string[]; includedAccess: string[]; orgPolicyPreflight?: OrgPolicyPreflightReport }
+  | { status: 'needs_access'; accessId: LaunchAccessId; access: string; grants: Record<string, unknown>; cloudTarget?: ReportCloudTarget; confirmationHint?: string }
   | { status: 'needs_subscription'; subscriptions: Array<{ subscriptionId: string; displayName: string }>; message: string }
   | { status: 'needs_connection'; provider: string; url?: string; message: string; dnsZone?: string; connectionSetup?: LocalConnectResult['connectionSetup'] }
   | { status: 'needs_dns'; hostname: string; dns?: DnsSpec; hostnames?: Array<{ hostname: string; dns: DnsSpec }>; provider?: string; message: string }
@@ -562,7 +563,7 @@ async function prepareGcpLaunch(ctx: CommandContext, params: Parameters<typeof r
       const bundledIds = new Set(bootstrapAddons.map((addon) => addon.id === 'cache' ? 'memorystore' : addon.id));
       const remainingResourceAccess = resourceAccess.filter((entry) => !bundledIds.has(entry.id as never));
       return {
-        status: 'needs_billing_choice', gcpProjectId: target, openBillingAccounts: accounts,
+        status: 'needs_billing_choice', gcpProjectId: target, cloudTarget: { provider: 'gcp', projectId: target }, openBillingAccounts: accounts,
         plannedSteps: [...((preview as { plannedSteps?: string[] }).plannedSteps ?? []),
           ...(remainingResourceAccess.length ? [`Grant the access the app's resources need: ${remainingResourceAccess.map((entry) => entry.label).join('; ')}`] : [])],
         includedAccess: resourceAccess.map((entry) => entry.id),
@@ -591,7 +592,7 @@ async function prepareGcpLaunch(ctx: CommandContext, params: Parameters<typeof r
         ? ` plus initial permissions for declared capabilities (${bootstrapAddons.map((addon) => addon.label).join(', ')})`
         : '';
       return {
-        status: 'needs_access', accessId: 'gcp-setup',
+        status: 'needs_access', accessId: 'gcp-setup', cloudTarget: { provider: 'gcp', projectId: target },
         access: `Create the Google Cloud project prerequisites, attach the selected billing account${addonSummary} through this reviewed OpenTofu plan. Billing selection does not approve infrastructure or permissions.`,
         grants: setup,
         ...((setup.requiresPlanId === true || bootstrapAddons.length > 0) && typeof setup.planId === 'string' ? {
@@ -614,10 +615,12 @@ async function prepareGcpLaunch(ctx: CommandContext, params: Parameters<typeof r
   if (!isCloudPreparedForRegion(ctx.repos.projects.findById(params.project.id) ?? params.project, region, environmentProjectId)) {
     const regionAuth = resolveLaunchSetupAuthorization(params, 'gcp-region');
     const confirm = isConfirmedAuthorization(regionAuth);
+    const preparedProjectId = targetProjectId ?? await scopedGcpProjectId(params.project);
     const prepared = await runCloudPrepare({ ...preparationTarget, project: params.project, provider: 'cloudrun',
-      gcpProjectId: targetProjectId ?? await scopedGcpProjectId(params.project), region, adminAuth: 'default', authorization: regionAuth });
+      gcpProjectId: preparedProjectId, region, adminAuth: 'default', authorization: regionAuth });
     if (!prepared.success) return { status: 'blocked', message: String(prepared.error ?? 'Regional Google Cloud setup failed.'), details: prepared };
     if (!confirm) return { status: 'needs_access', accessId: 'gcp-region',
+      ...(preparedProjectId ? { cloudTarget: { provider: 'gcp' as const, projectId: preparedProjectId } } : {}),
       access: `Prepare build resources in ${region} using this saved OpenTofu plan. Shared resources in other regions are retained.`, grants: prepared };
   }
 
@@ -630,7 +633,7 @@ async function prepareGcpLaunch(ctx: CommandContext, params: Parameters<typeof r
     const setup = await prepareGcpEnvironmentRuntime(ctx, params.project, accountEnvironment, environmentSpec, connection.projectId, deploy,
       runtimeAuth.mode === 'browser_approval' ? runtimeAuth : undefined);
     if (!setup.success) return { status: 'blocked', message: setup.error ?? 'Google Cloud runtime setup failed.' };
-    if (!('ready' in setup)) return { status: 'needs_access', accessId: 'gcp-runtime',
+    if (!('ready' in setup)) return { status: 'needs_access', accessId: 'gcp-runtime', cloudTarget: { provider: 'gcp', projectId: connection.projectId },
       access: `Give ${params.environmentName} its own Google Cloud account for running the app.`, grants: { ...setup },
       confirmationHint: `After the user approves the Google access review in their browser, continue with browserAccess "gcp-runtime" and gcpSetupPlanId ${JSON.stringify(setup.planId)}.` };
   }
@@ -688,10 +691,12 @@ async function prepareGcpLaunch(ctx: CommandContext, params: Parameters<typeof r
     } else if (request.ready(ctx.repos.projects.findById(params.project.id) ?? params.project, environmentProjectId)) continue;
     const accessAuth = resolveLaunchSetupAuthorization(params, request.id);
     const confirm = isConfirmedAuthorization(accessAuth);
+    const accessProjectId = targetProjectId ?? await scopedGcpProjectId(params.project);
     const result = await runCloudPrepare({ ...preparationTarget, region, project: params.project, provider: 'cloudrun',
-      gcpProjectId: targetProjectId ?? await scopedGcpProjectId(params.project), ...request.options, adminAuth: 'default', authorization: accessAuth });
+      gcpProjectId: accessProjectId, ...request.options, adminAuth: 'default', authorization: accessAuth });
     if (!result.success) return { status: 'blocked', message: String(result.error ?? 'Google Cloud access setup failed.'), details: result };
-    if (!confirm) return { status: 'needs_access', accessId: request.id, access: request.description, grants: result };
+    if (!confirm) return { status: 'needs_access', accessId: request.id, access: request.description, grants: result,
+      ...(accessProjectId ? { cloudTarget: { provider: 'gcp' as const, projectId: accessProjectId } } : {}) };
     if (request.id === 'storage-s3') {
       const verified = await storageS3Access();
       if (verified.state === 'blocked') return { status: 'blocked', message: verified.message };
@@ -726,8 +731,8 @@ async function prepareAwsLaunch(ctx: CommandContext, params: Parameters<typeof r
     case 'waiting': return { status: 'needs_connection', provider: 'aws', url: connected.url, message: connected.message };
     case 'failed': return { status: 'blocked', message: connected.message };
     case 'needs_approval':
-      return { status: 'needs_access', accessId: 'aws-setup', access: connected.message,
-        grants: { setupPreviewId: connected.setupPreviewId, accountId: connected.accountId, region: connected.region, changes: connected.changes,
+      return { status: 'needs_access', accessId: 'aws-setup', access: connected.message, cloudTarget: connected.cloudTarget,
+        grants: { setupPreviewId: connected.setupPreviewId, accountId: connected.accountId, region: connected.region, signedInAs: connected.signedInAs, changes: connected.changes,
           ...(connected.orgPolicyPreflight ? { orgPolicyPreflight: connected.orgPolicyPreflight } : {}) } };
   }
 }
@@ -761,8 +766,8 @@ async function prepareAzureLaunch(params: Parameters<typeof runLaunch>[1], appro
       return { status: 'needs_subscription', message: connected.message,
         subscriptions: connected.subscriptions.map(({ subscriptionId, displayName }) => ({ subscriptionId, displayName })) };
     case 'needs_approval':
-      return { status: 'needs_access', accessId: 'azure-setup', access: connected.message,
-        grants: { setupPreviewId: connected.setupPreviewId, subscriptionId: connected.subscriptionId, subscriptionName: connected.subscriptionName, location: connected.location, changes: connected.changes,
+      return { status: 'needs_access', accessId: 'azure-setup', access: connected.message, cloudTarget: connected.cloudTarget,
+        grants: { setupPreviewId: connected.setupPreviewId, subscriptionId: connected.subscriptionId, subscriptionName: connected.subscriptionName, location: connected.location, signedInAs: connected.signedInAs, changes: connected.changes,
           ...(connected.orgPolicyPreflight ? { orgPolicyPreflight: connected.orgPolicyPreflight } : {}) } };
   }
 }
@@ -896,7 +901,7 @@ async function ensureCiRelease(ctx: CommandContext, params: Parameters<typeof ru
         projectName: params.project.name, adminToken: await getDefaultAdminAccessToken(), authorization: ciAuth,
       });
       if (!confirm && !granted.ciReleaseAlreadyCurrent) return {
-        status: 'needs_access', accessId: 'ci-release',
+        status: 'needs_access', accessId: 'ci-release', cloudTarget: { provider: 'gcp', projectId: context.gcpProjectId },
         access: transferredFrom ? `Update the Google deployment rule from ${transferredFrom} to ${repository} for repository ID ${repositoryId}.`
           : `Let GitHub Actions in ${repository} push images and release this app without storing a key in GitHub.`,
         grants: { ...previewCiReleaseAccess(context.gcpProjectId, observed.full_name!, access.runtimeServiceAccountEmail, releases, scoped,

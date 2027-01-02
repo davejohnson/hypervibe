@@ -72,8 +72,26 @@ export class ProjectSignIns<T extends { expiresAt: string }> {
   }
 
   current(login: OperatorLogin) {
-    const session = this.sessions.get(login.key)?.current;
+    const held = this.sessions.get(login.key);
+    const session = held?.current;
+    if (session && login.identity && !signInIsSaved(this.provider, login.identity)) {
+      held.current = undefined;
+      return undefined;
+    }
     return session && Date.parse(session.expiresAt) > Date.now() ? session : undefined;
+  }
+
+  /** Non-interactive lookup of the project's live or saved renewable sign-in. Never opens a browser. */
+  async saved(login: OperatorLogin, cloud: SavedSignInCloud<T>, reuseMarginMs: number): Promise<T | undefined> {
+    const live = this.current(login);
+    if (live && Date.parse(live.expiresAt) - Date.now() > reuseMarginMs) return live;
+    if (!login.identity) return live;
+    const restored = await savedSession(this.provider, login.identity, cloud, reuseMarginMs);
+    if (!restored) return undefined;
+    const held: BrowserSignInState<T> = this.sessions.get(login.key) ?? {};
+    held.current = restored;
+    this.sessions.set(login.key, held);
+    return restored;
   }
 
   forget(login: OperatorLogin) {

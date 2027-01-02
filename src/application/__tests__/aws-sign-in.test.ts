@@ -28,3 +28,43 @@ it('leads with signing out of AWS once the person comes back to the page without
   expect(back).toMatch(/<a class="button" href="https:\/\/signin\.aws\.amazon\.com\/oauth\?Action=logout[^"]*" target="_blank" rel="noopener noreferrer">Sign out of AWS/);
   expect(back).toMatch(/href="https:\/\/us-east-1\.signin\.aws\.amazon\.com\/v1\/authorize[^"]*">Sign in with AWS/);
 });
+
+it('shows the signed-in AWS IAM user alongside the account ID on the browser approval page', async () => {
+  const realFetch = globalThis.fetch;
+  const idToken = `e30.${Buffer.from(JSON.stringify({ sub: 'arn:aws:iam::123456789012:user/dave' })).toString('base64url')}.sig`;
+  vi.stubGlobal('fetch', vi.fn(async (url: string | URL, init?: RequestInit) => {
+    if (String(url).includes('signin.aws.amazon.com/v1/token')) {
+      return Response.json({
+        accessToken: { accessKeyId: 'AKIATEST', secretAccessKey: 'secret', sessionToken: 'tok' },
+        idToken,
+        expiresIn: 900,
+      });
+    }
+    return realFetch(url, init);
+  }));
+  try {
+    const waiting = await signInToAws({
+      region: 'us-east-1',
+      context: { project: 'eyebrow-' + Date.now() },
+      waitMs: 1,
+      openBrowser: vi.fn(),
+      review: async () => ({
+        titleHtml: 'Set up Hypervibe',
+        leadHtml: 'Review AWS access.',
+        items: ['Create deploy role'],
+        approveLabel: 'Approve',
+        apply: async () => ({ ok: true, message: 'done' }),
+      }),
+    });
+    if (waiting.status !== 'waiting') throw new Error('Expected a sign-in page, got ' + waiting.status);
+    const intro = await (await realFetch(waiting.url)).text();
+    const authorize = intro.match(/href="(https:\/\/us-east-1\.signin\.aws\.amazon\.com\/v1\/authorize[^"]+)"/)?.[1]?.replaceAll('&amp;', '&');
+    expect(authorize).toBeTruthy();
+    const state = new URL(authorize!).searchParams.get('state');
+    const origin = new URL(waiting.url).origin;
+    const reviewPage = await (await realFetch(`${origin}/oauth/callback?code=test-code&state=${encodeURIComponent(state!)}`)).text();
+    expect(reviewPage).toContain('Signed in to AWS · user/dave · account 123456789012');
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});

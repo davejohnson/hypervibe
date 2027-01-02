@@ -403,16 +403,55 @@ describe('the review page states each fact once', () => {
     }
   });
 
-  it('identifies the app, environment, site and cloud together on the approval and saved report', () => {
+  it('identifies the app, environment, site, cloud target and account user together on the approval and saved report', () => {
     const input = { ...engine, project: 'Field Notes', environment: 'preview', siteHostname: 'preview.example.com',
-      cloudTarget: { provider: 'gcp' as const, projectId: 'field-notes-preview' } };
+      cloudTarget: { provider: 'gcp' as const, projectId: 'field-notes-preview' },
+      cloudAccount: { status: 'signed_in' as const, user: 'dave@example.com', reachesTarget: true, targetName: 'Field Notes Preview' } };
     for (const page of [local(input), renderPlanReportHtml(input)]) {
       const target = page.match(/<dl class="context plan-target"[^>]*>([\s\S]*?)<\/dl>/)?.[1] ?? '';
       for (const value of ['Field Notes', 'preview']) expect(target).toContain('<dd>' + value + '</dd>');
       expect(target).toContain('href="#cloud-gcp"');
       expect(target).toContain('href="https://preview.example.com" target="_blank" rel="noopener noreferrer"');
-      expect(target).not.toContain(input.cloudTarget.projectId);
+      expect(target).toContain('<dt>Google project</dt><dd>Field Notes Preview (field-notes-preview)</dd>');
+      expect(target).toContain('<dt>Signed in as</dt><dd>dave@example.com</dd>');
     }
+    const awsTarget = local({
+      ...engine, hostingProvider: 'aws',
+      cloudTarget: { provider: 'aws', accountId: '123456789012', region: 'us-west-2' },
+      cloudAccount: { status: 'signed_in', user: 'user/dave', reachesTarget: false },
+    }).match(/<dl class="context plan-target"[^>]*>([\s\S]*?)<\/dl>/)?.[1] ?? '';
+    expect(awsTarget).toContain('<dt>AWS account</dt><dd>123456789012 · us-west-2</dd>');
+    expect(awsTarget).toContain('<dt>Signed in as</dt><dd>user/dave <span class="target-mismatch">· different AWS account (Hypervibe’s deployment access applies the change)</span></dd>');
+
+    const azureTarget = local({
+      ...engine, hostingProvider: 'azure',
+      cloudTarget: { provider: 'azure', subscriptionId: '11111111-2222-3333-4444-555555555555', resourceGroup: 'rg-prod' },
+      cloudAccount: { status: 'not_signed_in', account: 'dave@acme.onmicrosoft.com' },
+    }).match(/<dl class="context plan-target"[^>]*>([\s\S]*?)<\/dl>/)?.[1] ?? '';
+    expect(azureTarget).toContain('<dt>Azure subscription</dt><dd>11111111-2222-3333-4444-555555555555 · rg-prod</dd>');
+    expect(azureTarget).toContain('<dt>Project account</dt><dd>dave@acme.onmicrosoft.com <span class="muted">(signed out · Hypervibe’s deployment access still applies changes)</span></dd>');
+
+    const setupSignedOut = local({
+      ...setup,
+      approval: 'whole-plan' as const,
+      cloudAccount: { status: 'not_signed_in', account: 'dave@acme.org' },
+    }).match(/<dl class="context plan-target"[^>]*>([\s\S]*?)<\/dl>/)?.[1] ?? '';
+    expect(setupSignedOut).toContain('<dt>Project account</dt><dd>dave@acme.org <span class="muted">(signed out · sign in before applying)</span></dd>');
+
+    const signedOutTarget = local({
+      ...engine,
+      cloudAccount: { status: 'not_signed_in' },
+    }).match(/<dl class="context plan-target"[^>]*>([\s\S]*?)<\/dl>/)?.[1] ?? '';
+    expect(signedOutTarget).toContain('<dt>Signed in as</dt><dd><span class="muted">Not signed in on this machine</span></dd>');
+
+    const escapedTarget = local({
+      ...engine,
+      cloudAccount: { status: 'signed_in', user: '<script>x()</script>', targetName: '<b>Prod</b>' },
+    }).match(/<dl class="context plan-target"[^>]*>([\s\S]*?)<\/dl>/)?.[1] ?? '';
+    expect(escapedTarget).not.toContain('<script>');
+    expect(escapedTarget).toContain('&lt;script&gt;x()&lt;/script&gt;');
+    expect(escapedTarget).toContain('&lt;b&gt;Prod&lt;/b&gt; (hv-billforge-prod-012d0f4e)');
+
     expect(local({ ...input, siteHostname: 'bad.example/avatar?token=value' })).not.toContain('href="https://bad.example');
     expect(local({ ...input, siteHostname: undefined })).not.toContain('href="https://preview.example.com');
   });
