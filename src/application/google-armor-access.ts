@@ -1,5 +1,5 @@
 import { GCP_BOOTSTRAP_ACCOUNT_ID, gcpBootstrapServiceAccountEmail } from '../adapters/providers/gcp/gcp-identities.js';
-import { armorAccess, armorGrantAddress, armorWindow, verifyArmorScope } from '../adapters/providers/gcp/tofu/armor-access.js';
+import { armorAccess, armorGrantAddress, armorRole, armorScope, armorWindow, verifyArmorScope } from '../adapters/providers/gcp/tofu/armor-access.js';
 import type { SetupAuthorization } from '../domain/plan/setup-authorization.js';
 import { getCloudPreparation } from '../domain/services/cloud-prepare.js';
 import { runGcpProjectSetup } from '../domain/services/gcp-project-setup.service.js';
@@ -24,12 +24,12 @@ export async function prepareArmorAccess(ctx: CommandContext, project: string, e
     throw new HvError('VALIDATION', 'Google could not verify the deployment account for this project.');
   }
   const expiresAt = reviewedExpiry ?? new Date(Date.now() + armorWindow).toISOString();
-  const message = `Allow ${deploy} to create, change and delete any Cloud Armor policy in ${projectId} until ${expiresAt}? Google is testing these permissions in custom roles. The role stays after access expires. Firewall changes need separate approval.`;
+  const message = `Grant Compute Security Admin to ${deploy} in ${projectId} until ${expiresAt}? ${armorScope} Firewall changes need separate approval.`;
   const result = await runGcpProjectSetup({
     ...setup, authorization, contribution: armorAccess(projectId, expiresAt), allowReplaceAddresses: [armorGrantAddress],
-    authenticationScope: canonicalJsonSha256({ ...identity, deploy, deploymentId: account.uniqueId, expiresAt }),
+    authenticationScope: canonicalJsonSha256({ ...identity, role: armorRole, deploy, deploymentId: account.uniqueId, expiresAt }),
     armorReview: { expiresAt, verify: async (previous, applied) => {
-      await verifyArmorScope(client, projectId, account.uniqueId, expiresAt, previous, applied);
+      await verifyArmorScope(client, projectId, identity.project.slice('projects/'.length), account.uniqueId, expiresAt, previous, applied);
       const current = verifyTarget();
       if (!current.declared?.googleHttpsLoadBalancer?.cloudArmorPreview ||
           getCloudPreparation(current.owner, 'cloudrun', projectId)?.deployServiceAccountEmail !== deploy) {

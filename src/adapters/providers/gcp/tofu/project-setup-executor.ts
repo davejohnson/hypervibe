@@ -22,7 +22,7 @@ import type { EngineAuthentication, EngineConfiguration, EngineStateIdentity, In
 import { engineSegmentOf } from '../../../../domain/ports/infrastructure-engine.port.js';
 import type { PlanAction } from '../../../../domain/plan/plan.types.js';
 import { verifyProjectRenamePlan, withGcpProjectDisplayName, type ProjectRenameReview } from './project-display-name.js';
-import { armorAccess, armorContributionId, armorGrantAddress, previousArmorExpiry } from './armor-access.js';
+import { armorAccess, armorContributionId, armorGrantAddress, armorScope, previousArmorExpiry } from './armor-access.js';
 import { onlyPublicZoneCreate, publicZone, publicZoneState, zoneRecordAccess, type PublicZoneReview } from './public-zone.js';
 import { verifyCiTransferPlan, type CiReleaseTransfer } from '../gcp-ci-identity-adoption.js';
 import {
@@ -765,12 +765,11 @@ export async function executeGcpProjectSetup(backend: InfrastructureEngineBacken
           return fail(redactEngineOutput(`The plan would ${change}. This falls outside this approval because ${reason}. Review the affected project setup separately.`, params.auth.redact));
         };
         if (armor) {
-          if (addresses.length !== 1 || !allowed.has(addresses[0]!) || action.metadata?.engineAdopt ||
-              !(action.type === 'create' || action.type === 'replace' && previousExpiry && addresses[0] === armorGrantAddress)) {
-            return outside(addresses[0], 'only a new role and a time-limited deployment grant are eligible');
+          if (addresses.length !== 1 || addresses[0] !== armorGrantAddress || action.metadata?.engineAdopt ||
+              !(action.type === 'create' || action.type === 'replace' && previousExpiry)) {
+            return outside(addresses[0], 'only the time-limited deployment grant is eligible');
           }
-          action.reason = 'Allows the deployment account to create, change and delete any Cloud Armor policy in this project until '
-            + armor.expiresAt + '. Google is testing these permissions in custom roles. The role remains after access expires.';
+          action.reason = armorScope + ' This grant expires at ' + armor.expiresAt + '.';
         }
         const protectedGrant = addresses.find(address => protectedAddresses.has(address));
         if (protectedGrant !== undefined) {

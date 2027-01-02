@@ -463,15 +463,18 @@ project with preview selected, use `hv_connections action="prepare" provider="cl
 frontendAccess="armorPreview"` with the exact project and environment. Omit
 the deadline on preview. Only the saved browser continuation can apply it.
 
-This role permits the deployment account to change **any** Cloud Armor policy
-in that Google project. [Google marks the three custom permissions as testing
-and advises against production use](https://docs.cloud.google.com/iam/docs/custom-roles-permissions-support).
-Discuss this limitation before seeking approval. The [time condition](https://docs.cloud.google.com/iam/docs/configuring-temporary-access)
-expires one hour from preview. The role and expired binding remain. Verify
-permissions again in a new infrastructure plan before any firewall change.
-The existing checks also require these rights for future plans with a policy.
-If needed, renew through a fresh review after expiry, before removing the
-preview setting for rollback. Do not grant a broad administrator role.
+Use the predefined [Compute Security Admin](https://docs.cloud.google.com/compute/docs/access/iam#compute.securityAdmin)
+role for the deployment account. Before approval, explain that it can change
+**all Cloud Armor policies, firewall rules, SSL certificates and Shielded VM
+settings in this Google project**. Decline any additional grant or account.
+Discard earlier custom-role reviews. If the old role was applied, stop for
+separate cleanup. Never repurpose that approval for this role.
+
+The [time condition](https://docs.cloud.google.com/iam/docs/configuring-temporary-access)
+expires one hour from preview. Expiry leaves the binding and firewall in place.
+Verify the account and expiry, then run a separate infrastructure preview.
+Later plans with a policy may require a fresh access review. Renew after
+expiry before deselecting preview for rollback.
 
 Remove the relevant option and review the inverse change to restore direct
 ingress or detach the preview. Verify recovery
